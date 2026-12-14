@@ -1,28 +1,169 @@
-# Wushang Agent 2.0 · 开发版
+# Wushang Agent
 
-这是 C++20 实现，不再构建 Go Agent。需要 Wushang Dashboard v2，不能用旧密钥或旧配置。程序只主动连接一个本地指定的 HTTPS/WSS 主机，无监听端口、命令解释器、通用远程任务、文件传输或远程自更新。
+Wushang Agent 是 [Wushang Panel](https://github.com/CyL-Cly/wushang-panel) 的跨平台监控客户端，使用 C++20 实现。它采集主机、进程、性能、服务、启动项和网络连接信息，并通过 HTTPS/WSS 与面板通信。
 
-## 构建与测试
+Agent 只主动连接本地配置指定的一台面板，不开放监听端口，不提供命令解释器、文件传输、通用远程任务或远程自更新。
 
-- Windows x64：安装 MSVC x64、CMake ≥3.24、Ninja、vcpkg；设置 `VCPKG_ROOT` 后执行 `build.cmd`。vcpkg.json 固定基线，静态运行时。运行 `build\wushang-agent.exe sample` 检查真实采样。
-- Linux x64：CMake、Ninja、GCC 13 或相当编译器，安装 pkg-config、binutils、zlib、libcap、libwebsockets、libcurl ≥7.85、OpenSSL、Protobuf（含匹配的 protoc）、toml++、GoogleTest 和 libsystemd 开发包。执行 `sh build.sh`。未包含 libsystemd 时服务和启动页不可用。原生 CI 的包名在 `.github/workflows/test.yml`。Linux 预设静态链接 protobuf-lite 和 libwebsockets，并使用头文件版 toml++。仍需要与构建平台兼容的 glibc、libstdc++、libcurl、OpenSSL、libcap 和（若构建时启用）libsystemd 等运行库。打包阶段会清除 LD_LIBRARY_PATH 试运行。详见 [Linux 实测](docs/linux-validation.md)。
-- OpenWrt 25.12 ARM64 使用 ARMv8-A 基线。在 Linux 构建机上准备 ARM64 musl SDK、目标依赖（去掉 systemd 和 GTest，加 ubus、ubox、blobmsg_json 和 json-c）。导出 `STAGING_DIR`、`TARGET_STAGING`（target-* 根目录）、`OPENWRT_CXX`（编译器绝对路径）、`HOST_PROTOC`，运行 `sh build.sh openwrt`。已在 ImmortalWrt 25.12.2 上验证独立交叉构建。通用 SDK 流程和其他固件 ABI 仍需验证。详见 [ARM64 实测](docs/openwrt-validation.md)。
+> [!WARNING]
+> 当前为 2.0 开发版，尚未完成正式发布验收。v2 协议与旧版 Go Agent、旧密钥及旧配置不兼容，只能连接 Wushang Panel v2。不要直接覆盖生产环境。
 
-构建输出在 `dist`。Windows/Linux 构建会先执行 CTest。OpenWrt 交叉构建不替代实机测试。v2 协议源为 `protocol/wushang.proto`；变更需同步 Dashboard 副本、生成代码和两端 `protocol/SHA256SUMS`，并验证 Hello 黄金样例 `0a020802`。
+## 功能
 
-安装 Python 的 websockets 10–13 和 OpenSSL 命令行工具后，运行 `python tests/reconnect.py build/linux/wushang-agent`（Windows 用 `build/wushang-agent.exe`）。测试仅监听本地回环地址，在临时目录生成短期证书并验证同一 Agent 进程连续断线三次后仍上报新状态。
+- 主机状态：CPU、内存、磁盘、网络、系统与运行状态。
+- 按需订阅：进程、性能、服务、启动项、网络连接及历史数据。
+- 服务探测：HTTP、HTTPS、TCP 和 ICMP（当前支持 IPv4）。
+- 跨平台服务：Windows 服务、Linux systemd、OpenWrt procd。
+- 安全配对：使用十分钟有效的一次性配对码，为每台设备生成独立凭据。
+- 本地授权：默认只读；进程和服务操作必须同时经过面板请求与本地允许列表校验。
+- 隐私保护：仅在打开相应详情或观察页面时采集进程明细，进程和连接数据不写入 Flash。
 
-## 安装和配对
+## 支持平台
 
-1. 解压到独立的、只有本地管理员可写的目录，校验 `SHA256SUMS`。复制 `config.example.toml` 为 `config.toml`。`host` 只填主机名，`port` 为 HTTPS 端口。自签名或 OpenSSL 找不到系统信任库时，`ca` 填本机受信 CA 文件的绝对路径，不能跳过校验。证书须匹配主机名。配置及凭据不得放在共享目录。
-2. 在 Dashboard 后台添加服务器，准备 10 分钟内有效的一次性配对码。安装期间在设备本地输入，不要写进 URL、配置、参数、脚本或日志。
-3. **任选一种方式**：前台验证时从私有目录运行 `wushang-agent pair config.toml`，通过标准输入传入配对码，然后 `wushang-agent run config.toml`。`device.token` 与配置同目录，Windows 前台运行需自行限制 ACL。服务安装则直接使用下述安装器，不要先前台配对。切换安装方式需要撤销测试节点、重新配对。
-4. Windows 服务：在提升权限的 PowerShell 执行 ` .\install.ps1`，安装到 Program Files 下的 WushangAgent，凭据目录默认只允许 SYSTEM/管理员。卸载 ` .\install.ps1 -Uninstall`。Linux systemd 或 OpenWrt procd：root 执行 `sh install.sh`，配置目录 `/etc/wushang`，卸载 `sh install.sh uninstall`。仅在可信的设备上以服务身份运行。安装、停服、版本替换及授权变更必须在本地完成。卸载保留配置和凭据以便本地升级；永久下线时在后台删除节点，再由设备管理员清除保留的凭据。
+| 平台 | 架构 | 服务管理 | 说明 |
+| --- | --- | --- | --- |
+| Windows | x64 | Windows 服务 | 使用 MSVC 与 vcpkg 构建 |
+| Linux | x86_64 | systemd | 已在 Ubuntu 24.04 LTS 验证；运行库须与构建环境兼容 |
+| OpenWrt 系列 | ARM64 | procd / ubus | 面向 OpenWrt 25.12；已在 ImmortalWrt 25.12.2 实测，其他固件仍需验证 ABI |
 
-## 本地策略
+详细验证范围及未验收项见 [Linux 验证记录](docs/linux-validation.md) 和 [OpenWrt 验证记录](docs/openwrt-validation.md)。
 
-`management = false` 是默认值。受限模式需手动改成 `true`，并在 `processes` 中逐项填写普通应用的绝对可执行文件路径、在 `services` 中逐项填写普通服务的内部名（systemd 含 `.service`），重启 Agent 后生效。空列表不授权。仅使用管理员控制、普通用户无法替换的对象；不要授权通用解释器、基础设施或安全组件。允许启停的服务也可能允许切换其自启动状态。不支持远程修改命令或创建对象。操作仅针对订阅中已有实例；结果 `unknown` 必须核对实际状态，不会自动重试。
+## 快速开始
 
-`interfaces` 是参与整机流量统计的接口名列表，默认选物理网卡；VPS、路由器请显式选择应计费的接口，避免桥接和隧道重复计费。`disks` 过滤容量统计的挂载点或盘符。`private_targets` 是在本地授权的完整探测目标（含协议和路径的 URL、TCP 主机:端口或 ICMP 主机），不是网段或通配符。默认不允许访问私网与特殊地址。ICMP 目前为 IPv4，Linux 依赖系统允许 ping socket。
+### 1. 准备程序与配置
 
-未打开详细页面时只发主机指标、心跳及探测；按订阅发有限分块与增量；断线后指数退避。进程明细和连接不写入 Flash。Windows 启动目录、Run、计划任务仅枚举；修改只支持符合策略的已有普通服务自动/手动切换。Linux 实现 systemd 系统服务；OpenWrt 实现 procd/ubus。未实现所有桌面自启动来源、驱动级传感器或按进程网络/GPU 归因。详见配套 Dashboard 的 docs/acceptance.md。
+从受信来源获取对应平台的软件包，校验 `SHA256SUMS`，再解压到只有本地管理员可写的独立目录。复制 `config.example.toml` 为 `config.toml`，至少修改 `host` 和 `port`：
+
+```toml
+host = "monitor.example.com"
+port = 443
+management = false
+
+# 自签名证书或系统无法找到信任库时，填写本机受信 CA 的绝对路径。
+# ca = "/absolute/path/to/issuer.pem"
+
+processes = []
+services = []
+interfaces = []
+disks = []
+private_targets = []
+```
+
+`host` 只填写主机名，不要附加 URL 路径。证书必须匹配主机名，不能使用跳过证书校验的方式部署。完整示例见 [config.example.toml](packaging/config.example.toml)。
+
+### 2. 在面板创建配对码
+
+登录 Wushang Panel，在服务器列表选择「添加服务器」，填写名称并生成一次性配对码。配对码有效期为十分钟，只在设备本地输入，不要写入 URL、配置文件、脚本或日志。
+
+### 3. 选择一种运行方式
+
+**前台验证**
+
+```powershell
+# Windows
+.\wushang-agent.exe pair .\config.toml
+.\wushang-agent.exe run .\config.toml
+```
+
+```sh
+# Linux / OpenWrt
+./wushang-agent pair config.toml
+./wushang-agent run config.toml
+```
+
+`pair` 从标准输入读取配对码，并在配置文件所在目录生成 `device.token`。凭据已存在时会拒绝重复配对。
+
+**安装为系统服务**
+
+不要先执行前台配对。在包含程序、`config.toml` 和安装脚本的软件包目录中运行安装器，按提示输入配对码：
+
+```powershell
+# Windows：管理员 PowerShell
+.\install.ps1
+
+# 卸载；配置和凭据保留在 Program Files\WushangAgent
+.\install.ps1 -Uninstall
+```
+
+```sh
+# Linux / OpenWrt：root
+sh install.sh
+
+# 卸载；配置和凭据保留在 /etc/wushang
+sh install.sh uninstall
+```
+
+切换前台与服务安装方式前，应在面板删除旧节点并重新配对。设备永久下线时，先在面板撤销节点，再由设备管理员清除保留的配置和凭据。
+
+## 从源码构建
+
+### Windows x64
+
+准备 MSVC x64、CMake 3.24 或更高版本、Ninja 和 vcpkg，并设置 `VCPKG_ROOT`：
+
+```cmd
+build.cmd
+```
+
+构建、CTest 和打包依次执行，产物位于 `dist/`。
+
+### Linux x64
+
+准备 C++20 编译器、CMake、Ninja、pkg-config、binutils、zlib、libcap、libwebsockets、libcurl 7.85 或更高版本、OpenSSL、Protobuf（含匹配的 `protoc`）、toml++ 和 GoogleTest。需要 systemd 启动页及服务支持时，还应安装 libsystemd 开发包。
+
+```sh
+sh build.sh
+```
+
+脚本会校验协议摘要、运行 CTest、检查安装后的程序并生成 `dist/wushang-agent-linux-amd64.tar.gz`。
+
+### OpenWrt ARM64
+
+准备 ARM64 musl SDK、目标依赖和与目标 Protobuf 匹配的宿主 `protoc`，设置 `STAGING_DIR`、`TARGET_STAGING`、`OPENWRT_CXX` 与 `HOST_PROTOC`：
+
+```sh
+sh build.sh openwrt
+```
+
+交叉构建不等同于实机验收，部署前必须核对目标固件的架构与动态库 ABI。
+
+## 本地检查
+
+构建完成后可执行真实采样：
+
+```powershell
+# Windows
+.\build\wushang-agent.exe sample
+```
+
+```sh
+# Linux
+./build/linux/wushang-agent sample
+```
+
+安装 Python `websockets` 10–13 和 OpenSSL 命令行工具后，可运行本地回环重连测试：
+
+```sh
+python tests/reconnect.py build/linux/wushang-agent
+# Windows 使用：python tests/reconnect.py build/wushang-agent.exe
+```
+
+测试仅监听本地回环地址，在临时目录生成短期证书，验证同一进程连续断线三次后仍能重新连接并上报状态。
+
+## 本地安全边界
+
+- `management = false` 为默认值，此模式下所有管理操作均不可用。
+- 开启管理能力必须同时设置 `management = true`，并在 `processes` 或 `services` 中逐项授权；空列表不授予任何写权限。
+- 进程只接受普通应用的绝对可执行文件路径。不要授权通用解释器、基础设施或安全组件。
+- `private_targets` 只接受完整的 URL、TCP 主机与端口或 ICMP 主机，不支持网段和通配符；默认不允许访问私网与特殊地址。
+- `interfaces` 和 `disks` 用于明确统计范围。VPS、桥接和隧道环境应避免重复累计流量。
+- 操作结果未知时不会自动重试，应先在面板刷新并核对实际状态。
+
+更多安全注意事项见 [SECURITY.md](SECURITY.md)。
+
+## 协议开发
+
+v2 协议源文件为 [`protocol/wushang.proto`](protocol/wushang.proto)。修改协议时，必须同步 Panel 中的副本、重新生成两端代码、更新两端 `protocol/SHA256SUMS`，并验证 Hello 黄金样例 `0a020802`。
+
+## 许可与来源
+
+本项目是基于 Nezha Monitoring Agent 的二次开发版本，不是 Nezha 官方发布版。许可与修改说明见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
