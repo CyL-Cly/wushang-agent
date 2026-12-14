@@ -6,6 +6,8 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -35,6 +37,19 @@ inline Row &add(Rows &rows, const string &key, const string &name) {
   labels(r)["name"] = name;
   return r;
 }
+inline bool restartPidUnchanged(const Row &before, const Row &after) {
+  auto oldPid = before.metrics().find("pid"), newPid = after.metrics().find("pid");
+  return oldPid != before.metrics().end() && newPid != after.metrics().end() &&
+         oldPid->second == newPid->second;
+}
+inline bool signedDigits(const string &s) {
+  size_t first = !s.empty() && (s[0] == '-' || s[0] == '+') ? 1 : 0;
+  return first < s.size() && s.find_first_not_of("0123456789", first) == string::npos;
+}
+inline bool serviceStartTypeAllowed(bool startup, bool disabled) {
+  // Startup management may enable a disabled service; direct START may not.
+  return startup || !disabled;
+}
 inline uint64_t epoch() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
       .count();
@@ -51,6 +66,52 @@ Rows services(bool startup);
 string terminate(const Row &);
 string control(const Row &, Action);
 ProbeResult probe(Probe);
+ProbeResult probe(Probe, const Config &);
+struct ProbeBudget {
+  static constexpr unsigned limit = 4;
+  std::atomic_uint active = 0;
+  bool acquire() {
+    auto n = active.load();
+    while (n < limit)
+      if (active.compare_exchange_weak(n, n + 1))
+        return true;
+    return false;
+  }
+  void release() { active.fetch_sub(1); }
+};
+struct ProbeTask {
+  std::mutex mu;
+  std::optional<ProbeResult> result;
+  std::optional<ProbeResult> take() {
+    std::lock_guard lock(mu);
+    return std::move(result);
+  }
+};
+using ProbeHandle = std::shared_ptr<ProbeTask>;
+template <class F> ProbeHandle detachProbe(const std::shared_ptr<ProbeBudget> &budget, F &&fn) {
+  if (!budget->acquire())
+    return {};
+  auto task = std::make_shared<ProbeTask>();
+  try {
+    std::thread([task, budget, fn = std::forward<F>(fn)]() mutable {
+      struct Done {
+        const std::shared_ptr<ProbeBudget> &budget;
+        ~Done() { budget->release(); }
+      } done{budget};
+      ProbeResult result;
+      try {
+        result = fn();
+      } catch (...) {
+      }
+      std::lock_guard lock(task->mu);
+      task->result = std::move(result);
+    }).detach();
+  } catch (...) {
+    budget->release();
+    throw;
+  }
+  return task;
+}
 bool allowAddress(const void *, int);
 using Send = std::function<void(const Frame &)>;
 class Collector {

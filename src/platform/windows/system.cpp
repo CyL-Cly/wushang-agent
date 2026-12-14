@@ -597,7 +597,7 @@ Rows services(bool startup) {
         l["status"] = type == SERVICE_AUTO_START ? "enabled" : "disabled";
       bool safe = permitted(name) && (!startup || (known && !delayed.fDelayedAutostart)) &&
                   q->dwServiceType == SERVICE_WIN32_OWN_PROCESS && q->lpBinaryPathName &&
-                  type != SERVICE_DISABLED;
+                  serviceStartTypeAllowed(startup, type == SERVICE_DISABLED);
       if (safe) {
         l["identity"] = to_string(hash<wstring>{}(wstring(q->lpBinaryPathName) + L"|" +
                                                   (q->lpServiceStartName ? q->lpServiceStartName : L"")));

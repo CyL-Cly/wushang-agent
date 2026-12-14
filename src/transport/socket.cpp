@@ -2,13 +2,14 @@
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
-#include <future>
 namespace agent {
 struct Connection {
+  explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
+  std::shared_ptr<ProbeBudget> probeBudget;
   std::deque<string> queue;
   size_t queued = 0;
-  std::deque<std::future<ProbeResult>> probes;
+  std::deque<ProbeHandle> probes;
   string session, buffer;
   bool closed = false;
   Clock::time_point ping{}, received = Clock::now();
@@ -36,9 +37,12 @@ struct Connection {
     }
     if (queue.empty())
       collector.tick([&](const Frame &f) { enqueue(f); });
-    while (!probes.empty() && probes.front().wait_for(0s) == std::future_status::ready) {
+    while (!probes.empty()) {
+      auto result = probes.front()->take();
+      if (!result)
+        break;
       Frame f;
-      *f.mutable_report() = probes.front().get();
+      *f.mutable_report() = std::move(*result);
       probes.pop_front();
       enqueue(f);
     }
@@ -62,16 +66,12 @@ struct Connection {
       r->set_status(collector.manage(f.action(), session));
       enqueue(out);
     } else if (f.has_probe()) {
-      if (probes.size() < 4) {
-        probes.push_back(std::async(std::launch::async, probe, f.probe()));
-      } else {
-        Frame out;
-        auto *report = out.mutable_report();
-        report->set_id(f.probe().id());
-        report->set_type(f.probe().type());
-        report->set_data("probe queue busy");
-        enqueue(out);
+      if (probes.size() < ProbeBudget::limit) {
+        auto task = detachProbe(probeBudget, [q = f.probe(), cfg = config] { return probe(q, cfg); });
+        if (task)
+          probes.push_back(std::move(task));
       }
+      // Excess requests expire at the panel without a synthetic health failure.
     } else if (!f.has_heartbeat())
       return -1;
     return 0;
@@ -165,8 +165,9 @@ void run() {
   unsigned delay = 1;
   std::mt19937 gen(std::random_device{}());
   // Destroying the last libwebsockets context may call OPENSSL_cleanup().
-  // Keep TLS alive across reconnects, but never carry a session or its work over.
-  Connection s;
+  // Keep TLS alive across reconnects, but never carry a session or its queued results over.
+  auto probeBudget = std::make_shared<ProbeBudget>();
+  Connection s{probeBudget};
   lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
   lws_context_creation_info info{};
   info.port = CONTEXT_PORT_NO_LISTEN;
@@ -200,11 +201,13 @@ void run() {
     }
     if (!s.session.empty())
       delay = 1;
-    s = Connection{};
+    s = Connection{probeBudget};
     for (unsigned i = delay * 10 + gen() % 10; i && !stopping; --i)
       std::this_thread::sleep_for(100ms);
     delay = std::min(60u, delay * 2);
   }
-  lws_context_destroy(ctx);
+  // Probes abandoned on any reconnect can still be inside libcurl/OpenSSL.
+  // run() is called once per process, so leave TLS teardown to the OS rather
+  // than racing those jobs in OPENSSL_cleanup().
 }
 } // namespace agent

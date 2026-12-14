@@ -32,7 +32,7 @@ void scan(ITaskFolder *folder, Rows &rows, unsigned depth) {
     return;
   ComPtr<IRegisteredTaskCollection> tasks;
   LONG count = 0;
-  if (SUCCEEDED(folder->GetTasks(0, &tasks)) && SUCCEEDED(tasks->get_Count(&count)))
+  if (SUCCEEDED(folder->GetTasks(TASK_ENUM_HIDDEN, &tasks)) && SUCCEEDED(tasks->get_Count(&count)))
     for (LONG i = 1; i <= count; ++i) {
       VARIANT item{};
       item.vt = VT_I4;

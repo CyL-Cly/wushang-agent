@@ -1,5 +1,6 @@
 #include "agent.hpp"
 #include <arpa/inet.h>
+#include <cstdlib>
 #include <dirent.h>
 #include <fstream>
 #include <sstream>
@@ -286,11 +287,14 @@ void sensors(Sample &a) {
     if (!n.starts_with("thermal_zone"))
       return;
     string path = "/sys/class/thermal/" + n + "/", val = line(path + "temp");
-    if (!numeric(val) || num(val) > 160000)
+    if (!signedDigits(val))
+      return;
+    auto temperature = strtoll(val.c_str(), nullptr, 10);
+    if (temperature < -273150 || temperature > 160000)
       return;
     auto *t = a.state.add_temperatures();
     t->set_name(line(path + "type"));
-    t->set_temperature(num(val) / 1000.);
+    t->set_temperature(temperature / 1000.);
     metrics(add(a.performance, "sensor:" + n, t->name()))["temperature"] = t->temperature();
   });
 #ifndef OPENWRT

@@ -13,6 +13,7 @@
 #include <curl/curl.h>
 #include <ctime>
 #include <cerrno>
+#include <utility>
 namespace agent {
 using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 static size_t data(char *b, size_t n, size_t m, void *p) {
@@ -24,15 +25,15 @@ static size_t data(char *b, size_t n, size_t m, void *p) {
   }
   return n * m;
 }
-static void defaults(CURL *c) {
+static void defaults(CURL *c, const Config &cfg) {
   curl_easy_setopt(c, CURLOPT_PROXY, "");
   curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 7000L);
   curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, data);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, nullptr);
-  if (!config.ca.empty())
-    curl_easy_setopt(c, CURLOPT_CAINFO, config.ca.c_str());
+  if (!cfg.ca.empty())
+    curl_easy_setopt(c, CURLOPT_CAINFO, cfg.ca.c_str());
 #ifdef _WIN32
   curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
 #endif
@@ -43,7 +44,7 @@ string pair(const string &code) {
   Easy c(curl_easy_init(), curl_easy_cleanup);
   if (!c)
     return {};
-  defaults(c.get());
+  defaults(c.get(), config);
   auto url = "https://" + (config.host.find(':') != string::npos ? "[" + config.host + "]" : config.host) +
              ":" + std::to_string(config.port) + "/api/v2/agent/pair";
   string out;
@@ -81,14 +82,14 @@ static curl_socket_t openSocket(void *, curlsocktype, struct curl_sockaddr *a) {
     return CURL_SOCKET_BAD;
   return socket(a->family, a->socktype, a->protocol);
 }
-static bool ping(const string &target, ProbeResult &result) {
+static bool ping(const string &target, ProbeResult &result, const Config &cfg) {
   addrinfo hints{}, *list{};
   hints.ai_family = AF_INET;
   if (getaddrinfo(target.c_str(), nullptr, &hints, &list))
     return false;
   auto addr = *reinterpret_cast<sockaddr_in *>(list->ai_addr);
   freeaddrinfo(list);
-  if (!allowAddress(&addr.sin_addr, AF_INET) && !config.privateTargets.contains(target))
+  if (!allowAddress(&addr.sin_addr, AF_INET) && !cfg.privateTargets.contains(target))
     return false;
 #ifdef _WIN32
   auto h = IcmpCreateFile();
@@ -118,7 +119,8 @@ static bool ping(const string &target, ProbeResult &result) {
   return ok;
 #endif
 }
-ProbeResult probe(Probe q) {
+ProbeResult probe(Probe q) { return probe(std::move(q), config); }
+ProbeResult probe(Probe q, const Config &cfg) {
   ProbeResult r;
   r.set_id(q.id());
   r.set_type(q.type());
@@ -127,7 +129,7 @@ ProbeResult probe(Probe q) {
   if (url.size() > 2048 || url.find('\0') != string::npos || url.find('@') != string::npos)
     return r;
   if (q.type() == 2) {
-    r.set_successful(ping(url, r));
+    r.set_successful(ping(url, r, cfg));
     if (!r.successful() && r.data().empty())
       r.set_data("ICMP failed or unavailable");
   } else if (q.type() == 1 || q.type() == 3) {
@@ -141,9 +143,9 @@ ProbeResult probe(Probe q) {
     Easy c(curl_easy_init(), curl_easy_cleanup);
     if (!c)
       return r;
-    defaults(c.get());
+    defaults(c.get(), cfg);
     curl_easy_setopt(c.get(), CURLOPT_URL, url.c_str());
-    if (!config.privateTargets.contains(q.target()))
+    if (!cfg.privateTargets.contains(q.target()))
       curl_easy_setopt(c.get(), CURLOPT_OPENSOCKETFUNCTION, openSocket);
     curl_easy_setopt(c.get(), CURLOPT_CONNECT_ONLY, long(tcp));
     curl_easy_setopt(c.get(), CURLOPT_MAXFILESIZE_LARGE, curl_off_t(8 << 20));

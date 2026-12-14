@@ -73,9 +73,7 @@ inline string readBack(const Row &r, Action a) {
       return "failed";
     if (status != (a == ENABLE ? "enabled" : a == DISABLE ? "disabled" : a == STOP ? "stopped" : "running"))
       continue;
-    if (a == RESTART &&
-        (v.metrics().find("pid") == v.metrics().end() || r.metrics().find("pid") == r.metrics().end() ||
-         v.metrics().at("pid") == r.metrics().at("pid")))
+    if (a == RESTART && restartPidUnchanged(r, v))
       continue;
     return "ok";
   }

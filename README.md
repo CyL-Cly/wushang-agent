@@ -31,7 +31,19 @@ Agent 只主动连接本地配置指定的一台面板，不开放监听端口�
 
 ### 1. 准备程序与配置
 
-从受信来源获取对应平台的软件包，校验 `SHA256SUMS`，再解压到只有本地管理员可写的独立目录。复制 `config.example.toml` 为 `config.toml`，至少修改 `host` 和 `port`：
+从受信来源获取对应平台的软件包，校验 `SHA256SUMS`，再解压到只有本地管理员可写的独立目录。
+
+无参数直接运行程序会进入交互式配置。按提示输入面板 HTTPS 地址（可带端口）和一次性配对码；程序将配置及 `device.token` 保存在程序旁的 `config.toml` 和 `device.token`。已有凭据时也可用新地址和新配对码重新配对，配对失败不会覆盖旧配置或旧凭据：
+
+```powershell
+.\wushang-agent.exe
+```
+
+```sh
+./wushang-agent
+```
+
+服务安装或手工编辑场景可复制 `config.example.toml` 为 `config.toml`，至少修改 `host` 和 `port`：
 
 ```toml
 host = "monitor.example.com"
@@ -70,7 +82,7 @@ private_targets = []
 ./wushang-agent run config.toml
 ```
 
-`pair` 从标准输入读取配对码，并在配置文件所在目录生成 `device.token`。凭据已存在时会拒绝重复配对。
+`pair` 从标准输入读取配对码，并在配置文件所在目录生成或原子替换 `device.token`。重复使用新的一次性配对码可重新配对；配对失败不会覆盖已有凭据。
 
 **安装为系统服务**
 

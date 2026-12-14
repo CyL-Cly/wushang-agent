@@ -1,6 +1,25 @@
 #include "agent.hpp"
+#include "setup.hpp"
 #include <gtest/gtest.h>
 using namespace agent;
+TEST(Setup, ParsesServerAddresses) {
+  auto address = setup::parseAddress("https://panel.example.com:8443");
+  EXPECT_EQ(address.host, "panel.example.com");
+  EXPECT_EQ(address.port, 8443);
+  address = setup::parseAddress(" panel.example.com ");
+  EXPECT_EQ(address.host, "panel.example.com");
+  EXPECT_EQ(address.port, 443);
+  address = setup::parseAddress("https://[::1]:9443/");
+  EXPECT_EQ(address.host, "::1");
+  EXPECT_EQ(address.port, 9443);
+}
+TEST(Setup, RejectsInvalidServerAddresses) {
+  for (auto invalid : {"", "http://panel.example.com", "https://user@example.com",
+                       "https://example.com/dashboard", "https://example.com:0",
+                       "https://example.com:65536", "https://example.com:port", "https://::1",
+                       "https://[::1", "https://[::1]extra", "https://example.com:999999999999999999999"})
+    EXPECT_THROW(setup::parseAddress(invalid), std::runtime_error) << invalid;
+}
 TEST(Manager, RejectsArbitraryTargets) {
   Collector c;
   ManagementAction a;
@@ -62,4 +81,75 @@ TEST(Probe, RejectsLocalTargets) {
   EXPECT_FALSE(probe(p).successful());
   p.set_target("https://user:secret@example.com");
   EXPECT_FALSE(probe(p).successful());
+}
+TEST(Manager, RestartPidCheckAllowsOneshot) {
+  Row before, after;
+  EXPECT_FALSE(restartPidUnchanged(before, after));
+  metrics(before)["pid"] = 100;
+  EXPECT_FALSE(restartPidUnchanged(before, after));
+  metrics(after)["pid"] = 101;
+  EXPECT_FALSE(restartPidUnchanged(before, after));
+  metrics(after)["pid"] = 100;
+  EXPECT_TRUE(restartPidUnchanged(before, after));
+  Row oneshot;
+  EXPECT_FALSE(restartPidUnchanged(oneshot, oneshot));
+}
+TEST(Monitor, SignedTemperatureText) {
+  for (auto valid : {"0", "85000", "-40000", "+2500"})
+    EXPECT_TRUE(signedDigits(valid));
+  for (auto invalid : {"", "-", "+", " 1", "1 ", "--1", "12x"})
+    EXPECT_FALSE(signedDigits(invalid));
+}
+TEST(Manager, DisabledServiceCanOnlyBeEnabledFromStartupView) {
+  EXPECT_TRUE(serviceStartTypeAllowed(true, true));
+  EXPECT_TRUE(serviceStartTypeAllowed(true, false));
+  EXPECT_FALSE(serviceStartTypeAllowed(false, true));
+  EXPECT_TRUE(serviceStartTypeAllowed(false, false));
+}
+TEST(Transport, DetachedProbeDestructionDoesNotWait) {
+  auto budget = std::make_shared<ProbeBudget>();
+  std::atomic_bool release = false, finished = false;
+  auto pending = detachProbe(budget, [&] {
+    while (!release)
+      std::this_thread::yield();
+    finished = true;
+    return ProbeResult{};
+  });
+  ASSERT_TRUE(pending);
+  std::jthread watchdog([&](std::stop_token token) {
+    for (int i = 0; i < 200 && !token.stop_requested(); ++i)
+      std::this_thread::sleep_for(1ms);
+    release = true;
+  });
+  auto start = Clock::now();
+  {
+    auto last = std::move(pending);
+    (void)last;
+  }
+  auto elapsed = Clock::now() - start;
+  release = true;
+  watchdog.request_stop();
+  for (int i = 0; i < 1000 && !finished; ++i)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_TRUE(finished);
+  EXPECT_LT(std::chrono::duration<double>(elapsed).count(), .1);
+}
+TEST(Transport, ProbeBudgetRejectsExcessWithoutAHandle) {
+  auto budget = std::make_shared<ProbeBudget>();
+  std::atomic_bool release = false;
+  std::vector<ProbeHandle> tasks;
+  for (unsigned i = 0; i < ProbeBudget::limit; ++i) {
+    auto task = detachProbe(budget, [&] {
+      while (!release)
+        std::this_thread::yield();
+      return ProbeResult{};
+    });
+    ASSERT_TRUE(task);
+    tasks.push_back(std::move(task));
+  }
+  EXPECT_FALSE(detachProbe(budget, [] { return ProbeResult{}; }));
+  release = true;
+  for (int i = 0; i < 1000 && budget->active.load(); ++i)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(budget->active.load(), 0);
 }
