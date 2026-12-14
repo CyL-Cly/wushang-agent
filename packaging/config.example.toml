@@ -1,0 +1,10 @@
+host = "monitor.example.com"
+port = 443
+# ca = "issuer.pem"
+management = false
+# Exact local opt-in, in addition to system protections. Empty lists grant no writes.
+processes = []
+services = []
+interfaces = []
+disks = []
+private_targets = []

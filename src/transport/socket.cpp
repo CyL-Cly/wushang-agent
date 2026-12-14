@@ -1,0 +1,199 @@
+#include "agent.hpp"
+#include <libwebsockets.h>
+#include <iostream>
+#include <random>
+#include <future>
+namespace agent {
+struct Connection {
+  Collector collector;
+  std::deque<string> queue;
+  size_t queued = 0;
+  std::deque<std::future<ProbeResult>> probes;
+  string session, buffer;
+  bool closed = false;
+  Clock::time_point ping{}, received = Clock::now();
+  void enqueue(const Frame &f) {
+    if (closed || queue.size() >= 256 || f.ByteSizeLong() > (2 << 20) ||
+        queued + f.ByteSizeLong() > (12 << 20)) {
+      closed = true;
+      return;
+    }
+    queue.push_back(f.SerializeAsString());
+    queued += queue.back().size();
+  }
+  void tick(lws *w) {
+    if (Clock::now() - received > 25s) {
+      closed = true;
+      return;
+    }
+    if (session.empty())
+      return;
+    if (Clock::now() >= ping) {
+      Frame f;
+      f.set_heartbeat(epoch());
+      enqueue(f);
+      ping = Clock::now() + 8s;
+    }
+    if (queue.empty())
+      collector.tick([&](const Frame &f) { enqueue(f); });
+    while (!probes.empty() && probes.front().wait_for(0s) == std::future_status::ready) {
+      Frame f;
+      *f.mutable_report() = probes.front().get();
+      probes.pop_front();
+      enqueue(f);
+    }
+    if (!queue.empty())
+      lws_callback_on_writable(w);
+  }
+  int receive(const Frame &f) {
+    received = Clock::now();
+    if (session.empty()) {
+      if (!f.has_welcome() || f.welcome().version() != 2 || f.welcome().session().empty())
+        return -1;
+      session = f.welcome().session();
+      return 0;
+    }
+    if (f.has_subscription())
+      collector.subscribe(f.subscription());
+    else if (f.has_action()) {
+      Frame out;
+      auto *r = out.mutable_result();
+      r->set_id(f.action().id());
+      r->set_status(collector.manage(f.action(), session));
+      enqueue(out);
+    } else if (f.has_probe()) {
+      if (probes.size() < 4) {
+        probes.push_back(std::async(std::launch::async, probe, f.probe()));
+      } else {
+        Frame out;
+        auto *report = out.mutable_report();
+        report->set_id(f.probe().id());
+        report->set_type(f.probe().type());
+        report->set_data("probe queue busy");
+        enqueue(out);
+      }
+    } else if (!f.has_heartbeat())
+      return -1;
+    return 0;
+  }
+};
+static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_t len) {
+  if (!w)
+    return 0;
+  auto *ctx = lws_get_context(w);
+  if (!ctx)
+    return 0;
+  auto *s = static_cast<Connection *>(lws_context_user(ctx));
+  if (!s)
+    return 0;
+  try {
+    switch (reason) {
+    case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
+      auto **p = static_cast<unsigned char **>(in);
+      auto auth = "Device " + config.credential;
+      return lws_add_http_header_by_name(w, (const unsigned char *)"authorization:",
+                                         (const unsigned char *)auth.data(), int(auth.size()), p, *p + len)
+                 ? -1
+                 : 0;
+    }
+    case LWS_CALLBACK_CLIENT_ESTABLISHED: {
+      Frame f;
+      auto *h = f.mutable_hello();
+      h->set_version(2);
+      h->set_management(config.management);
+#ifdef _WIN32
+      h->set_platform("windows");
+#elif defined(OPENWRT)
+      h->set_platform("openwrt");
+#else
+      h->set_platform("linux");
+#endif
+      for (auto &t : topics)
+        h->add_capabilities(t);
+      s->enqueue(f);
+      lws_callback_on_writable(w);
+      lws_set_timer_usecs(w, 100000);
+      break;
+    }
+    case LWS_CALLBACK_TIMER:
+      s->tick(w);
+      lws_set_timer_usecs(w, 100000);
+      break;
+    case LWS_CALLBACK_CLIENT_RECEIVE: {
+      if (!lws_frame_is_binary(w) || s->buffer.size() + len > 65536)
+        return -1;
+      s->buffer.append(static_cast<char *>(in), len);
+      if (lws_is_final_fragment(w) && !lws_remaining_packet_payload(w)) {
+        Frame f;
+        if (!f.ParseFromString(s->buffer))
+          return -1;
+        s->buffer.clear();
+        return s->receive(f);
+      }
+      break;
+    }
+    case LWS_CALLBACK_CLIENT_WRITEABLE:
+      if (!s->queue.empty()) {
+        auto &b = s->queue.front();
+        std::vector<unsigned char> buf(LWS_PRE + b.size());
+        memcpy(buf.data() + LWS_PRE, b.data(), b.size());
+        if (lws_write(w, buf.data() + LWS_PRE, b.size(), LWS_WRITE_BINARY) != int(b.size()))
+          return -1;
+        s->queued -= b.size();
+        s->queue.pop_front();
+        if (!s->queue.empty())
+          lws_callback_on_writable(w);
+      }
+      break;
+    case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+    case LWS_CALLBACK_CLIENT_CLOSED:
+      s->closed = true;
+      break;
+    default:
+      break;
+    }
+  } catch (...) {
+    s->closed = true;
+    return -1;
+  }
+  return 0;
+}
+void run() {
+  lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
+  unsigned delay = 1;
+  std::mt19937 gen(std::random_device{}());
+  while (!stopping) {
+    Connection s;
+    lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
+    lws_context_creation_info info{};
+    info.port = CONTEXT_PORT_NO_LISTEN;
+    info.protocols = protocols;
+    info.user = &s;
+    info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+    info.fd_limit_per_thread = 8;
+    if (!config.ca.empty())
+      info.client_ssl_ca_filepath = config.ca.c_str();
+    auto *ctx = lws_create_context(&info);
+    if (ctx) {
+      lws_client_connect_info cc{};
+      cc.context = ctx;
+      cc.address = config.host.c_str();
+      cc.port = config.port;
+      cc.path = "/api/v2/agent/connect";
+      cc.host = cc.address;
+      cc.protocol = protocols[0].name;
+      cc.alpn = "http/1.1";
+      cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
+      if (lws_client_connect_via_info(&cc))
+        while (!stopping && !s.closed && lws_service(ctx, 100) >= 0) {
+        }
+      lws_context_destroy(ctx);
+    }
+    if (!s.session.empty())
+      delay = 1;
+    for (unsigned i = delay * 10 + gen() % 10; i && !stopping; --i)
+      std::this_thread::sleep_for(100ms);
+    delay = std::min(60u, delay * 2);
+  }
+}
+} // namespace agent

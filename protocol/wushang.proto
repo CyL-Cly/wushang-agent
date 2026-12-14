@@ -1,0 +1,74 @@
+syntax = "proto3";
+package ws2;
+option go_package = "github.com/CyL-Cly/wushang-panel/protocol;protocol";
+option optimize_for = LITE_RUNTIME;
+
+message Host {
+  string platform = 1;
+  string platform_version = 2;
+  repeated string cpu = 3;
+  uint64 mem_total = 4;
+  uint64 disk_total = 5;
+  uint64 swap_total = 6;
+  string arch = 7;
+  string virtualization = 8;
+  uint64 boot_time = 9;
+  string version = 10;
+  repeated string gpu = 11;
+  string hostname = 12;
+}
+
+message State {
+  double cpu = 1;
+  uint64 mem_used = 2;
+  uint64 swap_used = 3;
+  uint64 disk_used = 4;
+  uint64 net_in_transfer = 5;
+  uint64 net_out_transfer = 6;
+  uint64 net_in_speed = 7;
+  uint64 net_out_speed = 8;
+  uint64 uptime = 9;
+  double load1 = 10;
+  double load5 = 11;
+  double load15 = 12;
+  uint64 tcp_conn_count = 13;
+  uint64 udp_conn_count = 14;
+  uint64 process_count = 15;
+  repeated State_SensorTemperature temperatures = 16;
+  repeated double gpu = 17;
+  repeated State_GPU gpus = 18;
+  optional double disk_read = 19;
+  optional double disk_write = 20;
+}
+
+// State_GPU carries per-card figures. Index-aligned with Host.gpu, matching
+// the aggregate utilization array.
+message State_GPU {
+  double utilization = 1;
+  uint64 memory_used = 2;
+  uint64 memory_total = 3;
+}
+
+message State_SensorTemperature {
+  string name = 1;
+  double temperature = 2;
+}
+
+message Hello { uint32 version=1; string platform=2; bool management=3; repeated string capabilities=4; }
+message Welcome { uint32 version=1; string session=2; }
+message Subscription { repeated string topics=1; uint32 seconds=2; }
+// A stable row is keyed by an instance, never a PID alone. Absent metrics are unavailable.
+message Row { string key=1; map<string,string> labels=2; map<string,double> metrics=3; repeated Action allowed=4; }
+message Snapshot { string topic=1; repeated Row rows=2; repeated string removed=3; bool delta=4; string unavailable=5; uint64 revision=6; bool more=7; }
+enum Action { INVALID=0; TERMINATE=1; START=2; STOP=3; RESTART=4; ENABLE=5; DISABLE=6; }
+message ManagementAction { string id=1; Action action=2; string key=3; string session=4; }
+message ManagementResult { string id=1; string status=2; }
+message Probe { uint64 id=1; uint64 type=2; string target=3; }
+message ProbeResult { uint64 id=1; uint64 type=2; float delay=3; string data=4; bool successful=5; }
+message Frame {
+  oneof body {
+    Hello hello=1; Welcome welcome=2; Host host=3; State state=4; Subscription subscription=5;
+    Snapshot snapshot=6; ManagementAction action=7; ManagementResult result=8;
+    Probe probe=9; ProbeResult report=10; uint64 heartbeat=11;
+  }
+}

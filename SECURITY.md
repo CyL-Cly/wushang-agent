@@ -1,9 +1,3 @@
-# Security Policy
+﻿# 本地安全边界
 
-## Supported Versions
-
-Code in `main` branch.
-
-## Reporting a Vulnerability
-
-Thank you for your contribution to open source security. Please report vulnerabilities privately at https://github.com/nezhahq/agent/security or by email to [hi@nai.ba](mailto:hi@nai.ba).
+只连接自己管理且证书可信的面板。不要共享配对码、device.token、完整配置或真实任务管理器截图。设备凭据是持有者凭据，丢失或泄露时删除面板节点再重新配对。管理能力仅限本机授权，默认只读；保护名单不能替代本地最小权限和对服务定义、二进制及其依赖的完整性管理。上线前应在隔离环境完成回归测试。请私下报告安全问题，不要在公开问题中附带任何敏感信息。
