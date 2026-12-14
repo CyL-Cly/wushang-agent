@@ -20,5 +20,18 @@ mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cmake --install "build/$target" --prefix "$stage"
+if [ "$target" = linux ]; then
+  # Verify the installed binary, not the build tree (which may have an RPATH).
+  dynamic=$(readelf -d "$stage/wushang-agent")
+  if echo "$dynamic" | grep -Eq 'NEEDED.*lib(protobuf|tomlplusplus|websockets)'; then
+    echo 'Unexpected runtime dependency in portable Linux package' >&2
+    exit 1
+  fi
+  env -u LD_LIBRARY_PATH "$stage/wushang-agent" sample
+  for dep in libprotobuf-dev libwebsockets-dev libtomlplusplus-dev; do
+    file="${DEB_DOC_ROOT:-/usr/share/doc}/$dep/copyright"
+    if [ -f "$file" ]; then cp "$file" "$stage/NOTICE-$dep"; fi
+  done
+fi
 (cd "$stage" && sha256sum ./* > SHA256SUMS)
 tar -czf "dist/wushang-agent-$package.tar.gz" -C "$stage" .

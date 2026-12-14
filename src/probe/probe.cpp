@@ -12,6 +12,7 @@
 #endif
 #include <curl/curl.h>
 #include <ctime>
+#include <cerrno>
 namespace agent {
 using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 static size_t data(char *b, size_t n, size_t m, void *p) {
@@ -80,7 +81,7 @@ static curl_socket_t openSocket(void *, curlsocktype, struct curl_sockaddr *a) {
     return CURL_SOCKET_BAD;
   return socket(a->family, a->socktype, a->protocol);
 }
-static bool ping(const string &target) {
+static bool ping(const string &target, ProbeResult &result) {
   addrinfo hints{}, *list{};
   hints.ai_family = AF_INET;
   if (getaddrinfo(target.c_str(), nullptr, &hints, &list))
@@ -99,10 +100,16 @@ static bool ping(const string &target) {
   return ok && reinterpret_cast<ICMP_ECHO_REPLY *>(reply)->Status == IP_SUCCESS;
 #else
   int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
-  if (fd < 0)
+  if (fd < 0) {
+    if (errno == EACCES || errno == EPERM)
+      result.set_data("ICMP ping socket denied by local policy");
     return false;
+  }
   timeval timeout{3, 0};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
+    close(fd);
+    return false;
+  }
   icmphdr h{};
   h.type = ICMP_ECHO;
   bool ok = connect(fd, (sockaddr *)&addr, sizeof(addr)) == 0 && send(fd, &h, sizeof(h), 0) > 0 &&
@@ -120,8 +127,8 @@ ProbeResult probe(Probe q) {
   if (url.size() > 2048 || url.find('\0') != string::npos || url.find('@') != string::npos)
     return r;
   if (q.type() == 2) {
-    r.set_successful(ping(url));
-    if (!r.successful())
+    r.set_successful(ping(url, r));
+    if (!r.successful() && r.data().empty())
       r.set_data("ICMP failed or unavailable");
   } else if (q.type() == 1 || q.type() == 3) {
     bool tcp = q.type() == 3;

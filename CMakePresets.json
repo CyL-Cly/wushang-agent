@@ -1,7 +1,7 @@
 {
   "version": 5,
   "configurePresets": [
-    {"name":"linux", "generator":"Ninja", "binaryDir":"${sourceDir}/build/linux", "cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}},
-    {"name":"openwrt", "inherits":"linux", "binaryDir":"${sourceDir}/build/openwrt", "toolchainFile":"${sourceDir}/cmake/openwrt.cmake", "cacheVariables":{"OPENWRT":"ON","BUILD_TESTING":"OFF"}}
+    {"name":"linux", "generator":"Ninja", "binaryDir":"${sourceDir}/build/linux", "cacheVariables":{"CMAKE_BUILD_TYPE":"Release","LINUX_PORTABLE":"ON"}},
+    {"name":"openwrt", "inherits":"linux", "binaryDir":"${sourceDir}/build/openwrt", "toolchainFile":"${sourceDir}/cmake/openwrt.cmake", "cacheVariables":{"OPENWRT":"ON","LINUX_PORTABLE":"OFF","BUILD_TESTING":"OFF"}}
   ]
 }

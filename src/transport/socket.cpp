@@ -117,6 +117,8 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
     }
     case LWS_CALLBACK_TIMER:
       s->tick(w);
+      if (s->closed)
+        return -1;
       lws_set_timer_usecs(w, 100000);
       break;
     case LWS_CALLBACK_CLIENT_RECEIVE: {
@@ -162,38 +164,47 @@ void run() {
   lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
   unsigned delay = 1;
   std::mt19937 gen(std::random_device{}());
+  // Destroying the last libwebsockets context may call OPENSSL_cleanup().
+  // Keep TLS alive across reconnects, but never carry a session or its work over.
+  Connection s;
+  lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
+  lws_context_creation_info info{};
+  info.port = CONTEXT_PORT_NO_LISTEN;
+  info.protocols = protocols;
+  info.user = &s;
+  info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+  info.fd_limit_per_thread = 8;
+  if (!config.ca.empty())
+    info.client_ssl_ca_filepath = config.ca.c_str();
+  auto *ctx = lws_create_context(&info);
+  if (!ctx)
+    throw std::runtime_error("TLS initialization failed");
   while (!stopping) {
-    Connection s;
-    lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
-    lws_context_creation_info info{};
-    info.port = CONTEXT_PORT_NO_LISTEN;
-    info.protocols = protocols;
-    info.user = &s;
-    info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-    info.fd_limit_per_thread = 8;
-    if (!config.ca.empty())
-      info.client_ssl_ca_filepath = config.ca.c_str();
-    auto *ctx = lws_create_context(&info);
-    if (ctx) {
-      lws_client_connect_info cc{};
-      cc.context = ctx;
-      cc.address = config.host.c_str();
-      cc.port = config.port;
-      cc.path = "/api/v2/agent/connect";
-      cc.host = cc.address;
-      cc.protocol = protocols[0].name;
-      cc.alpn = "http/1.1";
-      cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
-      if (lws_client_connect_via_info(&cc))
-        while (!stopping && !s.closed && lws_service(ctx, 100) >= 0) {
+    s.received = Clock::now();
+    lws_client_connect_info cc{};
+    cc.context = ctx;
+    cc.address = config.host.c_str();
+    cc.port = config.port;
+    cc.path = "/api/v2/agent/connect";
+    cc.host = cc.address;
+    cc.protocol = protocols[0].name;
+    cc.alpn = "http/1.1";
+    cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
+    if (lws_client_connect_via_info(&cc)) {
+      while (!stopping && !s.closed) {
+        if (lws_service(ctx, 100) < 0) {
+          stopping = true;
+          break;
         }
-      lws_context_destroy(ctx);
+      }
     }
     if (!s.session.empty())
       delay = 1;
+    s = Connection{};
     for (unsigned i = delay * 10 + gen() % 10; i && !stopping; --i)
       std::this_thread::sleep_for(100ms);
     delay = std::min(60u, delay * 2);
   }
+  lws_context_destroy(ctx);
 }
 } // namespace agent

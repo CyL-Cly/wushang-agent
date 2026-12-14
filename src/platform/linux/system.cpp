@@ -29,7 +29,8 @@ string linkTarget(const string &path) {
 }
 // Skip disappearing processes and inaccessible descriptors rather than aborting a sample.
 template <typename F> bool each(const string &path, F visit) {
-  unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
+  auto closeDir = [](DIR *p) { closedir(p); };
+  unique_ptr<DIR, decltype(closeDir)> dir(opendir(path.c_str()), closeDir);
   if (!dir)
     return false;
   while (auto *d = readdir(dir.get()))
@@ -163,6 +164,14 @@ void devices(Sample &a, bool details) {
     }
     bool use = config.interfaces.empty() ? physical : config.interfaces.contains(name);
 #ifdef OPENWRT
+    // DSA user ports can expose a device symlink as well as their lower MAC.
+    // Keep them in the device view, but count the lower link only by default.
+    if (use && config.interfaces.empty()) {
+      auto index = line(base + "ifindex"), link = line(base + "iflink");
+      if (numeric(index) && numeric(link) && index != link)
+        use = false;
+    }
+    labels(r)["counted"] = use ? "yes" : "no";
     if (name.starts_with("wan") || name.starts_with("pppoe-wan"))
       labels(r)["role"] = "WAN";
     if (name.starts_with("lan") || name.starts_with("br-lan"))
@@ -180,6 +189,22 @@ void devices(Sample &a, bool details) {
   });
   set<dev_t> seen;
   ifstream mounts("/proc/self/mounts");
+#ifdef OPENWRT
+  // The overlay root and its writable backing mount have distinct st_dev.
+  bool overlayRoot = false;
+  if (config.disks.empty()) {
+    for (string l; getline(mounts, l);) {
+      auto v = split(l);
+      if (v.size() >= 4 && v[1] == "/" && v[2] == "overlay" &&
+          (v[0] == "overlayfs:/overlay" || v[3].find("upperdir=/overlay/") != string::npos)) {
+        overlayRoot = true;
+        break;
+      }
+    }
+    mounts.clear();
+    mounts.seekg(0);
+  }
+#endif
   for (string l; getline(mounts, l);) {
     auto v = split(l);
     if (v.size() < 3)
@@ -193,9 +218,16 @@ void devices(Sample &a, bool details) {
       continue;
     seen.insert(st.st_dev);
     auto size = uint64_t(fs.f_blocks) * fs.f_frsize, used = uint64_t(fs.f_blocks - fs.f_bfree) * fs.f_frsize;
-    h.set_disk_total(h.disk_total() + size);
-    s.set_disk_used(s.disk_used() + used);
     auto &r = add(a.performance, "volume:" + path, path);
+#ifdef OPENWRT
+    bool counted = !overlayRoot || (path != "/overlay" && path != "/rom");
+    labels(r)["counted"] = counted ? "yes" : "no";
+    if (counted)
+#endif
+    {
+      h.set_disk_total(h.disk_total() + size);
+      s.set_disk_used(s.disk_used() + used);
+    }
     metrics(r)["total"] = size;
     metrics(r)["used"] = used;
     labels(r)["filesystem"] = v[2];

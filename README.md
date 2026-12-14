@@ -1,14 +1,16 @@
-﻿# Wushang Agent 2.0 · 开发版
+# Wushang Agent 2.0 · 开发版
 
 这是 C++20 实现，不再构建 Go Agent。需要 Wushang Dashboard v2，不能用旧密钥或旧配置。程序只主动连接一个本地指定的 HTTPS/WSS 主机，无监听端口、命令解释器、通用远程任务、文件传输或远程自更新。
 
 ## 构建与测试
 
 - Windows x64：安装 MSVC x64、CMake ≥3.24、Ninja、vcpkg；设置 `VCPKG_ROOT` 后执行 `build.cmd`。vcpkg.json 固定基线，静态运行时。运行 `build\wushang-agent.exe sample` 检查真实采样。
-- Linux x64：CMake、Ninja、GCC 13 或相当编译器，安装 pkg-config、libwebsockets、libcurl ≥7.85、OpenSSL、Protobuf（含匹配的 protoc）、toml++、GoogleTest 和 libsystemd 开发包。执行 `sh build.sh`。未包含 libsystemd 时服务和启动页不可用。原生 CI 的包名在 `.github/workflows/test.yml`。Linux 依赖来自构建系统，不是锁定的静态发行包。
-- OpenWrt 25.12 ARM64：在 Linux 构建机上准备 ARM64 musl SDK、已构建的目标依赖（同上，去掉 systemd 和 GTest，加 ubus、ubox、blobmsg_json 和 json-c）。导出 `STAGING_DIR`、`TARGET_STAGING`（target-* 根目录）、`OPENWRT_CXX`（编译器绝对路径）、`HOST_PROTOC`，运行 `sh build.sh openwrt`。使用 ARMv8-A 基线。需确认目标运行库 ABI、固件空间和实际 `rc`/`service` 对象；目前未完成 SDK 链接、运行库打包及真机验收。
+- Linux x64：CMake、Ninja、GCC 13 或相当编译器，安装 pkg-config、binutils、zlib、libcap、libwebsockets、libcurl ≥7.85、OpenSSL、Protobuf（含匹配的 protoc）、toml++、GoogleTest 和 libsystemd 开发包。执行 `sh build.sh`。未包含 libsystemd 时服务和启动页不可用。原生 CI 的包名在 `.github/workflows/test.yml`。Linux 预设静态链接 protobuf-lite 和 libwebsockets，并使用头文件版 toml++。仍需要与构建平台兼容的 glibc、libstdc++、libcurl、OpenSSL、libcap 和（若构建时启用）libsystemd 等运行库。打包阶段会清除 LD_LIBRARY_PATH 试运行。详见 [Linux 实测](docs/linux-validation.md)。
+- OpenWrt 25.12 ARM64 使用 ARMv8-A 基线。在 Linux 构建机上准备 ARM64 musl SDK、目标依赖（去掉 systemd 和 GTest，加 ubus、ubox、blobmsg_json 和 json-c）。导出 `STAGING_DIR`、`TARGET_STAGING`（target-* 根目录）、`OPENWRT_CXX`（编译器绝对路径）、`HOST_PROTOC`，运行 `sh build.sh openwrt`。已在 ImmortalWrt 25.12.2 上验证独立交叉构建。通用 SDK 流程和其他固件 ABI 仍需验证。详见 [ARM64 实测](docs/openwrt-validation.md)。
 
 构建输出在 `dist`。Windows/Linux 构建会先执行 CTest。OpenWrt 交叉构建不替代实机测试。v2 协议源为 `protocol/wushang.proto`；变更需同步 Dashboard 副本、生成代码和两端 `protocol/SHA256SUMS`，并验证 Hello 黄金样例 `0a020802`。
+
+安装 Python 的 websockets 10–13 和 OpenSSL 命令行工具后，运行 `python tests/reconnect.py build/linux/wushang-agent`（Windows 用 `build/wushang-agent.exe`）。测试仅监听本地回环地址，在临时目录生成短期证书并验证同一 Agent 进程连续断线三次后仍上报新状态。
 
 ## 安装和配对
 
