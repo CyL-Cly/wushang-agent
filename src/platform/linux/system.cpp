@@ -283,6 +283,27 @@ void devices(Sample &a, bool details) {
   }
 }
 void sensors(Sample &a) {
+  // Package, core and GPU junction temperatures are often exposed only via hwmon.
+  each("/sys/class/hwmon", [&](string device) {
+    if (!device.starts_with("hwmon"))
+      return;
+    string dir = "/sys/class/hwmon/" + device + "/", chip = line(dir + "name");
+    each(dir, [&](string file) {
+      if (!file.starts_with("temp") || !file.ends_with("_input") || a.state.temperatures_size() >= 128)
+        return;
+      auto raw = line(dir + file);
+      if (!signedDigits(raw))
+        return;
+      double value = strtoll(raw.c_str(), nullptr, 10) / 1000.;
+      if (value <= 0 || value > 160)
+        return;
+      auto label = line(dir + file.substr(0, file.size() - 6) + "_label");
+      auto *sensor = a.state.add_temperatures();
+      sensor->set_name(chip + " " + (label.empty() ? file : label));
+      sensor->set_temperature(value);
+      metrics(add(a.performance, "sensor:" + device + ":" + file, sensor->name()))["temperature"] = value;
+    });
+  });
   each("/sys/class/thermal", [&](string n) {
     if (!n.starts_with("thermal_zone"))
       return;

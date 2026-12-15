@@ -2,10 +2,13 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <iphlpapi.h>
 #include <winternl.h>
+#include <d3dkmthk.h>
 #include <powrprof.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -151,6 +154,40 @@ static wstring registry(HKEY root, const wchar_t *key, const wchar_t *value) {
   DWORD n = sizeof b;
   return RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, b, &n) == ERROR_SUCCESS ? b : L"";
 }
+// Match DXGI adapters to PDH instances by LUID. A physical index alone is
+// not unique on hybrid systems. Missing counters remain unknown.
+static void adapterDetails(Rows &rows) {
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+    return;
+  for (UINT i = 0; i < 64; ++i) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(i, &adapter)))
+      break;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)) || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+      continue;
+    char id[64];
+    sprintf_s(id, "gpu:luid_0x%08x_0x%08x_phys_0", UINT(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart);
+    auto it = rows.find(id);
+    if (it == rows.end())
+      continue;
+    labels(it->second)["name"] = utf(desc.Description);
+    auto &m = metrics(it->second);
+    if (m.contains("dedicated") && desc.DedicatedVideoMemory)
+      m["capacity"] = double(desc.DedicatedVideoMemory);
+    D3DKMT_OPENADAPTERFROMLUID open{};
+    open.AdapterLuid = desc.AdapterLuid;
+    if (D3DKMTOpenAdapterFromLuid(&open) != 0)
+      continue;
+    D3DKMT_ADAPTER_PERFDATA data{};
+    D3DKMT_QUERYADAPTERINFO query{open.hAdapter, KMTQAITYPE_ADAPTERPERFDATA, &data, sizeof(data)};
+    if (!D3DKMTQueryAdapterInfo(&query) && data.Temperature && data.Temperature < 1600)
+      m["temperature"] = data.Temperature / 10.;
+    D3DKMT_CLOSEADAPTER close{open.hAdapter};
+    D3DKMTCloseAdapter(&close);
+  }
+}
 static void counters(Rows &rows, bool detailed) {
   struct Query {
     PDH_HQUERY h{};
@@ -164,6 +201,7 @@ static void counters(Rows &rows, bool detailed) {
                {"write", L"\\PhysicalDisk(*)\\Disk Write Bytes/sec"},
                {"iops", L"\\PhysicalDisk(*)\\Disk Transfers/sec"},
                {"busy", L"\\PhysicalDisk(*)\\% Disk Time"},
+               {"dedicated", L"\\GPU Adapter Memory(*)\\Dedicated Usage"},
                {"gpu", L"\\GPU Engine(*)\\Utilization Percentage"}}) {
         PDH_HCOUNTER c;
         if (!PdhAddEnglishCounterW(h, name, 0, &c))
@@ -179,7 +217,7 @@ static void counters(Rows &rows, bool detailed) {
   if (!q.h || PdhCollectQueryData(q.h))
     return;
   for (auto &[k, c] : q.items) {
-    if (!detailed && (k == "gpu" || k == "cpu"))
+    if (!detailed && (k == "gpu" || k == "cpu" || k == "dedicated"))
       continue;
     DWORD bytes = 0, n = 0;
     if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, nullptr) != PDH_MORE_DATA ||
@@ -193,18 +231,31 @@ static void counters(Rows &rows, bool detailed) {
       if (!v[i].szName || v[i].FmtValue.CStatus > 1 || !std::isfinite(v[i].FmtValue.doubleValue))
         continue;
       auto id = utf(v[i].szName);
+      if (k == "gpu" || k == "dedicated") {
+        // PDH may uppercase the hexadecimal digits in an adapter LUID.
+        auto first = id.find("luid_");
+        auto end = id.find("_phys_", first);
+        if (first == string::npos || end == string::npos)
+          continue;
+        for (auto index = first; index < end; ++index)
+          if (id[index] >= 'A' && id[index] <= 'F')
+            id[index] += 'a' - 'A';
+      }
       double val = v[i].FmtValue.doubleValue;
       if (id == "_Total")
         continue;
       if (k == "cpu") {
         metrics(rows.at("cpu"))["core " + id] = val;
+      } else if (k == "dedicated") {
+        metrics(add(rows, "gpu:" + id, id))["dedicated"] = val;
       } else if (k == "gpu") {
+        auto start = id.find("luid_");
         auto a = id.find("phys_");
         auto b = id.find("_eng_", a);
-        if (a == string::npos || b == string::npos)
+        if (start > a || a == string::npos || b == string::npos)
           continue;
         string gpu = "GPU " + id.substr(a + 5, b - a - 5);
-        auto &m = metrics(add(rows, "gpu:" + gpu, gpu));
+        auto &m = metrics(add(rows, "gpu:" + id.substr(start, b - start), gpu));
         auto engine = id.substr(b + 5);
         m[engine] += val;
         m["gpu"] = min(100., max(m["gpu"], m[engine]));
@@ -386,6 +437,7 @@ Sample systemSample(bool detailed) {
   counters(rows, detailed || now >= nextGPU);
   if (detailed || now >= nextGPU) {
     nextGPU = now + 10s;
+    adapterDetails(rows);
     gpuCache.clear();
     for (auto &[key, row] : rows)
       if (key.starts_with("gpu:"))
@@ -436,9 +488,20 @@ Sample systemSample(bool detailed) {
     }
   }
   for (auto &[k, r] : rows)
-    if (k.starts_with("gpu:")) {
+    if (k.starts_with("gpu:") && r.metrics().contains("gpu")) {
       h.add_gpu(r.labels().at("name"));
       s.add_gpu(r.metrics().at("gpu"));
+      auto *g = s.add_gpus();
+      g->set_utilization(r.metrics().at("gpu"));
+      if (r.metrics().contains("capacity")) {
+        g->set_memory_total(uint64_t(r.metrics().at("capacity")) >> 20);
+        g->set_memory_used(uint64_t(r.metrics().at("dedicated")) >> 20);
+      }
+      if (r.metrics().contains("temperature")) {
+        auto *t = s.add_temperatures();
+        t->set_name("GPU " + r.labels().at("name"));
+        t->set_temperature(r.metrics().at("temperature"));
+      }
     }
   return a;
 }

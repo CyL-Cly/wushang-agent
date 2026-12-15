@@ -12,6 +12,7 @@ struct Connection {
   std::deque<ProbeHandle> probes;
   string session, buffer;
   bool closed = false;
+  lws *active = nullptr;
   Clock::time_point ping{}, received = Clock::now();
   void enqueue(const Frame &f) {
     if (closed || queue.size() >= 256 || f.ByteSizeLong() > (2 << 20) ||
@@ -147,9 +148,18 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
           lws_callback_on_writable(w);
       }
       break;
+    case LWS_CALLBACK_WSI_DESTROY:
+      // A failed handshake can destroy the socket before CLIENT_CLOSED.
+      // Never let a late callback from a prior attempt end a new session.
+      if (s->active == w) {
+        s->active = nullptr;
+        s->closed = true;
+      }
+      break;
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
     case LWS_CALLBACK_CLIENT_CLOSED:
-      s->closed = true;
+      if (s->active == w)
+        s->closed = true;
       break;
     default:
       break;
@@ -175,6 +185,7 @@ void run() {
   info.user = &s;
   info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
   info.fd_limit_per_thread = 8;
+  info.connect_timeout_secs = 10;
   if (!config.ca.empty())
     info.client_ssl_ca_filepath = config.ca.c_str();
   auto *ctx = lws_create_context(&info);
@@ -184,6 +195,7 @@ void run() {
     s.received = Clock::now();
     lws_client_connect_info cc{};
     cc.context = ctx;
+    cc.pwsi = &s.active;
     cc.address = config.host.c_str();
     cc.port = config.port;
     cc.path = "/api/v2/agent/connect";
@@ -193,7 +205,14 @@ void run() {
     cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
     if (lws_client_connect_via_info(&cc)) {
       while (!stopping && !s.closed) {
-        if (lws_service(ctx, 100) < 0) {
+        // The timeout argument of lws_service is ignored. Schedule an
+        // explicit wake-up while a connection is still being negotiated.
+        lws_sorted_usec_list_t wake{};
+        if (s.session.empty())
+          lws_sul_schedule(ctx, 0, &wake, [](lws_sorted_usec_list_t *) {}, 1000000);
+        const auto result = lws_service(ctx, 0);
+        lws_sul_cancel(&wake);
+        if (result < 0) {
           stopping = true;
           break;
         }

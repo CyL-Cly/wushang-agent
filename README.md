@@ -25,6 +25,8 @@ Agent 只主动连接本地配置指定的一台面板，不开放监听端口�
 | Linux | x86_64 | systemd | 已在 Ubuntu 24.04 LTS 验证；运行库须与构建环境兼容 |
 | OpenWrt 系列 | ARM64 | procd / ubus | 面向 OpenWrt 25.12；已在 ImmortalWrt 25.12.2 实测，其他固件仍需验证 ABI |
 
+Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显存，并读取驱动公开的 WDDM 温度。Linux 同时读取 thermal 和 hwmon 温度传感器。缺少驱动支持的读数保持未知。
+
 详细验证范围及未验收项见 [Linux 验证记录](docs/linux-validation.md) 和 [OpenWrt 验证记录](docs/openwrt-validation.md)。
 
 ## 快速开始
