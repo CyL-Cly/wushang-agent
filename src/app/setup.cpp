@@ -7,6 +7,7 @@
 #include <cctype>
 #include <random>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <istream>
 #include <ostream>
@@ -297,26 +298,51 @@ void pairDevice(const string &code) {
   writeAtomic(config.token, requestCredential(code));
   std::cout << "Paired\n";
 }
+static string serverList(const std::vector<Config> &servers, bool started) {
+  std::ostringstream out;
+  out << "\n当前服务器：" << (servers.empty() ? "暂无" : "") << "\n";
+  for (size_t i = 0; i < servers.size(); ++i) {
+    const auto &server = servers[i];
+    out << i + 1 << "）" << endpoint(server) << " ";
+    if (server.credential.size() != 64)
+      out << "未配对";
+    else if (connected(server.token))
+      out << "已连接";
+    else if (started)
+      out << "连接中，失败后自动重试";
+    else
+      out << "未连接（输入 D 启动服务）";
+    out << "\n";
+  }
+  return out.str();
+}
 int menu(const fs::path &file, std::istream &input, std::ostream &output) {
   selectFile(file);
   std::jthread local;
+  bool started = false;
   while (!stopping) {
     auto doc = document(true);
     auto servers = decode(doc);
-    output << "\n当前服务器：" << (servers.empty() ? "暂无" : "") << "\n";
-    for (size_t i = 0; i < servers.size(); ++i) {
-      auto &server = servers[i];
-      output << i + 1 << "）" << endpoint(server) << " "
-             << (server.credential.size() != 64 ? "未配对"
-                 : connected(server.token)      ? "已连接"
-                                                : "未连接")
-             << "\n";
-    }
-    output << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\n"
-              "回车刷新，Q 退出\n请选择： "
-           << std::flush;
+    auto display = serverList(servers, started);
+    auto show = [&] {
+      output << display
+             << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\n"
+                "状态自动更新，回车刷新，Q 退出\n请选择： "
+             << std::flush;
+    };
+    show();
+    // Keep a single pending line read. A Welcome or disconnect can arrive
+    // while the menu is idle. Never redraw over a pairing or confirmation prompt.
     string choice;
-    if (!std::getline(input, choice))
+    auto line = std::async(std::launch::async, [&] { return bool(std::getline(input, choice)); });
+    while (line.wait_for(500ms) == std::future_status::timeout) {
+      auto next = serverList(servers, started);
+      if (display != next) {
+        display = std::move(next);
+        show();
+      }
+    }
+    if (!line.get())
       break;
     choice = trim(choice);
     if (choice.empty())
@@ -349,7 +375,7 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         if (std::ranges::none_of(servers, [](const Config &cfg) { return cfg.credential.size() == 64; }))
           throw std::runtime_error("请先使用 C 完成配对");
         if (startService(configPath))
-          output << "系统服务已启动，按回车刷新连接状态。\n";
+          output << "系统服务已启动，正在检查连接。\n";
         else if (local.joinable() ||
                  std::ranges::any_of(servers, [](const Config &s) { return connected(s.token); }))
           output << "Agent 已在运行。\n";
@@ -363,8 +389,9 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
               stopping = true;
             }
           });
-          output << "独立模式已启动，回车刷新，退出菜单将停止连接。\n";
+          output << "独立模式已启动，退出菜单将停止连接。\n";
         }
+        started = true;
         continue;
       }
       string number;

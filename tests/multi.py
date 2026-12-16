@@ -49,7 +49,7 @@ async def exercise(binary, work):
             assert "配对成功" in out and token not in out and code not in out, out
         return port, token
 
-    async def listen(stack, port, token):
+    async def listen(stack, port, token, welcome=None):
         states = asyncio.Queue()
         sockets = []
 
@@ -58,6 +58,8 @@ async def exercise(binary, work):
                 assert ws.request_headers["Authorization"] == "Device " + token
                 assert (await ws.recv()).startswith(b"\x0a")
                 sockets.append(ws)
+                if welcome is not None:
+                    await asyncio.wait_for(welcome.wait(), 8)
                 await ws.send(b"\x12\x05\x08\x02\x12\x01X")
                 async for packet in ws:
                     if packet.startswith(b"\x22"):
@@ -90,14 +92,25 @@ async def exercise(binary, work):
     assert cfg.read_bytes() == before
     assert "未连接" in await menu("B\n1\nn\nE\nno\n")
     async with AsyncExitStack() as stack:
-        next1, connections = await listen(stack, *first)
+        welcome = asyncio.Event()
+        next1, connections = await listen(stack, *first, welcome)
         proc = await asyncio.create_subprocess_exec(binary, "setup", cfg, cwd=work,
                                                      stdin=asyncio.subprocess.PIPE,
                                                      stdout=asyncio.subprocess.PIPE)
         try:
             proc.stdin.write(b"D\n")
             await proc.stdin.drain()
+            pending = f"1）127.0.0.1:{first[0]} 连接中".encode()
+            await asyncio.wait_for(proc.stdout.readuntil(pending), 5)
+            welcome.set()
             stable = await next1()
+            # A delayed Welcome must update the existing menu without a second keypress.
+            online = f"1）127.0.0.1:{first[0]} 已连接".encode()
+            await asyncio.wait_for(proc.stdout.readuntil(online), 5)
+            stable.transport.abort()
+            await asyncio.wait_for(proc.stdout.readuntil(pending), 5)
+            stable = await next1()
+            await asyncio.wait_for(proc.stdout.readuntil(online), 5)
             second = await pair("A")
             next2, _ = await listen(stack, *second)
             ws = await next2()
@@ -113,7 +126,7 @@ async def exercise(binary, work):
             assert second[1] not in [p.read_text() for p in work.glob("*.token")]
             assert "已删除" in await menu("b\n2\ny\n")
             await asyncio.wait_for(ws.wait_closed(), 10)
-            assert await next1() is stable and not stable.closed and len(connections) == 1
+            assert await next1() is stable and not stable.closed and len(connections) == 2
             assert (await menu()).count("已连接") == 1
             assert "暂无" in await menu("b\n1\ny\n")
             await asyncio.wait_for(stable.wait_closed(), 10)
