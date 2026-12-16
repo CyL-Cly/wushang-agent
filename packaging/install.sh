@@ -28,9 +28,21 @@ chmod 700 /etc/wushang
 cfg=/etc/wushang/config.toml
 if [ ! -f "$cfg" ]; then
   [ -f config.toml ] || { echo 'Edit a copy of config.example.toml named config.toml first'; exit 1; }
+  tokens=$(./wushang-agent token-files config.toml)
+  set -- $tokens
+  for token do
+    [ ! -e "/etc/wushang/$token" ] || { echo 'Credential conflict in installation directory'; exit 1; }
+    [ "$#" = 1 ] || [ -s "$token" ] || { echo 'Pair all servers first'; exit 1; }
+  done
+  for token do
+    if [ -s "$token" ]; then cp "$token" "/etc/wushang/$token"; fi
+  done
   cp config.toml "$cfg"
+else
+  tokens=$(./wushang-agent token-files "$cfg")
+  set -- $tokens
 fi
-if [ ! -s /etc/wushang/device.token ]; then
+if [ "$#" = 1 ] && [ ! -s "/etc/wushang/$1" ]; then
   echo 'Pairing code:'
   trap 'stty echo' EXIT
   stty -echo

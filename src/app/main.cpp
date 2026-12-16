@@ -12,6 +12,7 @@ using namespace agent;
 namespace fs = std::filesystem;
 #ifdef _WIN32
 static SERVICE_STATUS_HANDLE handle;
+static std::vector<Config> serviceServers;
 void WINAPI handler(DWORD code) {
   if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN)
     stopping = true;
@@ -23,13 +24,20 @@ void WINAPI serviceMain(DWORD, LPWSTR *) {
   SERVICE_STATUS state{SERVICE_WIN32_OWN_PROCESS, SERVICE_RUNNING,
                        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN};
   SetServiceStatus(handle, &state);
-  run();
+  try {
+    run(serviceServers);
+  } catch (...) {
+    state.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+    state.dwServiceSpecificExitCode = 1;
+  }
   state.dwCurrentState = SERVICE_STOPPED;
   SetServiceStatus(handle, &state);
 }
 #endif
 int main(int argc, char **argv) {
-#ifndef _WIN32
+#ifdef _WIN32
+  SetConsoleOutputCP(CP_UTF8);
+#else
   umask(0077);
   signal(SIGPIPE, SIG_IGN);
 #endif
@@ -53,28 +61,41 @@ int main(int argc, char **argv) {
     fs::path file = argc > 2 ? fs::path(argv[2]) : fs::path("config.toml");
     if (mode == "setup") {
       if (argc <= 2)
-        file = fs::absolute(argv[0]).parent_path() / "config.toml";
-      return setup::interactive(file, std::cin, std::cout);
+        file = setup::defaultConfig();
+      return setup::menu(file, std::cin, std::cout);
     }
-    setup::configure(file);
+    auto servers = setup::configure(file);
+    if (mode == "token-files") {
+      // Installers need the validated basenames only, never the keys.
+      if (servers.empty())
+        throw std::runtime_error("add a server before installation");
+      for (const auto &server : servers)
+        std::cout << server.token << "\n";
+      return 0;
+    }
     if (mode == "pair") {
+      if (servers.size() != 1)
+        throw std::runtime_error("use the menu to pair a specific server");
+      config = servers.front();
       string code;
       if (!(std::cin >> code))
         throw std::runtime_error("pairing code is required");
       setup::pairDevice(code);
       return 0;
     }
-    if (config.credential.size() != 64)
+    if (!servers.empty() &&
+        std::ranges::none_of(servers, [](const auto &s) { return s.credential.size() == 64; }))
       throw std::runtime_error("pair device first");
 #ifdef _WIN32
     if (mode == "service") {
+      serviceServers = std::move(servers);
       SERVICE_TABLE_ENTRYW entries[] = {{const_cast<LPWSTR>(L"WushangAgent"), serviceMain}, {}};
       return StartServiceCtrlDispatcherW(entries) ? 0 : 1;
     }
 #endif
     if (mode != "run")
       return 2;
-    run();
+    run(servers);
   } catch (const std::exception &e) {
     std::cerr << "Agent startup failed: " << e.what() << "\n";
     return 1;

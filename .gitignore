@@ -11,4 +11,7 @@
 *.pfx
 *.p12
 *.token
+*.token.tmp
+__pycache__/
+config.toml.tmp
 config.toml

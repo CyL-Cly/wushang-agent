@@ -82,9 +82,9 @@ struct Usage {
 };
 Rows processes() {
   Rows rows;
-  static map<string, Usage> old;
+  static thread_local map<string, Usage> old;
   map<string, Usage> next;
-  static auto last = Clock::now();
+  static thread_local auto last = Clock::now();
   auto now = Clock::now();
   double dt = chrono::duration<double>(now - last).count();
   last = now;
@@ -213,7 +213,7 @@ static void counters(Rows &rows, bool detailed) {
         PdhCloseQuery(h);
     }
   };
-  static Query q;
+  static thread_local Query q;
   if (!q.h || PdhCollectQueryData(q.h))
     return;
   for (auto &[k, c] : q.items) {
@@ -325,7 +325,7 @@ Sample systemSample(bool detailed) {
   FILETIME idle{}, kernel{}, user{};
   GetSystemTimes(&idle, &kernel, &user);
   uint64_t total = ticks(kernel) + ticks(user), free = ticks(idle);
-  static uint64_t old = 0, oldFree = 0, oldKernel = 0;
+  static thread_local uint64_t old = 0, oldFree = 0, oldKernel = 0;
   auto activeKernel = ticks(kernel) - free;
   if (old && total > old) {
     s.set_cpu(clamp(100. - 100. * (free - oldFree) / (total - old), 0., 100.));
@@ -374,11 +374,11 @@ Sample systemSample(bool detailed) {
       s.set_disk_used(s.disk_used() + size.QuadPart - avail.QuadPart);
     }
   }
-  static auto last = Clock::now();
+  static thread_local auto last = Clock::now();
   auto now = Clock::now();
   double dt = chrono::duration<double>(now - last).count();
   last = now;
-  static map<string, std::pair<uint64_t, uint64_t>> prev;
+  static thread_local map<string, std::pair<uint64_t, uint64_t>> prev;
   PMIB_IF_TABLE2 table{};
   if (!GetIfTable2(&table)) {
     for (ULONG i = 0; i < table->NumEntries; i++) {
@@ -432,8 +432,8 @@ Sample systemSample(bool detailed) {
     if (!GetUdpStatisticsEx(&u, af))
       s.set_udp_conn_count(s.udp_conn_count() + u.dwNumAddrs);
   }
-  static auto nextGPU = Clock::time_point{};
-  static Rows gpuCache;
+  static thread_local auto nextGPU = Clock::time_point{};
+  static thread_local Rows gpuCache;
   counters(rows, detailed || now >= nextGPU);
   if (detailed || now >= nextGPU) {
     nextGPU = now + 10s;

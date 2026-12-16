@@ -5,6 +5,7 @@
 #include <toml++/toml.h>
 #endif
 #include <cctype>
+#include <random>
 #include <fstream>
 #include <iostream>
 #include <istream>
@@ -43,8 +44,8 @@ int parsePort(const string &value) {
     throw std::runtime_error("invalid server port");
   return port;
 }
-void load(const toml::table &values) {
-  config = Config{};
+Config load(const toml::table &values) {
+  Config config;
   config.host = values["host"].value_or("");
   config.port = values["port"].value_or(443);
   config.ca = values["ca"].value_or("");
@@ -60,10 +61,7 @@ void load(const toml::table &values) {
   loadSet("interfaces", config.interfaces);
   loadSet("disks", config.disks);
   loadSet("private_targets", config.privateTargets);
-}
-string readFile(const fs::path &file) {
-  std::ifstream input(file, std::ios::binary);
-  return string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  return config;
 }
 void writeAtomic(const fs::path &file, const string &content) {
   auto temporary = file;
@@ -94,7 +92,7 @@ void writeAtomic(const fs::path &file, const string &content) {
 string requestCredential(const string &code) {
   auto key = agent::pair(trim(code));
   if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != string::npos)
-    throw std::runtime_error("pairing failed; check the HTTPS server address and pairing code");
+    throw std::runtime_error("配对失败，请检查 HTTPS 地址、证书和配对码");
   return key;
 }
 void addDefaults(toml::table &values) {
@@ -149,67 +147,252 @@ Address parseAddress(const string &input) {
   address.port = port.empty() && value.back() != ':' ? 443 : parsePort(port);
   return address;
 }
-void configure(const fs::path &file) {
-  auto absolute = fs::absolute(file);
-  auto values = toml::parse_file(absolute.string());
-  load(values);
-  if (!validHost(config.host) || config.port < 1 || config.port > 65535)
-    throw std::runtime_error("invalid address in configuration");
-  fs::current_path(absolute.parent_path());
-  std::ifstream(absolute.parent_path() / "device.token") >> config.credential;
+namespace {
+fs::path configPath;
+bool validToken(const string &name) {
+  return name == "device.token" ||
+         (name.size() == 29 && name.starts_with("device-") && name.ends_with(".token") &&
+          name.substr(7, 16).find_first_not_of("0123456789abcdef") == string::npos);
 }
-void pairDevice(const string &code) {
-  writeAtomic(fs::current_path() / "device.token", requestCredential(code));
-  std::cout << "Paired\n";
+string newToken() {
+  std::random_device random;
+  string name = "device-";
+  for (int i = 0; i < 16; ++i)
+    name += "0123456789abcdef"[random() % 16];
+  name += ".token";
+  if (fs::exists(name))
+    throw std::runtime_error("credential filename conflict");
+  return name;
 }
-int interactive(const fs::path &file, std::istream &input, std::ostream &output) {
-  auto absolute = fs::absolute(file);
-  auto token = absolute.parent_path() / "device.token";
-  bool hadConfig = fs::exists(absolute);
-  string previousConfig = hadConfig ? readFile(absolute) : string{};
-  toml::table values = hadConfig ? toml::parse_file(absolute.string()) : toml::table{};
-  load(values);
-  output << "Wushang Agent setup\n";
-  if (fs::exists(token))
-    output << "The existing device credential will be replaced only after pairing succeeds.\n";
-  output << "Server address (https://host[:port]): " << std::flush;
-  string server;
-  if (!std::getline(input, server))
-    throw std::runtime_error("server address is required");
-  auto address = parseAddress(server);
-  output << "Pairing code: " << std::flush;
-  string code;
-  if (!std::getline(input, code) || trim(code).empty())
-    throw std::runtime_error("pairing code is required");
-  config.host = address.host;
-  config.port = address.port;
-  fs::current_path(absolute.parent_path());
-  auto key = requestCredential(code);
-  values.insert_or_assign("host", address.host);
-  values.insert_or_assign("port", address.port);
-  addDefaults(values);
+string endpoint(const Config &cfg) {
+  string name = cfg.host.find(':') == string::npos ? cfg.host : "[" + cfg.host + "]";
+  return cfg.port == 443 ? name : name + ":" + std::to_string(cfg.port);
+}
+string normalized(const Config &cfg) {
+  auto name = endpoint(cfg);
+  for (auto &c : name)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return name;
+}
+// Convert the old single-server document in memory. Persist it only on a successful edit.
+toml::table document(bool allowMissing = false) {
+  toml::table doc;
+  if (!allowMissing || fs::exists(configPath)) {
+    std::ifstream input(configPath);
+    if (!input)
+      throw std::runtime_error("cannot open configuration");
+    doc = toml::parse(input);
+  }
+  if (doc.contains("servers")) {
+    if (!doc["servers"].is_array() || doc.contains("host"))
+      throw std::runtime_error("invalid servers array");
+  } else {
+    toml::array entries;
+    if (doc.contains("host")) {
+      doc.insert_or_assign("token", "device.token");
+      entries.push_back(std::move(doc));
+      doc = toml::table{};
+    } else if (!allowMissing)
+      throw std::runtime_error("no server address in configuration");
+    doc.insert("servers", std::move(entries));
+  }
+  return doc;
+}
+std::vector<Config> decode(const toml::table &doc) {
+  std::vector<Config> servers;
+  std::set<string> names, tokens;
+  for (auto &entry : *doc["servers"].as_array()) {
+    if (!entry.is_table())
+      throw std::runtime_error("invalid server entry");
+    auto cfg = load(*entry.as_table());
+    cfg.token = (*entry.as_table())["token"].value_or("");
+    if (!validHost(cfg.host) || cfg.port < 1 || cfg.port > 65535 || !validToken(cfg.token) ||
+        !tokens.insert(cfg.token).second || !names.insert(normalized(cfg)).second)
+      throw std::runtime_error("invalid or duplicate server address or token filename");
+    std::ifstream(cfg.token) >> cfg.credential;
+    servers.push_back(std::move(cfg));
+  }
+  return servers;
+}
+void selectFile(const fs::path &file) {
+  configPath = fs::absolute(file);
+  fs::current_path(configPath.parent_path());
+}
+// Another menu can change the numbered list while a prompt is open.
+void ensureCurrent(const toml::table &doc) {
+  if (document(true) != doc)
+    throw std::runtime_error("服务器列表已变更，请重新选择");
+}
+void save(const toml::table &doc) {
   std::ostringstream serialized;
-  serialized << values;
-  bool configSaved = false;
+  serialized << doc << '\n';
+  writeAtomic(configPath, serialized.str());
+}
+void removeToken(const string &name, std::ostream &out) {
+  std::error_code error;
+  fs::remove(name, error);
+  if (error)
+    out << "旧凭据未能移除，请手动清理 " << name << "\n";
+}
+bool prompt(std::istream &in, std::ostream &out, const string &label, string &value) {
+  out << label << std::flush;
+  if (!std::getline(in, value))
+    return false;
+  value = trim(value);
+  return !value.empty();
+}
+void editServer(toml::table &doc, const std::vector<Config> &servers, size_t index, std::istream &in,
+                std::ostream &out) {
+  auto &entries = *doc["servers"].as_array();
+  bool adding = index == entries.size();
+  string address, code;
+  if (!prompt(in, out, "服务器地址（HTTPS，回车取消）：", address))
+    return;
+  auto parsed = parseAddress(address);
+  auto values = adding ? toml::table{} : *entries[index].as_table();
+  // A new server never inherits another panel's management permissions.
+  if (adding && doc["ca"].is_string())
+    values.insert("ca", doc["ca"].value_or(""));
+  values.insert_or_assign("host", parsed.host);
+  values.insert_or_assign("port", parsed.port);
+  addDefaults(values);
+  config = load(values);
+  for (size_t i = 0; i < servers.size(); ++i)
+    if (i != index && normalized(servers[i]) == normalized(config))
+      throw std::runtime_error("该服务器已存在");
+  if (!adding && normalized(servers[index]) != normalized(config)) {
+    values.insert_or_assign("management", false);
+    values.insert_or_assign("private_targets", toml::array{});
+  }
+  if (!prompt(in, out, "一次性配对码（回车取消）：", code))
+    return;
+  ensureCurrent(doc);
+  auto key = requestCredential(code);
+  ensureCurrent(doc);
+  auto token = servers.empty() && !fs::exists("device.token") ? string("device.token") : newToken();
+  values.insert_or_assign("token", token);
+  if (adding)
+    entries.push_back(std::move(values));
+  else
+    *entries[index].as_table() = std::move(values);
+  // Publish the endpoint and its new credential reference together.
+  writeAtomic(token, key);
   try {
-    writeAtomic(absolute, serialized.str());
-    configSaved = true;
-    writeAtomic(token, key);
+    save(doc);
   } catch (...) {
-    if (configSaved) {
-      if (hadConfig)
-        writeAtomic(absolute, previousConfig);
-      else {
-        std::error_code error;
-        fs::remove(absolute, error);
-        if (error)
-          throw std::runtime_error("cannot save credential or remove the incomplete configuration");
-      }
-    }
+    removeToken(token, out);
     throw;
   }
-  output << "Paired successfully.\nConfiguration: " << absolute.string()
-         << "\nStart the agent with the 'run' command and this configuration file.\n";
+  if (!adding)
+    removeToken(servers[index].token, out);
+  out << "配对成功，已保存。\n";
+}
+} // namespace
+std::vector<Config> readServers() { return decode(document()); }
+std::vector<Config> configure(const fs::path &file) {
+  selectFile(file);
+  return readServers();
+}
+void pairDevice(const string &code) {
+  writeAtomic(config.token, requestCredential(code));
+  std::cout << "Paired\n";
+}
+int menu(const fs::path &file, std::istream &input, std::ostream &output) {
+  selectFile(file);
+  std::jthread local;
+  while (!stopping) {
+    auto doc = document(true);
+    auto servers = decode(doc);
+    output << "\n当前服务器：" << (servers.empty() ? "暂无" : "") << "\n";
+    for (size_t i = 0; i < servers.size(); ++i) {
+      auto &server = servers[i];
+      output << i + 1 << "）" << endpoint(server) << " "
+             << (server.credential.size() != 64 ? "未配对"
+                 : connected(server.token)      ? "已连接"
+                                                : "未连接")
+             << "\n";
+    }
+    output << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\n"
+              "回车刷新，Q 退出\n请选择： "
+           << std::flush;
+    string choice;
+    if (!std::getline(input, choice))
+      break;
+    choice = trim(choice);
+    if (choice.empty())
+      continue;
+    try {
+      auto action = choice.size() == 1 ? std::toupper(static_cast<unsigned char>(choice[0])) : 0;
+      if (action == 'Q')
+        break;
+      if (action == 'E') {
+        string confirm;
+        if (prompt(input, output, "确认卸载系统服务及已安装的程序？配置和凭据将保留。输入 YES 确认：",
+                   confirm) &&
+            confirm == "YES") {
+          uninstallService(configPath);
+          output << "卸载完成。请在各面板撤销不再使用的节点。\n";
+          return 0;
+        }
+        continue;
+      }
+      if (action == 'A') {
+        editServer(doc, servers, servers.size(), input, output);
+        continue;
+      }
+      if (action != 'B' && action != 'C' && action != 'D')
+        throw std::runtime_error("请选择 A–E 或 Q");
+      if (servers.empty())
+        throw std::runtime_error("请先增加服务器");
+      if (action == 'D') {
+        ensureCurrent(doc);
+        if (std::ranges::none_of(servers, [](const Config &cfg) { return cfg.credential.size() == 64; }))
+          throw std::runtime_error("请先使用 C 完成配对");
+        if (startService(configPath))
+          output << "系统服务已启动，按回车刷新连接状态。\n";
+        else if (local.joinable() ||
+                 std::ranges::any_of(servers, [](const Config &s) { return connected(s.token); }))
+          output << "Agent 已在运行。\n";
+        else {
+          local = std::jthread([servers](std::stop_token stop) {
+            std::stop_callback onStop(stop, [] { stopping = true; });
+            try {
+              run(servers);
+            } catch (const std::exception &e) {
+              std::cerr << "启动失败：" << e.what() << "\n";
+              stopping = true;
+            }
+          });
+          output << "独立模式已启动，回车刷新，退出菜单将停止连接。\n";
+        }
+        continue;
+      }
+      string number;
+      if (!prompt(input, output, "服务器编号（回车取消）：", number))
+        continue;
+      size_t index = 0;
+      while (index < servers.size() && std::to_string(index + 1) != number)
+        ++index;
+      if (index == servers.size())
+        throw std::runtime_error("服务器编号无效");
+      if (action == 'C') {
+        editServer(doc, servers, index, input, output);
+      } else {
+        string confirm;
+        if (prompt(input, output, "确认删除 " + endpoint(servers[index]) + " 及本地凭据？[y/N] ", confirm) &&
+            (confirm == "y" || confirm == "Y")) {
+          ensureCurrent(doc);
+          auto &entries = *doc["servers"].as_array();
+          entries.erase(entries.begin() + index);
+          save(doc);
+          removeToken(servers[index].token, output);
+          output << "已删除，请在对应面板撤销节点。\n";
+        }
+      }
+    } catch (const std::exception &e) {
+      output << "操作失败：" << e.what() << "\n";
+    }
+  }
   return 0;
 }
 } // namespace agent::setup

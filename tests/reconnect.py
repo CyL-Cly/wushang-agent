@@ -12,7 +12,7 @@ from pathlib import Path
 from websockets.legacy.server import serve
 
 
-async def exercise(binary, work):
+def make_tls(work):
     cert, key = work / "test.pem", work / "test.key"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -22,6 +22,11 @@ async def exercise(binary, work):
     )
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
+    return tls
+
+
+async def exercise(binary, work):
+    tls = make_tls(work)
     token = secrets.token_hex(32)
     (work / "device.token").write_text(token, encoding="ascii")
     done = asyncio.get_running_loop().create_future()

@@ -8,7 +8,13 @@ struct Address {
   int port = 443;
 };
 Address parseAddress(const string &input);
-void configure(const std::filesystem::path &file);
+std::vector<Config> configure(const std::filesystem::path &file);
+std::vector<Config> readServers();
+bool connected(const string &token);
+std::shared_ptr<void> markConnected(const string &token);
+std::filesystem::path defaultConfig();
+bool startService(const std::filesystem::path &file);
+void uninstallService(const std::filesystem::path &file);
+int menu(const std::filesystem::path &file, std::istream &input, std::ostream &output);
 void pairDevice(const string &code);
-int interactive(const std::filesystem::path &file, std::istream &input, std::ostream &output);
 } // namespace agent::setup

@@ -6,6 +6,8 @@ extern "C" {
 }
 namespace agent {
 namespace {
+// libubus uses process-wide message buffers.
+std::mutex busMutex;
 struct Request {
   ubus_context *ctx = ubus_connect(nullptr);
   blob_buf msg{};
@@ -36,6 +38,7 @@ struct Request {
 };
 } // namespace
 Rows services(bool startup) {
+  std::lock_guard lock(busMutex);
   Rows rows;
   Request rc, procd;
   blobmsg_add_u8(&rc.msg, "skip_running_check", 1);
@@ -84,31 +87,34 @@ Rows services(bool startup) {
 string control(const Row &r, Action a) {
   if (!unchanged(r, a))
     return "changed";
-  Request q;
-  const char *action = nullptr;
-  switch (a) {
-  case START:
-    action = "start";
-    break;
-  case STOP:
-    action = "stop";
-    break;
-  case RESTART:
-    action = "restart";
-    break;
-  case ENABLE:
-    action = "enable";
-    break;
-  case DISABLE:
-    action = "disable";
-    break;
-  default:
-    return "unsupported";
+  {
+    std::lock_guard lock(busMutex);
+    Request q;
+    const char *action = nullptr;
+    switch (a) {
+    case START:
+      action = "start";
+      break;
+    case STOP:
+      action = "stop";
+      break;
+    case RESTART:
+      action = "restart";
+      break;
+    case ENABLE:
+      action = "enable";
+      break;
+    case DISABLE:
+      action = "disable";
+      break;
+    default:
+      return "unsupported";
+    }
+    blobmsg_add_string(&q.msg, "name", r.labels().at("service").c_str());
+    blobmsg_add_string(&q.msg, "action", action);
+    if (!q.call("rc", "init"))
+      return "unknown";
   }
-  blobmsg_add_string(&q.msg, "name", r.labels().at("service").c_str());
-  blobmsg_add_string(&q.msg, "action", action);
-  if (!q.call("rc", "init"))
-    return "unknown";
   return readBack(r, a);
 }
 } // namespace agent

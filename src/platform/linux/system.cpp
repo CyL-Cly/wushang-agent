@@ -80,7 +80,7 @@ struct Rate {
   }
 };
 void cpuInfo(Sample &a) {
-  static map<string, std::pair<uint64_t, uint64_t>> last;
+  static thread_local map<string, std::pair<uint64_t, uint64_t>> last;
   auto &h = a.host;
   auto &s = a.state;
   static string model = []() {
@@ -99,7 +99,7 @@ void cpuInfo(Sample &a) {
   auto base = line("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency");
   if (numeric(base))
     metrics(row)["base_mhz"] = num(base) / 1000.;
-  static uint64_t lastKernel = 0;
+  static thread_local uint64_t lastKernel = 0;
   ifstream stat("/proc/stat");
   for (string l; getline(stat, l);) {
     auto v = split(l);
@@ -134,7 +134,7 @@ void cpuInfo(Sample &a) {
 void devices(Sample &a, bool details) {
   auto &s = a.state;
   auto &h = a.host;
-  static Rate d;
+  static thread_local Rate d;
   d.begin();
   each("/sys/class/net", [&](const string &name) {
     if (name == "lo")
@@ -456,7 +456,7 @@ Sample systemSample(bool details) {
   return a;
 }
 Rows processes() {
-  static Rate delta;
+  static thread_local Rate delta;
   delta.begin();
   Rows rows;
   const auto hz = sysconf(_SC_CLK_TCK);
@@ -473,7 +473,9 @@ Rows processes() {
     l["status"] = p.status;
     l["path"] = p.path;
     if (p.uid != uid_t(-1)) {
-      auto *pw = getpwuid(p.uid);
+      passwd record{}, *pw = nullptr;
+      char buf[4096];
+      getpwuid_r(p.uid, &record, buf, sizeof(buf), &pw);
       l["user"] = pw ? pw->pw_name : to_string(p.uid);
     }
     m["pid"] = num(pid);

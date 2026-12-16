@@ -12,6 +12,7 @@ jobs:
       - run: |
           sudo apt-get install -y python3-websockets openssl
           /usr/bin/python3 tests/reconnect.py build/linux/wushang-agent
+          /usr/bin/python3 tests/multi.py build/linux/wushang-agent
   windows:
     runs-on: windows-2022
     steps:

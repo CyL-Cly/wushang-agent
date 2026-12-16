@@ -1,4 +1,4 @@
-#include "agent.hpp"
+#include "setup.hpp"
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
@@ -6,6 +6,7 @@ namespace agent {
 struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
+  std::shared_ptr<void> online;
   std::shared_ptr<ProbeBudget> probeBudget;
   std::deque<string> queue;
   size_t queued = 0;
@@ -56,6 +57,7 @@ struct Connection {
       if (!f.has_welcome() || f.welcome().version() != 2 || f.welcome().session().empty())
         return -1;
       session = f.welcome().session();
+      online = setup::markConnected(config.token);
       return 0;
     }
     if (f.has_subscription())
@@ -170,13 +172,18 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
   }
   return 0;
 }
-void run() {
-  lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
+namespace {
+std::mutex contexts;
+void closeContext(lws_context *ctx) {
+  std::lock_guard lock(contexts);
+  lws_context_destroy(ctx);
+}
+void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget) {
+  auto done = [&] { return stopping || stop.stop_requested(); };
   unsigned delay = 1;
   std::mt19937 gen(std::random_device{}());
   // Destroying the last libwebsockets context may call OPENSSL_cleanup().
   // Keep TLS alive across reconnects, but never carry a session or its queued results over.
-  auto probeBudget = std::make_shared<ProbeBudget>();
   Connection s{probeBudget};
   lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
   lws_context_creation_info info{};
@@ -188,10 +195,13 @@ void run() {
   info.connect_timeout_secs = 10;
   if (!config.ca.empty())
     info.client_ssl_ca_filepath = config.ca.c_str();
-  auto *ctx = lws_create_context(&info);
+  std::unique_lock lock(contexts);
+  std::unique_ptr<lws_context, decltype(&closeContext)> context(lws_create_context(&info), closeContext);
+  lock.unlock();
+  auto *ctx = context.get();
   if (!ctx)
     throw std::runtime_error("TLS initialization failed");
-  while (!stopping) {
+  while (!done()) {
     s.received = Clock::now();
     lws_client_connect_info cc{};
     cc.context = ctx;
@@ -204,7 +214,7 @@ void run() {
     cc.alpn = "http/1.1";
     cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
     if (lws_client_connect_via_info(&cc)) {
-      while (!stopping && !s.closed) {
+      while (!done() && !s.closed) {
         // The timeout argument of lws_service is ignored. Schedule an
         // explicit wake-up while a connection is still being negotiated.
         lws_sorted_usec_list_t wake{};
@@ -212,21 +222,70 @@ void run() {
           lws_sul_schedule(ctx, 0, &wake, [](lws_sorted_usec_list_t *) {}, 1000000);
         const auto result = lws_service(ctx, 0);
         lws_sul_cancel(&wake);
-        if (result < 0) {
-          stopping = true;
-          break;
-        }
+        if (result < 0)
+          throw std::runtime_error("socket service failed");
       }
     }
+    if (done())
+      break;
     if (!s.session.empty())
       delay = 1;
     s = Connection{probeBudget};
-    for (unsigned i = delay * 10 + gen() % 10; i && !stopping; --i)
+    for (unsigned i = delay * 10 + gen() % 10; i && !done(); --i)
       std::this_thread::sleep_for(100ms);
     delay = std::min(60u, delay * 2);
   }
-  // Probes abandoned on any reconnect can still be inside libcurl/OpenSSL.
-  // run() is called once per process, so leave TLS teardown to the OS rather
-  // than racing those jobs in OPENSSL_cleanup().
+}
+void worker(std::stop_token stop, Config server, std::shared_ptr<ProbeBudget> budget) {
+  config = std::move(server);
+  while (!stop.stop_requested() && !stopping) {
+    try {
+      serve(stop, budget);
+    } catch (const std::exception &e) {
+      std::cerr << config.host << ": " << e.what() << "\n";
+      for (int i = 0; i < 50 && !stop.stop_requested() && !stopping; ++i)
+        std::this_thread::sleep_for(100ms);
+    }
+  }
+}
+} // namespace
+void run(const std::vector<Config> &servers) {
+  lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
+  // Retain a TLS context until process exit. Destroying the last one on a
+  // reload can shut OpenSSL down underneath a detached curl probe.
+  static lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
+  lws_context_creation_info info{};
+  info.port = CONTEXT_PORT_NO_LISTEN;
+  info.protocols = protocols;
+  info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+  info.fd_limit_per_thread = 8;
+  if (!lws_create_context(&info))
+    throw std::runtime_error("TLS initialization failed");
+  auto budget = std::make_shared<ProbeBudget>();
+  std::map<string, std::pair<Config, std::jthread>> workers;
+  auto apply = [&](const std::vector<Config> &next) {
+    std::erase_if(workers,
+                  [&](const auto &item) { return std::ranges::find(next, item.second.first) == next.end(); });
+    for (const auto &server : next) {
+      if (server.credential.size() == 64 && !workers.contains(server.token))
+        workers.try_emplace(server.token, server, std::jthread(worker, server, budget));
+    }
+  };
+  apply(servers);
+  bool warned = false;
+  while (!stopping) {
+    for (int i = 0; i < 10 && !stopping; ++i)
+      std::this_thread::sleep_for(100ms);
+    if (stopping)
+      break;
+    try {
+      apply(setup::readServers());
+      warned = false;
+    } catch (const std::exception &) {
+      if (!warned)
+        std::cerr << "Cannot reload agent configuration\n";
+      warned = true;
+    }
+  }
 }
 } // namespace agent

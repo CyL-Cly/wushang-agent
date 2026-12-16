@@ -21,12 +21,14 @@ using std::string;
 using Clock = std::chrono::steady_clock;
 using Rows = std::map<string, Row>;
 struct Config {
-  string host, ca, credential;
+  string host, ca, credential, token = "device.token";
+  bool operator==(const Config &) const = default;
   int port = 443;
   bool management = false;
   std::set<string> processes, services, interfaces, disks, privateTargets;
 };
-inline Config config;
+// Each connection and its platform samplers run on one dedicated thread.
+inline thread_local Config config;
 inline std::atomic_bool stopping = false;
 inline const std::set<string> topics{"processes", "performance", "services", "connections", "startup"};
 inline auto &labels(Row &r) { return *r.mutable_labels(); }
@@ -130,6 +132,6 @@ public:
   void tick(const Send &);
   string manage(const ManagementAction &, const string &);
 };
-void run();
+void run(const std::vector<Config> &servers);
 string pair(const string &);
 } // namespace agent
