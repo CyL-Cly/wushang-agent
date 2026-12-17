@@ -38,17 +38,36 @@ static void defaults(CURL *c, const Config &cfg) {
   curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
 #endif
 }
+static string pairingHint(long status) {
+  switch (status) {
+  case 401:
+    return "请使用 10 分钟内生成且未使用的新配对码，仍失败请检查面板日志";
+  case 403:
+    return "请检查面板 HTTPS 和反向代理的 X-Forwarded-Proto 设置";
+  case 404:
+  case 405:
+    return "请检查面板地址及 /api/v2/agent/pair 的反向代理配置";
+  case 429:
+    return "请求过于频繁，请稍后重试";
+  default:
+    if (status >= 300 && status < 400)
+      return "配对不跟随重定向，请使用面板最终的 HTTPS 地址";
+    return "请检查面板地址、反向代理和面板日志";
+  }
+}
 string pair(const string &code) {
   if (code.size() != 64 || code.find_first_not_of("0123456789abcdef") != string::npos)
-    return {};
+    throw std::runtime_error("配对码格式无效，需要 64 位小写十六进制字符");
   Easy c(curl_easy_init(), curl_easy_cleanup);
   if (!c)
-    return {};
+    throw std::runtime_error("配对失败，无法初始化 HTTPS 客户端");
   defaults(c.get(), config);
   auto url = "https://" + (config.host.find(':') != string::npos ? "[" + config.host + "]" : config.host) +
              ":" + std::to_string(config.port) + "/api/v2/agent/pair";
   string out;
   auto *h = curl_slist_append(nullptr, ("X-Pairing-Code: " + code).c_str());
+  if (!h)
+    throw std::runtime_error("配对失败，无法创建请求头");
   curl_easy_setopt(c.get(), CURLOPT_HTTPHEADER, h);
   curl_easy_setopt(c.get(), CURLOPT_URL, url.c_str());
   curl_easy_setopt(c.get(), CURLOPT_POSTFIELDS, "");
@@ -57,7 +76,21 @@ string pair(const string &code) {
   long status = 0;
   curl_easy_getinfo(c.get(), CURLINFO_RESPONSE_CODE, &status);
   curl_slist_free_all(h);
-  return e == CURLE_OK && status == 201 ? out : "";
+  // Never print request headers or response bodies. A large proxy error page
+  // can trigger our write limit, but the HTTP status is still useful.
+  const auto failure = "配对失败 " + url + " ";
+  if (status && status != 201)
+    throw std::runtime_error(failure + "HTTP " + std::to_string(status) + "，" + pairingHint(status));
+  if (e != CURLE_OK && e != CURLE_WRITE_ERROR) {
+    auto message = failure + "curl " + std::to_string(e) + " (" + curl_easy_strerror(e) + ")";
+    if (e == CURLE_PEER_FAILED_VERIFICATION)
+      message += "，请检查系统时间、面板域名和受信任的证书链";
+    throw std::runtime_error(message);
+  }
+  if (status != 201 || e != CURLE_OK || out.size() != 64 ||
+      out.find_first_not_of("0123456789abcdef") != string::npos)
+    throw std::runtime_error(failure + "HTTP " + std::to_string(status) + "，面板返回的设备凭据格式无效");
+  return out;
 }
 bool allowAddress(const void *raw, int family) {
   auto *p = static_cast<const unsigned char *>(raw);

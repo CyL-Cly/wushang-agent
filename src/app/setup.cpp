@@ -90,12 +90,6 @@ void writeAtomic(const fs::path &file, const string &content) {
     throw;
   }
 }
-string requestCredential(const string &code) {
-  auto key = agent::pair(trim(code));
-  if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != string::npos)
-    throw std::runtime_error("配对失败，请检查 HTTPS 地址、证书和配对码");
-  return key;
-}
 void addDefaults(toml::table &values) {
   if (!values.contains("management"))
     values.insert_or_assign("management", false);
@@ -282,7 +276,7 @@ void editServer(toml::table &doc, const std::vector<Config> &servers, size_t ind
   if (!prompt(in, out, "一次性配对码（回车取消）：", code))
     return;
   ensureCurrent(doc);
-  auto key = requestCredential(code);
+  auto key = agent::pair(trim(code));
   ensureCurrent(doc);
   auto token = servers.empty() && !fs::exists("device.token") ? string("device.token") : newToken();
   values.insert_or_assign("token", token);
@@ -315,7 +309,7 @@ std::vector<Config> configure(const fs::path &file) {
   return readServers();
 }
 void pairDevice(const string &code) {
-  writeAtomic(config.token, requestCredential(code));
+  writeAtomic(config.token, agent::pair(trim(code)));
   std::cout << "Paired\n";
 }
 static const char *controlMode(bool enabled) { return enabled ? "可控" : "只读"; }

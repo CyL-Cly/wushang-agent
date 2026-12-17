@@ -16,10 +16,62 @@ from websockets.legacy.server import serve
 from reconnect import make_tls
 
 
+async def check_pair_command(binary, work, tls):
+    cfg = work / "config.toml"
+    credential = work / "device.token"
+    previous = secrets.token_hex(32)
+    credential.write_text(previous, encoding="ascii")
+    command = [binary, "pair", cfg]
+    if os.name == "nt":
+        # Exercise the Windows PowerShell 5.1 installer pipeline.
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   "$code = [Console]::ReadLine(); "
+                   "$code | & .\\wushang-agent.exe pair .\\config.toml; exit $LASTEXITCODE"]
+
+    async def check(status, body, expected, trust=True):
+        code = secrets.token_hex(32)
+
+        async def handle(reader, writer):
+            if not trust:
+                # The client rejects this certificate before sending HTTP.
+                writer.close()
+                return
+            request = await reader.readuntil(b"\r\n\r\n")
+            assert request.startswith(b"POST /api/v2/agent/pair ")
+            assert ("X-Pairing-Code: " + code).encode() in request
+            writer.write(f"HTTP/1.1 {status} Test\r\nContent-Length: {len(body)}\r\n"
+                         f"Connection: close\r\n\r\n{body}".encode())
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(handle, "127.0.0.1", 0, ssl=tls) as panel:
+            port = panel.sockets[0].getsockname()[1]
+            ca = 'ca="test.pem"\n' if trust else ""
+            cfg.write_text(f'host="127.0.0.1"\nport={port}\n{ca}', encoding="ascii")
+            proc = await asyncio.create_subprocess_exec(
+                *command, cwd=work, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(proc.communicate((code + "\n").encode()), 15)
+            assert all(value.encode() not in out for value in (code, previous, body))
+            assert expected.encode() in out, out
+            success = expected == "Paired"
+            assert (proc.returncode == 0) == success, out
+            assert credential.read_text() == (body if success else previous)
+
+    await check(401, secrets.token_hex(32), "HTTP 401")
+    await check(403, "proxy" * 100, "HTTP 403")
+    await check(201, "invalid-device-key", "HTTP 201")
+    await check(201, secrets.token_hex(32), "curl 60", trust=False)
+    await check(201, secrets.token_hex(32), "Paired")
+    credential.unlink()
+    cfg.unlink()
+
+
 async def exercise(binary, work):
     tls = make_tls(work)
     cfg = work / "config.toml"
     binary = Path(shutil.copy2(binary, work))
+    await check_pair_command(binary, work, tls)
     initial = subprocess.check_output([binary], input=b"q\n", cwd=work.parent).decode()
     for item in ("当前服务器：暂无", "A 增加服务器", "B 删除服务器", "C 修改服务器", "D 启动服务"):
         assert item in initial, initial
