@@ -167,7 +167,17 @@ Windows 默认使用配置目录下的 access-data，Linux 和 OpenWrt 默认使
 
 ### Windows x64
 
-准备 MSVC x64、CMake 3.24 或更高版本、Ninja 和 vcpkg，并设置 `VCPKG_ROOT`：
+新机器上可单独保存 `setup-build-env.ps1`，以管理员身份运行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-build-env.ps1
+```
+
+脚本检查并补装 Git、Visual Studio Build Tools、Windows SDK、CMake 和 Ninja，从 `https://cnb.cool/runner_action/wushang-agent` 克隆源码，按 `vcpkg.json` 锁定的提交准备 vcpkg，再执行 `build.cmd`。默认工作目录是 `C:\ws-build`，构建日志为 `build.log`，压缩包为 `wushang-agent\dist\wushang-agent-windows-amd64.zip`。
+
+可用 `-WorkDir D:\ws-build` 指定短路径，用 `-NoMirror` 禁用默认的 GitHub 下载镜像 `gh-proxy.com`。重复执行时脚本检查源码目录和远端地址，仅做快进更新。若 vcpkg 基线变更，请用 `-VcpkgRoot` 指定新的空目录。
+
+如需直接编译当前检出的源码，准备 MSVC x64、CMake 3.24 或更高版本、Ninja 和 vcpkg，并设置 `VCPKG_ROOT`：
 
 ```cmd
 build.cmd
