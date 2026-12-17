@@ -7,6 +7,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import tomllib
 from contextlib import AsyncExitStack
 
 from websockets.exceptions import ConnectionClosed
@@ -30,6 +31,10 @@ async def exercise(binary, work):
         out, _ = await asyncio.wait_for(proc.communicate((lines + "q\n").encode()), 15)
         assert proc.returncode == 0, out
         return out.decode()
+
+    assert "F 远程控制开关" in initial
+    assert "请先增加服务器" in await menu("F\n")
+    assert not cfg.exists()
 
     async def pair(action):
         code, token = secrets.token_hex(32), secrets.token_hex(32)
@@ -75,13 +80,21 @@ async def exercise(binary, work):
             return await asyncio.wait_for(states.get(), 15)
         return state, sockets
 
-    cfg.write_text('host="legacy.example.org"\nport=443\nmanagement=true\n', encoding="ascii")
+    cfg.write_text('host="legacy.example.org"\nport=443\nmanagement=true\n'
+                   'processes=["demo"]\nservices=["worker"]\n', encoding="ascii")
     legacy = work / "device.token"
     legacy.write_text(secrets.token_hex(32), encoding="ascii")
     assert "1）legacy.example.org 未连接" in await menu()
     assert "服务器编号无效" in await menu("B\n0\n")
     assert "操作失败" in await menu("C\n1\n127.0.0.1\ninvalid\n")
     assert legacy.exists() and "management=true" in cfg.read_text()
+    out = await menu("F\n")
+    assert "F 远程控制开关（当前：可控）" in out and "服务器编号" not in out
+    assert "F 远程控制开关（当前：只读）" in await menu()
+    server, = tomllib.loads(cfg.read_text())["servers"]
+    assert not server["management"] and server["token"] == "device.token"
+    assert server["processes"] == ["demo"] and server["services"] == ["worker"]
+    assert "已切换为可控" in await menu("f\n")
     assert "暂无" in await menu("b\n1\ny\n")
     assert not legacy.exists()
     cfg.write_text('ca="test.pem"\n', encoding="ascii")
@@ -119,8 +132,20 @@ async def exercise(binary, work):
             names = subprocess.check_output([binary, "token-files", cfg], cwd=work, text=True)
             assert [Path(work, name).read_text() for name in names.splitlines()] == [first[1], second[1]]
             ws.transport.abort()
+            previous = ws
+            ws = await next2()
+            assert ws is not previous
+            before = cfg.read_bytes()
+            assert "服务器编号无效" in await menu("F\n3\nF\n\n")
+            assert cfg.read_bytes() == before
+            out = await menu("F\n2\n")
+            assert "已切换为可控" in out and "允许列表均为空" in out
+            servers = tomllib.loads(cfg.read_text())["servers"]
+            assert [s["management"] for s in servers] == [False, True]
+            await asyncio.wait_for(ws.wait_closed(), 10)
             assert await next2() is not ws
             third = await pair("c\n2")
+            assert not tomllib.loads(cfg.read_text())["servers"][1]["management"]
             next3, _ = await listen(stack, *third)
             ws = await next3()
             assert second[1] not in [p.read_text() for p in work.glob("*.token")]

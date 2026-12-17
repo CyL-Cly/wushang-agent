@@ -318,6 +318,7 @@ void pairDevice(const string &code) {
   writeAtomic(config.token, requestCredential(code));
   std::cout << "Paired\n";
 }
+static const char *controlMode(bool enabled) { return enabled ? "可控" : "只读"; }
 static string serverList(const std::vector<Config> &servers, bool started) {
   std::ostringstream out;
   out << "\n当前服务器：" << (servers.empty() ? "暂无" : "") << "\n";
@@ -332,6 +333,8 @@ static string serverList(const std::vector<Config> &servers, bool started) {
       out << "连接中，失败后自动重试";
     else
       out << "未连接（输入 D 启动服务）";
+    if (servers.size() > 1)
+      out << "  " << controlMode(server.management);
     out << "\n";
   }
   return out.str();
@@ -346,9 +349,12 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
     auto display = serverList(servers, started);
     auto show = [&] {
       output << display
-             << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\n"
-                "状态自动更新，回车刷新，Q 退出\n请选择： "
-             << std::flush;
+             << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\nF 远程控制开关";
+      if (servers.size() == 1)
+        output << "（当前：" << controlMode(servers.front().management) << "）";
+      else if (servers.size() > 1)
+        output << "（按服务器编号切换）";
+      output << "\n状态自动更新，回车刷新，Q 退出\n请选择： " << std::flush;
     };
     show();
     // Keep a single pending line read. A Welcome or disconnect can arrive
@@ -386,8 +392,8 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         editServer(doc, servers, servers.size(), input, output);
         continue;
       }
-      if (action != 'B' && action != 'C' && action != 'D')
-        throw std::runtime_error("请选择 A–E 或 Q");
+      if (action != 'B' && action != 'C' && action != 'D' && action != 'F')
+        throw std::runtime_error("请选择 A–F 或 Q");
       if (servers.empty())
         throw std::runtime_error("请先增加服务器");
       if (action == 'D') {
@@ -414,15 +420,26 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         started = true;
         continue;
       }
-      string number;
-      if (!prompt(input, output, "服务器编号（回车取消）：", number))
-        continue;
       size_t index = 0;
-      while (index < servers.size() && std::to_string(index + 1) != number)
-        ++index;
-      if (index == servers.size())
-        throw std::runtime_error("服务器编号无效");
-      if (action == 'C') {
+      if (action != 'F' || servers.size() > 1) {
+        string number;
+        if (!prompt(input, output, "服务器编号（回车取消）：", number))
+          continue;
+        while (index < servers.size() && std::to_string(index + 1) != number)
+          ++index;
+        if (index == servers.size())
+          throw std::runtime_error("服务器编号无效");
+      }
+      if (action == 'F') {
+        ensureCurrent(doc);
+        const auto &server = servers[index];
+        bool enabled = !server.management;
+        doc["servers"][index].as_table()->insert_or_assign("management", enabled);
+        save(doc);
+        output << endpoint(server) << " 已切换为" << controlMode(enabled) << "。\n";
+        if (enabled && server.processes.empty() && server.services.empty())
+          output << "进程和服务允许列表均为空，尚未授权任何操作。\n";
+      } else if (action == 'C') {
         editServer(doc, servers, index, input, output);
       } else {
         string confirm;
