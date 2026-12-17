@@ -131,7 +131,7 @@ sh install.sh uninstall
 
 更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定下载地址或触发更新。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件；更新安装脚本或服务单元需重新运行升级命令。
 
-2.1.0 的 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap 和 libsystemd。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
+2.1.x 的 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap 和 libsystemd。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
 
 发布维护者将三端压缩包放在 `dist/v<版本>/`，运行 `.\packaging\sign-release.ps1 -Version <版本>`，将该目录中的压缩包、bin、manifest 和 SHA256SUMS 一同发布。签名私钥仅保存在本机受保护的 `.signature/`，需单独安全备份。
 
