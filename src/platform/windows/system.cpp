@@ -275,7 +275,7 @@ Sample systemSample(bool detailed) {
   if (GetComputerNameW(hostname, &length))
     h.set_hostname(utf(hostname));
   h.set_arch("amd64");
-  h.set_version("2.0.0");
+  h.set_version(WUSHANG_VERSION);
   OSVERSIONINFOW os{sizeof os};
   using Version = LONG(WINAPI *)(OSVERSIONINFOW *);
   auto get = reinterpret_cast<Version>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));

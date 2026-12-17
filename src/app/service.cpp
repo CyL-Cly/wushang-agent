@@ -150,6 +150,27 @@ void uninstallService(const fs::path &file) {
     throw std::runtime_error("当前为独立配置，请从安装目录运行 Agent 卸载系统服务");
 #ifdef _WIN32
   auto service = openService(SERVICE_STOP | DELETE);
+  if (fs::exists(installedExe().parent_path() / "update.ps1")) {
+    wchar_t dir[MAX_PATH]{};
+    auto length = GetSystemDirectoryW(dir, MAX_PATH);
+    if (!length || length >= MAX_PATH)
+      throw std::runtime_error("Cannot locate scheduler");
+    auto scheduler = fs::path(dir) / "schtasks.exe";
+    std::wstring cmd = L"schtasks.exe /Delete /TN WushangAgentUpdate /F";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(scheduler.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        nullptr, &startup, &process))
+      throw std::runtime_error("Cannot start scheduler");
+    CloseHandle(process.hThread);
+    auto result = WaitForSingleObject(process.hProcess, 30000);
+    CloseHandle(process.hProcess);
+    if (result != WAIT_OBJECT_0)
+      throw std::runtime_error("Cannot remove update task");
+    fs::remove(installedExe().parent_path() / "update.ps1");
+    fs::remove(installedExe().parent_path() / "wushang-agent.previous.exe");
+  }
   SERVICE_STATUS status{};
   if (!ControlService(service.get(), SERVICE_CONTROL_STOP, &status) &&
       GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
@@ -171,10 +192,21 @@ void uninstallService(const fs::path &file) {
   if (!fs::is_regular_file(unit) || geteuid() != 0)
     throw std::runtime_error("请检查系统服务是否已安装，并使用 root 运行");
 #ifdef OPENWRT
+  if (fs::exists("/etc/init.d/wushang-update")) {
+    command("/etc/init.d/wushang-update stop && /etc/init.d/wushang-update disable");
+    fs::remove("/etc/init.d/wushang-update");
+  }
   command("/etc/init.d/wushang-agent stop && /etc/init.d/wushang-agent disable");
 #else
+  if (fs::exists("/etc/systemd/system/wushang-update.timer")) {
+    command("/usr/bin/systemctl disable --now wushang-update.timer && /usr/bin/systemctl stop wushang-update.service");
+    fs::remove("/etc/systemd/system/wushang-update.timer");
+    fs::remove("/etc/systemd/system/wushang-update.service");
+  }
   command("/usr/bin/systemctl disable --now wushang-agent.service");
 #endif
+  fs::remove("/etc/wushang/update.sh");
+  fs::remove(installedBinary.string() + ".previous");
   fs::remove(unit);
   fs::remove(installedBinary);
 #ifndef OPENWRT

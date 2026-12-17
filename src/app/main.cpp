@@ -1,4 +1,5 @@
 #include "setup.hpp"
+#include "update.hpp"
 #include <iostream>
 #include <filesystem>
 #include <csignal>
@@ -46,6 +47,12 @@ int main(int argc, char **argv) {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   try {
     string mode = argc > 1 ? argv[1] : "setup";
+    if (mode == "version") {
+      std::cout << WUSHANG_VERSION << "\n";
+      return 0;
+    }
+    if (mode == "check-update" || mode == "stage-update")
+      return update::check(mode == "stage-update");
     if (mode == "sample") {
       systemSample(false);
       auto p = processes();

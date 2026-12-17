@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Wushang Agent release check
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

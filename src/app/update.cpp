@@ -1,0 +1,152 @@
+#include "update.hpp"
+#include "setup.hpp"
+#include <array>
+#include <charconv>
+#include <curl/curl.h>
+#include <fstream>
+#include <iostream>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <sstream>
+namespace agent::update {
+namespace fs = std::filesystem;
+namespace {
+constexpr char publicKey[] = "-----BEGIN PUBLIC KEY-----\n"
+                             "MCowBQYDK2VwAyEAq5BQEbUjGyZ+h2XFjAE969nTQhdW7aWZ/HoE9CnTZJg=\n"
+                             "-----END PUBLIC KEY-----\n";
+constexpr char base[] = "https://cnb.cool/runner_action/wushang-agent/-/releases/";
+#if defined(_WIN32) && defined(_M_X64)
+constexpr char platform[] = "windows-amd64";
+#elif defined(OPENWRT) && defined(__aarch64__)
+constexpr char platform[] = "openwrt-25.12-arm64";
+#elif defined(__linux__) && defined(__x86_64__) && !defined(OPENWRT)
+constexpr char platform[] = "linux-amd64";
+#else
+constexpr char platform[] = "";
+#endif
+std::array<unsigned, 3> parse(const string &s) {
+  std::array<unsigned, 3> parts{};
+  auto p = s.data(), end = p + s.size();
+  for (size_t i = 0; i < 3; i++) {
+    auto [next, err] = std::from_chars(p, end, parts[i]);
+    if (err != std::errc{} || (next - p > 1 && *p == '0') ||
+        (i == 2 ? next != end : next == end || *next != '.'))
+      throw std::runtime_error("invalid update version");
+    if (i < 2)
+      p = next + 1;
+  }
+  return parts;
+}
+struct Buffer {
+  string bytes;
+  size_t limit;
+};
+size_t receive(char *data, size_t a, size_t b, void *ctx) noexcept {
+  auto &buf = *static_cast<Buffer *>(ctx);
+  if (a != 1 || b > buf.limit - buf.bytes.size())
+    return 0;
+  try {
+    buf.bytes.append(data, b);
+    return b;
+  } catch (...) {
+    return 0;
+  }
+}
+string get(const string &path, size_t limit) {
+  Buffer buffer{{}, limit};
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+  auto c = handle.get();
+  if (!c)
+    throw std::runtime_error("curl init failed");
+  const auto url = base + path;
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
+  curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &buffer);
+  long status = 0;
+  const auto rc = curl_easy_perform(c);
+  if (rc != CURLE_OK || curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200)
+    throw std::runtime_error("CNB download failed: " + string(curl_easy_strerror(rc)) + " HTTP " +
+                             std::to_string(status));
+  return std::move(buffer.bytes);
+}
+} // namespace
+bool newer(const string &candidate, const string &current) { return parse(candidate) > parse(current); }
+Release verify(const string &envelope, const string &expected) {
+  if (envelope.size() <= 64 || envelope.size() > 512)
+    throw std::runtime_error("invalid update manifest");
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new_mem_buf(publicKey, -1), BIO_free);
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+      bio ? PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr) : nullptr, EVP_PKEY_free);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  auto bytes = reinterpret_cast<const unsigned char *>(envelope.data());
+  if (!ctx || !key || EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
+      EVP_DigestVerify(ctx.get(), bytes, 64, bytes + 64, envelope.size() - 64) != 1)
+    throw std::runtime_error("invalid CNB release signature");
+  std::istringstream in(envelope.substr(64));
+  string magic, target, extra;
+  Release r;
+  if (!(in >> magic >> target >> r.version >> r.size >> r.sha) || in >> extra || magic != "wushang-v1" ||
+      expected.empty() || target != expected || !r.size || r.size > 64 * 1024 * 1024 || r.sha.size() != 64 ||
+      r.sha.find_first_not_of("0123456789abcdef") != string::npos)
+    throw std::runtime_error("invalid update metadata");
+  parse(r.version);
+  return r;
+}
+bool matches(const Release &r, const string &data) {
+  if (data.size() != r.size)
+    return false;
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  if (!SHA256(reinterpret_cast<const unsigned char *>(data.data()), data.size(), digest))
+    return false;
+  string hash;
+  for (auto b : digest) {
+    hash += "0123456789abcdef"[b >> 4];
+    hash += "0123456789abcdef"[b & 15];
+  }
+  return hash == r.sha;
+}
+int check(bool stage) {
+  if (!*platform)
+    throw std::runtime_error("unsupported update platform");
+  const auto cfg = setup::defaultConfig();
+  if (stage && !setup::autoUpdate(cfg))
+    return 0;
+  auto stem = string("wushang-agent-") + platform;
+  auto release = verify(get("latest/download/" + stem + ".manifest", 512), platform);
+  std::cout << "installed " << WUSHANG_VERSION << " latest " << release.version << std::endl;
+  if (!stage || !newer(release.version, WUSHANG_VERSION))
+    return 0;
+#ifdef _WIN32
+  auto dest = cfg.parent_path() / L"wushang-agent.next.exe";
+#else
+  auto dest = fs::canonical("/proc/self/exe").parent_path() / "wushang-agent.next";
+#endif
+  if (fs::space(dest.parent_path()).available < release.size + 1048576)
+    throw std::runtime_error("insufficient free space");
+  const auto data = get("download/v" + release.version + "/" + stem + ".bin", release.size);
+  if (!matches(release, data))
+    throw std::runtime_error("update checksum mismatch");
+  if (!setup::autoUpdate(cfg))
+    return 0;
+  // Only the service installer invokes this in a protected program directory.
+  if (fs::is_symlink(dest) || fs::exists(dest))
+    throw std::runtime_error("staging path busy");
+  std::ofstream out(dest, std::ios::binary);
+  out.write(data.data(), data.size());
+  out.close();
+  if (!out) {
+    fs::remove(dest);
+    throw std::runtime_error("failed to stage update");
+  }
+  std::cout << release.version << std::endl;
+  return 10;
+}
+} // namespace agent::update

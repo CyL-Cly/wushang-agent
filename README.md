@@ -5,7 +5,7 @@ Wushang Agent 是 [Wushang Panel](https://github.com/CyL-Cly/wushang-panel) 的�
 Agent 可以同时主动连接本地配置的多台面板，各自配对、订阅、上报和断线重连，不开放监听端口，不提供命令解释器、文件传输、通用远程任务或远程自更新。
 
 > [!WARNING]
-> 当前为 2.0 开发版，尚未完成正式发布验收。v2 协议与旧版 Go Agent、旧密钥及旧配置不兼容，只能连接 Wushang Panel v2。不要直接覆盖生产环境。
+> v2 协议与旧版 Go Agent、旧密钥及旧配置不兼容，只能连接 Wushang Panel v2。
 
 ## 功能
 
@@ -119,6 +119,18 @@ sh install.sh uninstall
 ```
 
 不要同时运行使用同一组凭据的独立实例与系统服务。请妥善保护解压目录中保留的凭据。设备永久下线时，先在面板撤销节点，再由设备管理员清除保留的配置和凭据。
+
+## 自动更新（2.1.0 起）
+
+已安装的 v2 服务需要先手工升级一次：校验并解压新版完整包，在解压目录以管理员执行 Windows 的 `.\install.ps1 -Upgrade` 或 root 执行 Linux / OpenWrt 的 `sh install.sh upgrade`。保留原配置和配对凭据。只替换程序不会安装定时任务。
+
+服务安装后默认启用本机定时更新（Windows 计划任务、systemd timer 或 procd），约每 6 小时检查一次，停止服务或前台独立运行时不会自动更新。在 config.toml 顶层、任意表之前设置 `auto_update = false` 可关闭。运行 `wushang-agent version` 查看当前版本，`wushang-agent check-update` 只查询并验证最新版本。
+
+更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定下载地址或触发更新。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件；更新安装脚本或服务单元需重新运行升级命令。
+
+2.1.0 的 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap 和 libsystemd。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
+
+发布维护者将三端压缩包放在 `dist/v<版本>/`，运行 `.\packaging\sign-release.ps1 -Version <版本>`，将该目录中的压缩包、bin、manifest 和 SHA256SUMS 一同发布。签名私钥仅保存在本机受保护的 `.signature/`，需单独安全备份。
 
 ## 网站访问 IP
 

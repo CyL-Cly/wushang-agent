@@ -192,6 +192,10 @@ toml::table document(bool allowMissing = false) {
     if (doc.contains("host")) {
       doc.insert_or_assign("token", "device.token");
       toml::table global;
+      if (doc.contains("auto_update")) {
+        global.insert("auto_update", doc["auto_update"]);
+        doc.erase("auto_update");
+      }
       if (doc.contains("access")) {
         global.insert("access", doc["access"]);
         doc.erase("access");
@@ -300,6 +304,12 @@ void editServer(toml::table &doc, const std::vector<Config> &servers, size_t ind
 }
 } // namespace
 std::vector<Config> readServers() { return decode(document()); }
+bool autoUpdate(const fs::path &file) {
+  std::ifstream in(file);
+  if (!in) throw std::runtime_error("cannot read update policy");
+  auto doc = toml::parse(in);
+  return !doc.contains("auto_update") || doc["auto_update"].value_or(false);
+}
 std::vector<Config> configure(const fs::path &file) {
   selectFile(file);
   return readServers();

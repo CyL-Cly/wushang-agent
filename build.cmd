@@ -13,5 +13,5 @@ ctest --test-dir build --output-on-failure || exit /b 1
 cmake --install build --prefix dist/windows-amd64 || exit /b 1
 pushd dist\windows-amd64
 powershell -NoProfile -Command "Get-FileHash wushang-agent.exe | ForEach-Object { $_.Hash + '  wushang-agent.exe' } | Set-Content -Encoding ascii SHA256SUMS" || exit /b 1
-tar.exe -a -cf ..\wushang-agent-windows-amd64.zip wushang-agent.exe README.md NOTICE LICENSE config.example.toml install.ps1 SHA256SUMS || exit /b 1
+tar.exe -a -cf ..\wushang-agent-windows-amd64.zip wushang-agent.exe README.md NOTICE LICENSE config.example.toml install.ps1 update.ps1 SHA256SUMS || exit /b 1
 popd

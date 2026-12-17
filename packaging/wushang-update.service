@@ -1,0 +1,13 @@
+[Unit]
+Description=Check signed Wushang Agent releases
+After=network-online.target
+ConditionPathExists=/etc/wushang/config.toml
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /etc/wushang/update.sh
+TimeoutStartSec=6min
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

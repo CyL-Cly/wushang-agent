@@ -410,7 +410,7 @@ Sample systemSample(bool details) {
   h.set_arch(os.machine);
   h.set_hostname(os.nodename);
   h.set_platform_version(os.release);
-  h.set_version("2.0.0");
+  h.set_version(WUSHANG_VERSION);
 #ifdef OPENWRT
   h.set_platform("openwrt");
 #else

@@ -1,3 +1,4 @@
+auto_update = true
 host = "monitor.example.com"
 port = 443
 # ca = "issuer.pem"
