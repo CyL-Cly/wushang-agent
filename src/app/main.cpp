@@ -1,6 +1,6 @@
 #include "setup.hpp"
 #include "update.hpp"
-#ifndef _WIN32
+#if defined(WUSHANG_PANEL)
 #include "panel.hpp"
 #endif
 #include <iostream>
@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, [](int) { stopping = true; });
   curl_global_init(CURL_GLOBAL_DEFAULT);
   try {
-    string mode = argc > 1 ? argv[1] : "setup";
+    string mode = argc > 1 ? argv[1] : "";
     if (mode == "version") {
       std::cout << WUSHANG_VERSION << "\n";
       return 0;
@@ -68,10 +68,17 @@ int main(int argc, char **argv) {
                 << " sockets=" << conns.size() << "\n";
       return rows.empty();
     }
-#ifndef _WIN32
-    if (mode == "panel")
-      return ::panel::run(argc - 2, argv + 2);
+#if defined(WUSHANG_PANEL)
+    if (mode == "panel") {
+      std::cerr << "panel 子命令已移除：直接执行 wushang-agent 即可启动面板。\n";
+      return 2;
+    }
+    // The server panel is the default program on Linux. Monitoring-only hosts
+    // keep using `run`, `setup`, `pair` and `token-files`.
+    if (mode != "run" && mode != "setup" && mode != "pair" && mode != "token-files")
+      return ::panel::runPanel(argc, argv);
 #endif
+    if (mode.empty()) mode = "setup";
     fs::path file = argc > 2 ? fs::path(argv[2]) : fs::path("config.toml");
     if (mode == "setup") {
       if (argc <= 2)

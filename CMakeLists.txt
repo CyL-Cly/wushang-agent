@@ -118,8 +118,29 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp
     src/panel/api_software.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
     src/panel/api_dns.cpp
-    src/panel/panel_main.cpp ${PANEL_WEB_EMBED})
-  target_include_directories(core PRIVATE src/panel)
+    src/panel/core/crypto.cpp src/panel/core/migrations.cpp src/panel/core/audit.cpp src/panel/core/selfcert.cpp
+    src/panel/auth/auth.cpp
+    src/panel/app/bootstrap.cpp src/panel/app/cli.cpp src/panel/app/panel_main.cpp
+    ${PANEL_WEB_EMBED})
+  target_include_directories(core PRIVATE src/panel src/panel/core src/panel/auth src/panel/app)
+  # Single switch for the panel entry point so OpenWrt and Windows builds can
+  # never reference it by accident.
+  target_compile_definitions(core PUBLIC WUSHANG_PANEL)
+  # Argon2id password hashing. Prefer the static archive so the binary keeps a
+  # single runtime dependency footprint on minimal servers.
+  find_path(ARGON2_INCLUDE NAMES argon2.h)
+  find_library(ARGON2_LIBRARY NAMES argon2)
+  find_file(ARGON2_ARCHIVE NAMES libargon2.a
+    PATHS /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib)
+  if(NOT ARGON2_INCLUDE OR (NOT ARGON2_LIBRARY AND NOT ARGON2_ARCHIVE))
+    message(FATAL_ERROR "libargon2 development files are required for the panel (apt install libargon2-dev)")
+  endif()
+  target_include_directories(core PRIVATE ${ARGON2_INCLUDE})
+  if(ARGON2_ARCHIVE)
+    target_link_libraries(core PUBLIC ${ARGON2_ARCHIVE})
+  else()
+    target_link_libraries(core PUBLIC ${ARGON2_LIBRARY})
+  endif()
   find_library(PANEL_UTIL_LIBRARY NAMES util)
   if(PANEL_UTIL_LIBRARY)
     target_link_libraries(core PUBLIC ${PANEL_UTIL_LIBRARY})
@@ -133,6 +154,10 @@ if(BUILD_TESTING)
  add_executable(unit tests/core.cpp tests/access.cpp tests/ssh.cpp tests/update.cpp)
  if(WIN32)
    target_sources(unit PRIVATE tests/qwenwork.cpp)
+ endif()
+ if(NOT WIN32 AND NOT OPENWRT)
+   target_sources(unit PRIVATE tests/panel.cpp)
+   target_include_directories(unit PRIVATE src/panel src/panel/core src/panel/auth src/panel/app)
  endif()
  target_link_libraries(unit PRIVATE core GTest::gtest_main)
  add_test(NAME unit COMMAND unit)

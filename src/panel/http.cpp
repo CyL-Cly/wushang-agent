@@ -471,7 +471,7 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
           }
           headOut += std::string("X-Content-Type-Options: nosniff\r\n");
           for (auto &[k, v] : resp.headers) headOut += k + ": " + v + "\r\n";
-          headOut += std::string("Date: ") + util::httpDate() + "\r\nServer: WushangPanel\r\n";
+          headOut += std::string("Date: ") + util::httpDate() + "\r\n";
           headOut += std::string("Connection: ") + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
           if (!c->writeAll(headOut)) break;
           if (req.method != "HEAD") {
@@ -498,7 +498,7 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
       headOut += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
       headOut += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
       for (auto &[k, v] : resp.headers) headOut += k + ": " + v + "\r\n";
-      headOut += std::string("Date: ") + util::httpDate() + "\r\nServer: WushangPanel\r\n";
+      headOut += std::string("Date: ") + util::httpDate() + "\r\n";
       headOut += std::string("Connection: ") + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
       if (!c->writeAll(headOut)) break;
       if (req.method != "HEAD" && !resp.body.empty()) {

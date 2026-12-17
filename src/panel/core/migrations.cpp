@@ -1,0 +1,246 @@
+#include "migrations.hpp"
+#include "store.hpp"
+#include "util.hpp"
+#include <stdexcept>
+
+namespace panel {
+
+namespace {
+
+const std::vector<Migration> kMigrations = {
+    {1, "baseline", ""},
+
+    {2, "auth-hardening",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS auth_sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT UNIQUE NOT NULL,
+  user TEXT NOT NULL,
+  created INTEGER NOT NULL DEFAULT 0,
+  last_seen INTEGER NOT NULL DEFAULT 0,
+  expires INTEGER NOT NULL DEFAULT 0,
+  ip TEXT NOT NULL DEFAULT '',
+  ua TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user);
+CREATE TABLE IF NOT EXISTS login_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  t INTEGER NOT NULL DEFAULT 0,
+  ip TEXT NOT NULL DEFAULT '',
+  user TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_login_events_ip ON login_events(ip, t);
+CREATE INDEX IF NOT EXISTS idx_login_events_t ON login_events(t);
+)SQL"},
+
+    {3, "audit-log",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS audit_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  t INTEGER NOT NULL DEFAULT 0,
+  user TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT '',
+  target TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_audit_logs_t ON audit_logs(t);
+)SQL"},
+
+    {4, "dns-accounts-and-zones",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS dns_zones(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  domain TEXT NOT NULL,
+  zone_id TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  authoritative INTEGER NOT NULL DEFAULT 0,
+  auto_issue INTEGER NOT NULL DEFAULT 1,
+  lost INTEGER NOT NULL DEFAULT 0,
+  synced_at INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(account_id, domain));
+CREATE INDEX IF NOT EXISTS idx_dns_zones_domain ON dns_zones(domain);
+CREATE TABLE IF NOT EXISTS dns_records(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  zone_id INTEGER NOT NULL DEFAULT 0,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  record_id TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  value TEXT NOT NULL DEFAULT '',
+  ttl INTEGER NOT NULL DEFAULT 0,
+  priority INTEGER NOT NULL DEFAULT 0,
+  line TEXT NOT NULL DEFAULT '',
+  weight INTEGER NOT NULL DEFAULT 0,
+  proxied INTEGER NOT NULL DEFAULT -1,
+  status TEXT NOT NULL DEFAULT 'active',
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(zone_id, record_id));
+CREATE INDEX IF NOT EXISTS idx_dns_records_zone ON dns_records(zone_id);
+)SQL"},
+
+    {5, "ssl-automation",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS certificates(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT UNIQUE NOT NULL,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  provider TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  message TEXT NOT NULL DEFAULT '',
+  auto_renew INTEGER NOT NULL DEFAULT 1,
+  issued INTEGER NOT NULL DEFAULT 0,
+  expires INTEGER NOT NULL DEFAULT 0,
+  key_algorithm TEXT NOT NULL DEFAULT 'ec-256',
+  staging INTEGER NOT NULL DEFAULT 0,
+  next_renew INTEGER NOT NULL DEFAULT 0,
+  last_run INTEGER NOT NULL DEFAULT 0,
+  last_result TEXT NOT NULL DEFAULT '',
+  current_version INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS certificate_versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_id INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 0,
+  cert_path TEXT NOT NULL DEFAULT '',
+  key_path TEXT NOT NULL DEFAULT '',
+  issued INTEGER NOT NULL DEFAULT 0,
+  expires INTEGER NOT NULL DEFAULT 0,
+  san TEXT NOT NULL DEFAULT '',
+  issuer TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(cert_id, version));
+CREATE TABLE IF NOT EXISTS certificate_bindings(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_id INTEGER NOT NULL DEFAULT 0,
+  target_type TEXT NOT NULL DEFAULT 'site',
+  target_id TEXT NOT NULL DEFAULT '',
+  domain TEXT NOT NULL DEFAULT '',
+  locked INTEGER NOT NULL DEFAULT 0,
+  deployed_version INTEGER NOT NULL DEFAULT 0,
+  deployed_at INTEGER NOT NULL DEFAULT 0,
+  fingerprint TEXT NOT NULL DEFAULT '',
+  UNIQUE(cert_id, target_type, target_id));
+CREATE TABLE IF NOT EXISTS acme_orders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT NOT NULL,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'issue',
+  status TEXT NOT NULL DEFAULT 'pending',
+  staging INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  next_retry INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_acme_orders_domain ON acme_orders(domain, status);
+CREATE TABLE IF NOT EXISTS renewal_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cert_id INTEGER NOT NULL DEFAULT 0,
+  t INTEGER NOT NULL DEFAULT 0,
+  result TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '');
+)SQL"},
+
+    {6, "persistent-tasks",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS task_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL DEFAULT '',
+  started INTEGER NOT NULL DEFAULT 0,
+  finished INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT '',
+  exit_code INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id);
+CREATE TABLE IF NOT EXISTS task_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL DEFAULT '',
+  t INTEGER NOT NULL DEFAULT 0,
+  line TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, id);
+)SQL"},
+};
+
+std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
+
+} // namespace
+
+const std::vector<Migration> &migrations() { return kMigrations; }
+
+bool tableExists(const std::string &table) {
+  auto rows = db().query("SELECT name FROM sqlite_master WHERE type='table' AND name=?", {table});
+  return !rows.empty();
+}
+
+bool columnExists(const std::string &table, const std::string &column) {
+  if (!tableExists(table)) return false;
+  for (auto &r : db().query("PRAGMA table_info(" + quoted(table) + ")"))
+    if (r.get("name") == column) return true;
+  return false;
+}
+
+void addColumnIfMissing(const std::string &table, const std::string &column, const std::string &definition) {
+  if (columnExists(table, column)) return;
+  db().exec("ALTER TABLE " + quoted(table) + " ADD COLUMN " + column + " " + definition);
+}
+
+int schemaVersion() {
+  db().exec("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL,"
+            " applied_at INTEGER NOT NULL DEFAULT 0)");
+  auto rows = db().query("SELECT COALESCE(MAX(version),0) AS v FROM schema_migrations");
+  return rows.empty() ? 0 : int(rows[0].getInt("v"));
+}
+
+void runMigrations() {
+  int current = schemaVersion();
+  for (const auto &m : migrations()) {
+    if (m.version <= current) continue;
+    db().exec("BEGIN IMMEDIATE");
+    try {
+      if (m.sql && *m.sql) db().exec(m.sql);
+      // Column additions are kept out of the raw SQL above because SQLite has no
+      // "ADD COLUMN IF NOT EXISTS"; they are applied idempotently here.
+      if (m.version == 2) {
+        addColumnIfMissing("users", "disabled", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("users", "last_login", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("users", "must_change", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("users", "password_changed", "INTEGER NOT NULL DEFAULT 0");
+      } else if (m.version == 4) {
+        addColumnIfMissing("dns_accounts", "credentials_enc", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_accounts", "status", "TEXT NOT NULL DEFAULT 'active'");
+        addColumnIfMissing("dns_accounts", "last_sync", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("dns_accounts", "last_error", "TEXT NOT NULL DEFAULT ''");
+      } else if (m.version == 5) {
+        addColumnIfMissing("dns_zones", "cert_id", "INTEGER NOT NULL DEFAULT 0");
+      } else if (m.version == 6) {
+        addColumnIfMissing("tasks", "progress", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "parent", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("tasks", "attempts", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "max_attempts", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "retry_at", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "lock_key", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("tasks", "started", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "result", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("tasks", "payload", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("tasks", "resumable", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("tasks", "user", "TEXT NOT NULL DEFAULT ''");
+      }
+      db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
+                 {std::to_string(m.version), m.name, std::to_string(util::nowSec())});
+      db().exec("COMMIT");
+    } catch (...) {
+      try {
+        db().exec("ROLLBACK");
+      } catch (...) {
+      }
+      throw;
+    }
+    current = m.version;
+  }
+}
+
+} // namespace panel

@@ -1,4 +1,8 @@
 #include "api.hpp"
+#include "audit.hpp"
+#include "auth.hpp"
+#include "bootstrap.hpp"
+#include "crypto.hpp"
 #include "monitor.hpp"
 #include <algorithm>
 #include <csignal>
@@ -17,182 +21,24 @@ namespace fs = std::filesystem;
 namespace panel {
 namespace {
 
-std::string toHex(const std::string &raw) {
-  static const char *d = "0123456789abcdef";
-  std::string out;
-  for (unsigned char c : raw) {
-    out += d[c >> 4];
-    out += d[c & 15];
-  }
-  return out;
-}
+// Password hashing lives in core/crypto so every caller uses Argon2id.
+std::string hashPassword(const std::string &pw) { return crypto::hashPassword(pw); }
 
-std::string hashPassword(const std::string &pw) {
-  std::string salt = util::randomHex(16);
-  const int iterations = 120000;
-  std::string dk = util::pbkdf2(pw, salt, iterations, 32);
-  return "pbkdf2$" + std::to_string(iterations) + "$" + salt + "$" + toHex(dk);
-}
+} // namespace
 
-bool verifyPassword(const std::string &pw, const std::string &stored) {
-  auto parts = util::split(stored, '$');
-  if (parts.size() != 4 || parts[0] != "pbkdf2") return false;
-  int iterations = 0;
-  try {
-    iterations = std::stoi(parts[1]);
-  } catch (...) {
-    return false;
-  }
-  std::string dk = util::pbkdf2(pw, parts[2], iterations, 32);
-  return util::constantTimeEq(toHex(dk), parts[3]);
-}
-
-std::string cookieValue(const Request &req, const std::string &name) {
-  auto raw = req.header("cookie");
-  for (auto &part : util::split(raw, ';')) {
-    auto eq = part.find('=');
-    if (eq == std::string::npos) continue;
-    if (util::trim(part.substr(0, eq)) == name) return util::trim(part.substr(eq + 1));
-  }
-  return "";
-}
-
-std::string bearerToken(const Request &req) {
-  auto a = req.header("authorization");
-  if (util::startsWith(a, "Bearer ")) return a.substr(7);
-  return "";
-}
-
-struct SessionInfo {
-  bool ok = false;
-  std::string user, role, token;
-};
-
-SessionInfo validateSession(const std::string &token) {
-  SessionInfo info;
-  if (token.empty()) return info;
-  auto rows = db().query("SELECT s.user, s.expires, u.role FROM sessions s JOIN users u ON u.name=s.user WHERE s.token=?",
-                         {token});
-  if (rows.empty()) return info;
-  if (rows[0].getInt("expires") < util::nowSec()) {
-    db().insert("DELETE FROM sessions WHERE token=?", {token});
-    return info;
-  }
-  info.ok = true;
-  info.user = rows[0].get("user");
-  info.role = rows[0].get("role", "admin");
-  info.token = token;
-  return info;
-}
-
-SessionInfo sessionFromRequest(const Request &req) {
-  auto t = cookieValue(req, "ws_panel");
-  if (t.empty()) t = bearerToken(req);
-  return validateSession(t);
-}
-
-std::string createSession(const std::string &user) {
-  std::string token = util::randomHex(32);
-  int64_t timeout = 86400;
-  try {
-    timeout = std::stoll(getSetting("session_timeout", "86400"));
-  } catch (...) {
-  }
-  if (timeout < 300) timeout = 300;
-  db().insert("INSERT OR REPLACE INTO sessions(token,user,expires) VALUES(?,?,?)",
-              {token, user, std::to_string(util::nowSec() + timeout)});
-  return token;
-}
-
-std::string sessionCookie(const std::string &token, int64_t maxAge) {
-  return "ws_panel=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(maxAge);
-}
-
-Response loginHandler(Request &req) {
-  static std::mutex mu;
-  static std::map<std::string, std::pair<int, int64_t>> failures;
-  auto body = req.json();
-  std::string username = util::trim(body.at("username").str());
-  std::string password = body.at("password").str();
-  if (username.empty() || password.empty()) fail("请输入用户名和密码");
-  {
-    std::lock_guard lock(mu);
-    auto &f = failures[req.remote_ip];
-    if (f.first >= 5 && util::nowSec() < f.second) fail("登录失败次数过多，请稍后再试", 429);
-    if (f.first > 0 && util::nowSec() >= f.second) f = {0, 0};
-  }
-  auto rows = db().query("SELECT id,name,password,role FROM users WHERE name=?", {username});
-  if (rows.empty() || !verifyPassword(password, rows[0].get("password"))) {
-    std::lock_guard lock(mu);
-    auto &f = failures[req.remote_ip];
-    f.first++;
-    if (f.first >= 5) f.second = util::nowSec() + 300;
-    fail("用户名或密码错误", 401);
-  }
-  {
-    std::lock_guard lock(mu);
-    failures.erase(req.remote_ip);
-  }
-  int64_t timeout = 86400;
-  try {
-    timeout = std::stoll(getSetting("session_timeout", "86400"));
-  } catch (...) {
-  }
-  std::string token = createSession(username);
-  Json data = Json::object();
-  data["token"] = token;
-  Json user = Json::object();
-  user["name"] = username;
-  user["role"] = rows[0].get("role", "admin");
-  data["user"] = user;
-  Response r = Response::ok(data);
-  r.headers["Set-Cookie"] = sessionCookie(token, timeout > 0 ? timeout : 86400);
-  return r;
-}
-
-Response logoutHandler(Request &req) {
-  auto token = cookieValue(req, "ws_panel");
-  if (!token.empty()) db().insert("DELETE FROM sessions WHERE token=?", {token});
-  Response r = Response::ok();
-  r.headers["Set-Cookie"] = "ws_panel=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
-  return r;
-}
-
-Response authStatusHandler(Request &req) {
-  auto s = sessionFromRequest(req);
-  Json data = Json::object();
-  data["logged_in"] = s.ok;
-  data["panel_name"] = getSetting("panel_name", "Wushang 服务器面板");
-  if (s.ok) {
-    Json user = Json::object();
-    user["name"] = s.user;
-    user["role"] = s.role;
-    data["user"] = user;
-  }
-  return Response::ok(data);
-}
-
-Response changePasswordHandler(Request &req) {
-  auto body = req.json();
-  std::string oldPw = body.at("old").str();
-  std::string newPw = body.at("new").str();
-  if (newPw.size() < 6) fail("新密码至少 6 位");
-  auto rows = db().query("SELECT password FROM users WHERE name=?", {req.user});
-  if (rows.empty() || !verifyPassword(oldPw, rows[0].get("password"))) fail("原密码错误");
-  db().insert("UPDATE users SET password=? WHERE name=?", {hashPassword(newPw), req.user});
-  db().insert("DELETE FROM sessions WHERE user=? AND token<>?", {req.user, req.session_token});
-  return Response::ok();
-}
+namespace {
 
 Response listUsers(Request &req) {
   (void)req;
   Json arr = Json::array();
-  for (auto &r : db().query("SELECT id,name,role,created FROM users ORDER BY id")) {
+  for (auto &r : db().query("SELECT id,name,role,created,disabled,last_login FROM users ORDER BY id")) {
     Json u = Json::object();
     u["id"] = r.getInt("id");
     u["name"] = r.get("name");
     u["role"] = r.get("role");
     u["created"] = r.getInt("created");
+    u["disabled"] = r.getInt("disabled") == 1;
+    u["last_login"] = r.getInt("last_login");
     arr.push(u);
   }
   return Response::ok(arr);
@@ -206,10 +52,13 @@ Response createUser(Request &req) {
   if (name.size() < 2 || name.size() > 32) fail("用户名长度需为 2-32 个字符");
   for (char c : name)
     if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) fail("用户名只能包含字母、数字、_ - .");
-  if (pw.size() < 6) fail("密码至少 6 位");
+  std::string reason;
+  if (!auth::checkPasswordPolicy(pw, reason)) fail(reason);
   if (!db().query("SELECT id FROM users WHERE name=?", {name}).empty()) fail("用户名已存在");
-  db().insert("INSERT INTO users(name,password,role,created) VALUES(?,?,?,?)",
-              {name, hashPassword(pw), role == "readonly" ? "readonly" : "admin", std::to_string(util::nowSec())});
+  db().insert("INSERT INTO users(name,password,role,created,password_changed) VALUES(?,?,?,?,?)",
+              {name, hashPassword(pw), role == "readonly" ? "readonly" : "admin", std::to_string(util::nowSec()),
+               std::to_string(util::nowSec())});
+  auditLog("user.create", name, "ok", "role=" + role, &req);
   return Response::ok();
 }
 
@@ -223,37 +72,69 @@ Response deleteUser(Request &req) {
   auto rows = db().query("SELECT name FROM users WHERE id=?", {std::to_string(id)});
   if (rows.empty()) fail("用户不存在", 404);
   if (rows[0].get("name") == req.user) fail("不能删除当前登录的账号");
-  auto cnt = db().query("SELECT COUNT(*) AS c FROM users");
-  if (!cnt.empty() && cnt[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
-  db().insert("DELETE FROM sessions WHERE user=?", {rows[0].get("name")});
+  auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin'");
+  if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
+  db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   db().insert("DELETE FROM users WHERE id=?", {std::to_string(id)});
+  auditLog("user.delete", rows[0].get("name"), "ok", "", &req);
+  return Response::ok();
+}
+
+Response updateUser(Request &req) {
+  auto body = req.json();
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT name,role FROM users WHERE id=?", {id});
+  if (rows.empty()) fail("用户不存在", 404);
+  if (body.contains("disabled")) {
+    bool disabled = body.at("disabled").asBool();
+    if (rows[0].get("name") == req.user && disabled) fail("不能禁用当前登录的账号");
+    db().insert("UPDATE users SET disabled=? WHERE id=?", {disabled ? "1" : "0", id});
+    if (disabled) db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
+    auditLog("user.update", rows[0].get("name"), "ok", disabled ? "禁用账号" : "启用账号", &req);
+  }
+  if (body.contains("role")) {
+    std::string role = body.at("role").str("admin") == "readonly" ? "readonly" : "admin";
+    db().insert("UPDATE users SET role=? WHERE id=?", {role, id});
+    auditLog("user.update", rows[0].get("name"), "ok", "role=" + role, &req);
+  }
   return Response::ok();
 }
 
 Response resetUserPassword(Request &req) {
   auto body = req.json();
   std::string pw = body.at("password").str();
-  if (pw.size() < 6) fail("密码至少 6 位");
-  db().insert("UPDATE users SET password=? WHERE id=?", {hashPassword(pw), req.param("id")});
-  db().insert("DELETE FROM sessions WHERE user=(SELECT name FROM users WHERE id=?)", {req.param("id")});
+  std::string reason;
+  if (!auth::checkPasswordPolicy(pw, reason)) fail(reason);
+  auto rows = db().query("SELECT name FROM users WHERE id=?", {req.param("id")});
+  if (rows.empty()) fail("用户不存在", 404);
+  db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE id=?",
+              {hashPassword(pw), std::to_string(util::nowSec()), req.param("id")});
+  db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
+  auditLog("user.password", rows[0].get("name"), "ok", "管理员重置密码", &req);
   return Response::ok();
 }
 
 Response settingsGet(Request &req) {
   (void)req;
+  // allSettings() already blanks every sensitive key; expose *_set flags instead.
   Json s = allSettings();
-  bool hasPass = !s.at("mail_pass").str().empty();
-  s["mail_pass"] = "";
-  s["mail_pass_set"] = hasPass;
+  for (const auto &r : db().query("SELECT key,value FROM settings")) {
+    const std::string key = r.get("key");
+    if (isSensitiveSetting(key)) s[key + "_set"] = !r.get("value").empty();
+  }
   return Response::ok(s);
 }
 
 Response settingsSet(Request &req) {
   auto body = req.json();
   check(body.isObject(), "参数格式错误");
-  const std::set<std::string> allowed = {"panel_name",  "panel_port", "panel_bind", "panel_tls_cert", "panel_tls_key",
-                                         "session_timeout", "webserver", "mail_smtp", "mail_port", "mail_user",
-                                         "mail_pass",  "mail_to",    "mail_tls"};
+  const std::set<std::string> allowed = {
+      "panel_name",       "panel_port",       "panel_bind",          "panel_tls_cert",  "panel_tls_key",
+      "panel_https",      "panel_ipv6",       "panel_cert_file",     "panel_key_file",  "panel_domain",
+      "panel_allowed_ips", "panel_trusted_proxies", "session_timeout", "session_idle",   "password_min_len",
+      "password_complexity", "login_max_fail", "login_window",       "login_ban_sec",   "webserver",
+      "mail_smtp",        "mail_port",        "mail_user",           "mail_pass",       "mail_to",
+      "mail_tls"};
   bool rebind = false;
   std::string bind = getSetting("panel_bind", "0.0.0.0");
   std::string port = getSetting("panel_port", "8888");
@@ -284,7 +165,9 @@ Response settingsSet(Request &req) {
     setSetting(k, val);
     if (k == "panel_port") port = val;
     if (k == "panel_bind") bind = val;
-    if (k == "panel_port" || k == "panel_bind" || k == "panel_tls_cert" || k == "panel_tls_key") rebind = true;
+    if (k == "panel_port" || k == "panel_bind" || k == "panel_tls_cert" || k == "panel_tls_key" ||
+        k == "panel_https" || k == "panel_cert_file" || k == "panel_key_file" || k == "panel_ipv6")
+      rebind = true;
   }
   if (rebind) {
     std::string cert = getSetting("panel_tls_cert"), key = getSetting("panel_tls_key");
@@ -292,12 +175,21 @@ Response settingsSet(Request &req) {
       if (!util::writeFileAtomic(dataDir() + "/panel-cert.pem", cert, 0600) ||
           !util::writeFileAtomic(dataDir() + "/panel-key.pem", key, 0600))
         fail("无法写入证书文件");
+      // Inline PEM material wins over the file based selection.
+      setSetting("panel_cert_file", "");
+      setSetting("panel_key_file", "");
     }
     rebindRequested() = true;
   }
   Json data = Json::object();
   data["rebind"] = rebind;
-  data["url"] = "http://" + (bind == "0.0.0.0" ? std::string("<服务器IP>") : bind) + ":" + port;
+  int portNum = 8888;
+  try {
+    portNum = std::stoi(port);
+  } catch (...) {
+  }
+  data["url"] = panelUrl(bind, portNum, getSetting("panel_https", "1") != "0");
+  auditLog("settings.update", "panel", "ok", "", &req);
   return Response::ok(data);
 }
 
@@ -751,12 +643,9 @@ Response mailTest(Request &req) {
 
 void registerCoreRoutes() {
   auto &r = router();
-  r.add("POST", "/api/auth/login", loginHandler, false);
-  r.add("POST", "/api/auth/logout", logoutHandler, false);
-  r.add("GET", "/api/auth/status", authStatusHandler, false);
-  r.add("POST", "/api/auth/password", changePasswordHandler);
   r.add("GET", "/api/users", listUsers);
   r.add("POST", "/api/users", createUser);
+  r.add("POST", "/api/users/:id", updateUser);
   r.add("DELETE", "/api/users/:id", deleteUser);
   r.add("POST", "/api/users/:id/password", resetUserPassword);
   r.add("GET", "/api/settings", settingsGet);

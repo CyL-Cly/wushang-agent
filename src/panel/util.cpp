@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -318,9 +319,11 @@ std::string pbkdf2(const std::string &password, const std::string &salt, int ite
 
 std::string randomBytesString(size_t n) {
   std::string out(n, '\0');
-  if (RAND_bytes(reinterpret_cast<unsigned char *>(out.data()), int(n)) != 1) {
-    for (size_t i = 0; i < n; ++i) out[i] = char(std::rand() & 0xff);
-  }
+  if (n == 0) return out;
+  // Never fall back to std::rand(): these values back passwords, session
+  // tokens and nonces. A failing generator must surface as an error.
+  if (RAND_bytes(reinterpret_cast<unsigned char *>(out.data()), int(n)) != 1)
+    throw std::runtime_error("secure random generator unavailable");
   return out;
 }
 std::string randomHex(size_t bytes) { return hexOf(reinterpret_cast<const unsigned char *>(randomBytesString(bytes).data()), bytes); }

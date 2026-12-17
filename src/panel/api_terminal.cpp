@@ -1,4 +1,6 @@
 #include "api.hpp"
+#include "audit.hpp"
+#include "auth.hpp"
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
@@ -10,35 +12,17 @@
 #include <unistd.h>
 
 namespace panel {
-namespace {
-
-std::string cookieOf(const Request &req) {
-  auto raw = req.header("cookie");
-  for (auto &part : util::split(raw, ';')) {
-    auto eq = part.find('=');
-    if (eq == std::string::npos) continue;
-    if (util::trim(part.substr(0, eq)) == "ws_panel") return util::trim(part.substr(eq + 1));
-  }
-  return "";
-}
-
-bool authorizeWs(const Request &req) {
-  std::string token = cookieOf(req);
-  if (token.empty()) token = req.header("authorization");
-  if (token.empty()) return false;
-  auto rows = db().query("SELECT s.expires FROM sessions s WHERE s.token=?", {token});
-  return !rows.empty() && rows[0].getInt("expires") > util::nowSec();
-}
-
-} // namespace
 
 void handleTerminalWs(Conn &conn, const Request &req) {
   std::string key = req.header("sec-websocket-key");
   if (key.empty()) return;
-  if (!authorizeWs(req)) {
-    conn.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  // The caller already validated the secure entry and the admin session; this is
+  // a second, explicit check so the terminal can never be reached by another path.
+  if (req.role != "admin" || req.user.empty()) {
+    conn.writeAll("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     return;
   }
+  auditLog("terminal.open", req.user, "ok", "ip=" + req.remote_ip, &req);
   unsigned short cols = 120, rows = 32;
   try {
     int c = std::stoi(req.queryParam("cols", "120"));
@@ -152,6 +136,7 @@ void handleTerminalWs(Conn &conn, const Request &req) {
   kill(pid, SIGHUP);
   ::kill(pid, SIGKILL);
   waitpid(pid, nullptr, WNOHANG);
+  auditLog("terminal.close", req.user, "ok", "ip=" + req.remote_ip, &req);
   wsSend(conn, "{\"t\":\"x\"}");
   wsSend(conn, "", 8);
 }

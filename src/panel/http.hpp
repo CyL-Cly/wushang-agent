@@ -14,7 +14,7 @@ namespace panel {
 struct Request {
   std::string method, target, path, query, remote_ip, body;
   std::map<std::string, std::string> headers, params, q;
-  std::string user, session_token;
+  std::string user, role, session_token;
   bool hasHeader(const std::string &name) const { return headers.count(name) > 0; }
   std::string header(const std::string &name, const std::string &def = "") const {
     auto it = headers.find(name);
