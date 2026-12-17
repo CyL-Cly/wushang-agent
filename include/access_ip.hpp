@@ -7,6 +7,7 @@ namespace agent::accessip {
 namespace fs = std::filesystem;
 using Cancel = std::function<bool()>;
 using Number = long long;
+enum Policy { Disabled, Online, Offline };
 
 inline string utf8(const fs::path &p) {
   auto text = p.u8string();
@@ -60,11 +61,12 @@ struct Store {
   void set(const string &key, Number n) { set(key, std::to_string(n)); }
   bool scan(const std::set<string> &paths, const Cancel &cancel, bool defaults = true);
   bool force(Number pending);
+  Policy policy(const std::map<string, std::optional<Policy>> &);
   AccessReport batch(Number cursor);
 };
 struct Channel {
   AccessSettings settings;
-  Config local;
+  string panel;
   std::mutex mutex;
   std::optional<Frame> pending;
   Clock::time_point sent{};
@@ -72,6 +74,7 @@ struct Channel {
   std::optional<Frame> take();
   void ack(const AccessAck &msg);
 };
+void configure(const std::vector<Config> &);
 std::shared_ptr<Channel> connect(const Config &, const AccessSettings &);
 void run(std::stop_token);
 bool normalize(string &ip, bool &isLocal);

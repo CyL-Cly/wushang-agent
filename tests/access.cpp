@@ -89,6 +89,8 @@ TEST_F(Access, LimitsPersistentAndChunked) {
   EXPECT_EQ(c.rows_size(), 1);
   AccessSettings s;
   Config cfg;
+  cfg.credential = string(64, 'a');
+  accessip::configure({cfg});
   EXPECT_FALSE(connect(cfg, s));
   s.set_enabled(true);
   s.set_revision("new");
@@ -107,6 +109,19 @@ TEST_F(Access, LimitsPersistentAndChunked) {
   chan->ack(ack);
   EXPECT_FALSE(chan->pending);
   EXPECT_EQ(chan->confirmed, 500);
+}
+TEST_F(Access, DisconnectedPanelRetainsOfflinePreferenceUntilDisabledOrUnpaired) {
+  {
+    Store db(dir);
+    EXPECT_EQ(db.policy({{"a", std::nullopt}, {"b", std::nullopt}}), Disabled);
+    EXPECT_EQ(db.policy({{"a", Online}, {"b", Offline}}), Offline);
+  }
+  Store db(dir);
+  EXPECT_EQ(db.policy({{"a", std::nullopt}, {"b", std::nullopt}}), Offline);
+  EXPECT_EQ(db.policy({{"a", Online}, {"b", std::nullopt}}), Offline);
+  EXPECT_EQ(db.policy({{"a", Online}}), Online);
+  EXPECT_EQ(db.policy({{"a", Online}, {"b", Disabled}}), Online);
+  EXPECT_EQ(db.policy({{"a", Disabled}, {"b", std::nullopt}}), Disabled);
 }
 TEST_F(Access, OfflinePinnedDatabases) {
   if (!std::getenv("WUSHANG_XDB_TEST"))

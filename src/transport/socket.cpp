@@ -277,6 +277,7 @@ void run(const std::vector<Config> &servers) {
   std::jthread accessWorker(accessip::run);
   std::map<string, std::pair<Config, std::jthread>> workers;
   auto apply = [&](const std::vector<Config> &next) {
+    accessip::configure(next);
     std::erase_if(workers,
                   [&](const auto &item) { return std::ranges::find(next, item.second.first) == next.end(); });
     for (const auto &server : next) {

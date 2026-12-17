@@ -2,6 +2,7 @@
 #include "access_ip.hpp"
 #include <ctime>
 #include <condition_variable>
+#include <openssl/sha.h>
 namespace agent::accessip {
 Store::Store(const fs::path &dir) {
   fs::create_directories(dir);
@@ -51,6 +52,17 @@ bool Store::force(Number pending) {
     set("forced", 1);
   return number("forced") != 0;
 }
+Policy Store::policy(const std::map<string, std::optional<Policy>> &prefs) {
+  Policy result = Disabled;
+  for (auto &[id, preference] : prefs) {
+    auto key = "policy:" + id;
+    auto stored = number(key);
+    if (preference && *preference != stored)
+      set(key, *preference);
+    result = std::max(result, preference.value_or(static_cast<Policy>(stored)));
+  }
+  return result;
+}
 AccessReport Store::batch(Number cursor) {
   AccessReport r;
   Query q(
@@ -73,6 +85,19 @@ std::mutex registry;
 std::condition_variable changed;
 std::vector<std::weak_ptr<Channel>> clients;
 std::atomic_uint generation{};
+// Disconnecting a panel is not permission to send visitor IPs to a third party.
+std::map<string, std::optional<Policy>> preferences;
+Config local;
+string panelId(const Config &cfg) {
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char *>(cfg.credential.data()), cfg.credential.size(), hash);
+  string key;
+  for (auto b : hash) {
+    key += "0123456789abcdef"[b >> 4];
+    key += "0123456789abcdef"[b & 15];
+  }
+  return key;
+}
 fs::path directory(const Config &cfg) {
   if (!cfg.accessDir.empty())
     return fs::u8path(cfg.accessDir);
@@ -83,16 +108,38 @@ fs::path directory(const Config &cfg) {
 #endif
 }
 } // namespace
-std::shared_ptr<Channel> connect(const Config &cfg, const AccessSettings &s) {
-  if (!s.enabled() || s.revision().empty() || s.revision().size() > 64 || s.reset_id().size() > 64)
-    return {};
-  auto c = std::make_shared<Channel>();
-  c->local = cfg;
-  c->settings = s;
+void configure(const std::vector<Config> &servers) {
   std::lock_guard lock(registry);
-  clients.push_back(c);
+  std::map<string, std::optional<Policy>> next;
+  for (auto &cfg : servers)
+    if (cfg.credential.size() == 64) {
+      auto id = panelId(cfg);
+      next[id] = preferences.contains(id) ? preferences.at(id) : std::nullopt;
+    }
+  Config cfg = servers.empty() ? Config{} : servers.front();
+  if (next != preferences || cfg != local) {
+    preferences = std::move(next);
+    local = std::move(cfg);
+    generation++;
+    changed.notify_one();
+  }
+}
+std::shared_ptr<Channel> connect(const Config &cfg, const AccessSettings &s) {
+  if (s.enabled() && (s.revision().empty() || s.revision().size() > 64 || s.reset_id().size() > 64))
+    return {};
+  auto id = panelId(cfg);
+  std::lock_guard lock(registry);
+  if (!preferences.contains(id))
+    return {};
+  preferences[id] = !s.enabled() ? Disabled : s.offline() ? Offline : Online;
   generation++;
   changed.notify_one();
+  if (!s.enabled())
+    return {};
+  auto c = std::make_shared<Channel>();
+  c->panel = id;
+  c->settings = s;
+  clients.push_back(c);
   return c;
 }
 std::optional<Frame> Channel::take() {
@@ -127,16 +174,13 @@ void run(std::stop_token stop) {
     std::erase_if(clients, [](auto &p) { return p.expired(); });
     auto list = clients;
     auto gen = generation.load();
+    auto prefs = preferences;
+    Config cfg = local;
     lock.unlock();
-    if (list.empty()) {
+    if (prefs.empty() || (list.empty() && gen == seenGeneration && !db)) {
       db.reset();
       continue;
     }
-    auto first = list.front().lock();
-    if (!first)
-      continue;
-    Config cfg = first->local;
-    first.reset();
     auto cancel = [&] {
       return stop.stop_requested() || stopping || gen != generation.load() ||
              std::ranges::any_of(list, [](auto &p) { return p.expired(); });
@@ -165,6 +209,11 @@ void run(std::stop_token stop) {
     try {
       if (!db || dir != directory(cfg)) {
         dir = directory(cfg);
+        db.reset();
+        if (list.empty() && !fs::exists(dir / "access.sqlite")) {
+          seenGeneration = gen;
+          continue;
+        }
         db = std::make_unique<Store>(dir);
         due = db->number("next");
         previous = db->number("mode") != 0;
@@ -172,15 +221,22 @@ void run(std::stop_token stop) {
       }
       bool refresh = false;
       bool joined = seenGeneration != gen;
+      auto policy = db->policy(prefs);
+      offline = policy == Offline;
+      if (policy == Disabled) {
+        seenGeneration = gen;
+        db.reset();
+        continue;
+      }
       for (auto &weak : list)
         if (auto c = weak.lock()) {
           auto &s = c->settings;
-          auto revisionKey = "revision:" + c->local.token;
+          auto revisionKey = "revision:" + c->panel;
           if (db->get(revisionKey) != s.revision())
             refresh = true;
           offline |= s.offline();
           china |= s.china();
-          auto key = "reset:" + c->local.token;
+          auto key = "reset:" + c->panel;
           if (!s.reset_id().empty() && db->get(key) != s.reset_id()) {
             db->exec("BEGIN");
             db->set("forced", 0);
@@ -236,7 +292,7 @@ void run(std::stop_token stop) {
         db->set("warning", warning);
         for (auto &weak : list)
           if (auto c = weak.lock())
-            db->set("revision:" + c->local.token, c->settings.revision());
+            db->set("revision:" + c->panel, c->settings.revision());
         db->exec("COMMIT");
         status(db->get("database"));
       } else if (joined) {
@@ -245,7 +301,7 @@ void run(std::stop_token stop) {
       seenGeneration = gen;
       for (auto &weak : list)
         if (auto c = weak.lock()) {
-          auto key = "ack:" + c->local.token;
+          auto key = "ack:" + c->panel;
           Number confirmed = 0;
           {
             std::lock_guard guard(c->mutex);
