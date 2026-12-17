@@ -53,8 +53,7 @@ static string lower(string value) {
   return value;
 }
 static bool manageable(HANDLE h, DWORD pid, const string &exe) {
-  if (!config.management || !config.processes.contains(exe) || exe.empty() || pid <= 4 ||
-      pid == GetCurrentProcessId())
+  if (!config.management || exe.empty() || pid <= 4 || pid == GetCurrentProcessId())
     return false;
   auto normalized = lower(exe);
   wchar_t root[MAX_PATH];

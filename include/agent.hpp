@@ -27,7 +27,7 @@ struct Config {
   bool management = false;
   string accessDir;
   std::set<string> accessPaths;
-  std::set<string> processes, services, interfaces, disks, privateTargets;
+  std::set<string> services, interfaces, disks, privateTargets;
 };
 // Each connection and its platform samplers run on one dedicated thread.
 inline thread_local Config config;

@@ -10,7 +10,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev
       - run: sh build.sh
       - run: |
-          sudo apt-get install -y python3-websockets openssl
+          sudo apt-get install -y python3-websockets python3-protobuf openssl
+          protoc -I protocol --python_out=build/linux protocol/wushang.proto
+          PYTHONPATH=build/linux /usr/bin/python3 tests/process_control.py build/linux/wushang-agent
           /usr/bin/python3 tests/reconnect.py build/linux/wushang-agent
           /usr/bin/python3 tests/multi.py build/linux/wushang-agent
   windows:

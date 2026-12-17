@@ -194,7 +194,7 @@ async def exercise(binary, work):
             assert "服务器编号无效" in await menu("F\n3\nF\n\n")
             assert cfg.read_bytes() == before
             out = await menu("F\n2\n")
-            assert "已切换为可控" in out and "允许列表均为空" in out
+            assert "已切换为可控" in out and "允许远程结束所有未受保护的普通用户进程" in out
             servers = tomllib.loads(cfg.read_text())["servers"]
             assert [s["management"] for s in servers] == [False, True]
             await asyncio.wait_for(ws.wait_closed(), 10)

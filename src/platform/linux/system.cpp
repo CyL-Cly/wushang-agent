@@ -390,8 +390,7 @@ Process inspect(const string &pid) {
 bool permitted(const Process &p, int pid) {
   return config.management && pid > 1 && pid != getpid() && p.uid >= 1000 && p.uid != uid_t(-1) &&
          p.uid != 65534 && p.born && p.status != "Z" && p.path.starts_with('/') &&
-         !p.path.ends_with(" (deleted)") && config.processes.contains(p.path) &&
-         !p.path.ends_with("/wushang-agent");
+         !p.path.ends_with(" (deleted)") && !p.path.ends_with("/wushang-agent");
 }
 string ip(const string &endpoint, bool ipv6) {
   uint32_t raw[4]{};

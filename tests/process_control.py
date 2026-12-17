@@ -1,0 +1,86 @@
+"""Exercise the actual WSS process policy against a disposable child, as a desktop user."""
+import asyncio
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from websockets.legacy.server import serve
+from reconnect import make_tls
+from wushang_pb2 import Frame, TERMINATE
+
+
+async def exercise(binary, work):
+    sessions = asyncio.Queue()
+
+    async def accept(ws):
+        await sessions.put(ws)
+        await ws.wait_closed()
+
+    async def send(ws, **fields):
+        await ws.send(Frame(**fields).SerializeToString())
+
+    async def receive(ws, kind):
+        while True:
+            frame = Frame.FromString(await ws.recv())
+            if frame.HasField(kind):
+                return getattr(frame, kind)
+
+    async with serve(accept, "127.0.0.1", 0, ssl=make_tls(work),
+                     subprotocols=["wushang-v2"], max_size=2 << 20) as server:
+        port = server.sockets[0].getsockname()[1]
+        (work / "device.token").write_text(secrets.token_hex(32), encoding="ascii")
+        (work / "config.toml").write_text(
+            f'host="127.0.0.1"\nport={port}\nca="test.pem"\nprocesses=["legacy-only"]\n',
+            encoding="ascii")
+        child = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(90)")
+        agent = None
+        try:
+            agent = await asyncio.create_subprocess_exec(binary, "run", cwd=work)
+            for step, enabled in enumerate((False, True, False, True)):
+                if step:
+                    subprocess.run([binary, "setup", "config.toml"], cwd=work, input=b"F\nQ\n",
+                                   stdout=subprocess.PIPE, timeout=5, check=True)
+                ws = await sessions.get()
+                assert (await receive(ws, "hello")).management == enabled
+                session = str(uuid.uuid4())
+                await send(ws, welcome=dict(version=2, session=session))
+                await send(ws, subscription=dict(topics=["processes"], seconds=1))
+                targets = {}
+                while True:
+                    snapshot = await receive(ws, "snapshot")
+                    for row in snapshot.rows:
+                        pid = int(row.metrics["pid"])
+                        if pid in (child.pid, agent.pid):
+                            targets[pid] = row
+                    if not snapshot.more:
+                        break
+                assert not targets[agent.pid].allowed
+                target = targets[child.pid]
+                assert list(target.allowed) == ([TERMINATE] if enabled else [])
+                if step == 1:
+                    continue  # Verify that disabling removes a previously granted action.
+                assert child.returncode is None
+                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
+                                           key=target.key, action=TERMINATE))
+                result = await receive(ws, "result")
+                assert result.status == ("ok" if enabled else "denied"), result.status
+            await asyncio.wait_for(child.wait(), 5)
+        finally:
+            for proc in (agent, child):
+                if proc and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+
+if __name__ == "__main__":
+    if os.name == "posix":
+        os.umask(0o077)
+    signatures = Path(__file__).resolve().parents[1] / ".signature"
+    signatures.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=signatures) as directory:
+        asyncio.run(asyncio.wait_for(exercise(Path(sys.argv[1]).resolve(), Path(directory)), 60))
+    print("OK: read-only, enable, revoke and terminate a disposable process")

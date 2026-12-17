@@ -2,9 +2,9 @@ auto_update = true
 host = "monitor.example.com"
 port = 443
 # ca = "issuer.pem"
+# Enabling management allows termination of all unprotected user processes.
 management = false
-# Exact local opt-in, in addition to system protections. Empty lists grant no writes.
-processes = []
+# Service and startup changes still require an exact service name.
 services = []
 interfaces = []
 disks = []

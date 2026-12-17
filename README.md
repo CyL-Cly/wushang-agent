@@ -14,7 +14,7 @@ Agent 可以同时主动连接本地配置的多台面板，各自配对、订�
 - 服务探测：HTTP、HTTPS、TCP 和 ICMP（当前支持 IPv4）。
 - 跨平台服务：Windows 服务、Linux systemd、OpenWrt procd。
 - 安全配对：使用十分钟有效的一次性配对码，为每台设备生成独立凭据。
-- 本地授权：默认只读；进程和服务操作必须同时经过面板请求与本地允许列表校验。
+- 本地授权：默认只读。开启远程控制后，可结束所有未受保护的普通用户进程。服务和启动项仍需逐项授权。
 - 隐私保护：仅在打开相应详情或观察页面时采集进程明细，进程和连接数据不写入 Flash。
 
 ## 支持平台
@@ -54,7 +54,10 @@ Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显�
 | F 远程控制开关 | 单台服务器输入 F 回车即可在「只读」和「可控」之间切换。多台时列表显示各自的状态，输入 F 后再选服务器编号。 |
 | U 卸载软件 | 输入 YES 确认后停止并移除已安装的服务及程序，保留配置和凭据。Windows 可能需要重启后才能清理运行中的程序。 |
 
-切换后自动保存该服务器的 `management` 设置，无需重新配对。「可控」仍受 `processes` 和 `services` 允许列表限制，切回「只读」会保留这两个列表。
+切换后自动保存该服务器的 `management` 设置，无需重新配对。运行中的 Agent 会自动重连该面板。在浏览器的任务管理器中展开应用分组，选中单个进程即可查看可用操作。
+
+> [!WARNING]
+> 从 2.1.2 起，旧配置中的 `processes` 列表不再限制进程操作。已设置 `management = true` 的面板升级后可直接结束所有未受保护的普通用户进程。若不希望扩大权限，请在升级前切回只读。
 
 输入 D 并回车后，菜单会自动更新连接状态。只有收到面板的会话确认后才显示「已连接」。按回车可重新读取服务器列表，按 Q 退出菜单。运行中的新版 Agent 每秒检查配置变化，只更新受影响的连接。删除最后一台后等待新增服务器。
 
@@ -70,7 +73,6 @@ management = false
 # 自签名证书或系统无法找到信任库时，填写本机受信 CA 的绝对路径。
 # ca = "/absolute/path/to/issuer.pem"
 
-processes = []
 services = []
 interfaces = []
 disks = []
@@ -229,11 +231,18 @@ python tests/multi.py build/linux/wushang-agent
 
 测试仅监听本地回环地址，在临时目录生成短期证书，验证同一进程连续断线三次后仍能重新连接并上报状态。多服务器测试还验证 HTTPS 配对、同时上报、菜单状态及运行时增删改。
 
+进程控制回归测试需以普通用户运行，并安装匹配的 `protoc` 和 Python `protobuf` 包。测试会启动并结束一个临时 Python 子进程，验证开关授权和撤销。
+
+```sh
+protoc -I protocol --python_out=build/linux protocol/wushang.proto
+PYTHONPATH=build/linux python tests/process_control.py build/linux/wushang-agent
+```
+
 ## 本地安全边界
 
 - `management = false` 为默认值，此模式下所有管理操作均不可用。
-- 开启管理能力必须同时设置 `management = true`，并在 `processes` 或 `services` 中逐项授权；空列表不授予任何写权限。
-- 进程只接受普通应用的绝对可执行文件路径。不要授权通用解释器、基础设施或安全组件。
+- `management = true` 允许结束普通用户进程。Agent 自身和系统关键进程始终受保护。Windows 还排除系统目录、系统账户和会话 0 的进程。Linux 与 OpenWrt 排除 UID 小于 1000 或等于 65534 的进程。实际执行时会复核进程身份和权限。
+- 服务和启动项操作还要求在 `services` 中填写服务名。空列表不允许更改服务或启动项。
 - `private_targets` 只接受完整的 URL、TCP 主机与端口或 ICMP 主机，不支持网段和通配符；默认不允许访问私网与特殊地址。
 - `interfaces` 和 `disks` 用于明确统计范围。VPS、桥接和隧道环境应避免重复累计流量。
 - 操作结果未知时不会自动重试，应先在面板刷新并核对实际状态。
