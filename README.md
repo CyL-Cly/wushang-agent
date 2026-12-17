@@ -135,6 +135,14 @@ sh install.sh uninstall
 
 发布维护者将三端压缩包放在 `dist/v<版本>/`，运行 `.\packaging\sign-release.ps1 -Version <版本>`，将该目录中的压缩包、bin、manifest 和 SHA256SUMS 一同发布。签名私钥仅保存在本机受保护的 `.signature/`，需单独安全备份。
 
+## SSH 登录采集
+
+管理员在面板服务器详情的「SSH 登录」中按服务器启用。每个配对面板独立控制，默认关闭，与网站访问 IP 统计、远程管理开关相互独立。启用后每 10 秒检查成功登录，传送时间、账号、来源 IP、来源端口和认证方式。不会上传整行日志、密码或密钥指纹。登录 IP 的归属地由面板离线解析。
+
+- Linux 优先读 systemd journal 中的 sshd、sshd-session、sshd-auth 和 dropbear。无可用 journal 时读取 /var/log/auth.log 或 /var/log/secure 当前文件末尾最多 4 MiB。
+- Windows 读取 OpenSSH/Operational 事件日志。OpenWrt 读取 /sbin/logread 环形日志。
+- 需要服务账号能读取对应日志，并保持系统时钟同步。断线重连最多补采 24 小时，受源日志保留范围限制。无法读取时在面板显示提示。当前仅识别标准成功登录格式和不含空格的可打印 ASCII 账号。
+
 ## 网站访问 IP
 
 默认关闭。已配对的面板管理员可以在服务器详情的「访问 IP」直接开启功能，无需本地 management 权限。启用面板共享整机的 IP、累计次数、地区和访问时间。只有已启用且连接中的面板会接收结果。断线时保留该面板最近下发的设置，继续按小时处理，重连后补报。全部关闭或移除配对后停止处理，保留读取进度。面板无法指定读取路径，也不会收到原始日志。

@@ -1,5 +1,6 @@
 #include "setup.hpp"
 #include "access_ip.hpp"
+#include "ssh.hpp"
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
@@ -8,6 +9,7 @@ struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
   std::shared_ptr<accessip::Channel> access;
+  std::unique_ptr<ssh::Channel> logins;
   std::shared_ptr<void> online;
   std::shared_ptr<ProbeBudget> probeBudget;
   std::deque<string> queue;
@@ -41,6 +43,10 @@ struct Connection {
     }
     if (queue.empty())
       collector.tick([&](const Frame &f) { enqueue(f); });
+    if (logins && queue.empty()) {
+      if (auto frame = logins->take())
+        enqueue(*frame);
+    }
     if (access && queue.empty()) {
       if (auto frame = access->take())
         enqueue(*frame);
@@ -81,6 +87,11 @@ struct Connection {
           probes.push_back(std::move(task));
       }
       // Excess requests expire at the panel without a synthetic health failure.
+    } else if (f.has_ssh_settings()) {
+      logins.reset();
+      if (f.ssh_settings().since() > 0 && !f.ssh_settings().revision().empty() &&
+          f.ssh_settings().revision().size() <= 64)
+        logins = std::make_unique<ssh::Channel>(f.ssh_settings());
     } else if (f.has_access_settings()) {
       access = accessip::connect(config, f.access_settings());
     } else if (f.has_access_ack()) {
@@ -125,6 +136,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       for (auto &t : topics)
         h->add_capabilities(t);
       h->add_capabilities("access-ips-v1");
+      h->add_capabilities("ssh-logins-v1");
       s->enqueue(f);
       lws_callback_on_writable(w);
       lws_set_timer_usecs(w, 100000);
