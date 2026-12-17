@@ -116,14 +116,19 @@ void Collector::tick(const Send &send) {
     }
   }
 }
-string Collector::manage(const ManagementAction &a, const string &session) {
+bool Collector::authorize(const ManagementAction &a, const string &session) {
   if (!config.management || session.empty() || a.session() != session || a.id().size() != 36)
-    return "denied";
+    return false;
   if (std::ranges::find(seen, a.id()) != seen.end())
-    return "denied";
+    return false;
   seen.push_back(a.id());
   if (seen.size() > 256)
     seen.pop_front();
+  return true;
+}
+string Collector::manage(const ManagementAction &a, const string &session) {
+  if (!authorize(a, session))
+    return "denied";
   string topic = a.action() == TERMINATE                           ? "processes"
                  : (a.action() == ENABLE || a.action() == DISABLE) ? "startup"
                                                                    : "services";

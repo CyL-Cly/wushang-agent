@@ -10,7 +10,7 @@ import uuid
 
 from websockets.legacy.server import serve
 from reconnect import make_tls
-from wushang_pb2 import Frame, TERMINATE
+from wushang_pb2 import Frame, TERMINATE, INSTALL_QWENWORK
 
 
 async def exercise(binary, work):
@@ -49,6 +49,12 @@ async def exercise(binary, work):
                 assert hello.management == enabled and "update-check-v1" in hello.capabilities
                 session = str(uuid.uuid4())
                 await send(ws, welcome=dict(version=2, session=session))
+                if os.name == "nt":
+                    assert "install-qwenwork-v1" in hello.capabilities
+                # Never request an authorized install in this test.
+                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
+                                           key="invalid" if enabled else "", action=INSTALL_QWENWORK))
+                assert (await receive(ws, "result")).status == "denied"
                 if step < 2:
                     request = uuid.uuid4().hex
                     await send(ws, update_check=dict(id=request))

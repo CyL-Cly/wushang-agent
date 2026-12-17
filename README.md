@@ -14,7 +14,7 @@ Agent 可以同时主动连接本地配置的多台面板，各自配对、订�
 - 服务探测：HTTP、HTTPS、TCP 和 ICMP（当前支持 IPv4）。
 - 跨平台服务：Windows 服务、Linux systemd、OpenWrt procd。
 - 安全配对：使用十分钟有效的一次性配对码，为每台设备生成独立凭据。
-- 本地授权：默认只读。开启远程控制后，可结束所有未受保护的普通用户进程。服务和启动项仍需逐项授权。
+- 本地授权：默认只读。开启远程控制后，可结束所有未受保护的普通用户进程，Windows x64 还允许管理员手动安装千问办公。服务和启动项仍需逐项授权。
 - 隐私保护：仅在打开相应详情或观察页面时采集进程明细，进程和连接数据不写入 Flash。
 
 ## 支持平台
@@ -239,6 +239,12 @@ python tests/multi.py build/linux/wushang-agent
 protoc -I protocol --python_out=build/linux protocol/wushang.proto
 PYTHONPATH=build/linux python tests/process_control.py build/linux/wushang-agent
 ```
+
+## 手动安装千问办公
+
+从 2.1.4 起，Windows x64 Agent 允许已配对且开启远程控制的面板管理员手动安装千问办公。已有的 `management = true` 配置也会授予此权限。只读设备拒绝安装。
+
+Agent 从 `assets.qwenwork.cn` 的固定地址下载最新版 x64 安装包，在配置目录下临时存放。下载上限 1 GiB，超时 15 分钟。Windows 验证 Authenticode 签名、发布者组织 DingTalk Technology Co., Ltd. 和产品名 QwenWorkCN。启动前再次核对连接和本机授权。服务在会话 0 中使用 `/S /allusers`，桌面进程使用 `/S`。安装程序退出后清理临时文件。各面板共用一个安装任务名额。
 
 ## 本地安全边界
 

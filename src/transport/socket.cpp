@@ -1,5 +1,8 @@
 #include "setup.hpp"
 #include "update.hpp"
+#if defined(_WIN32) && defined(_M_X64)
+#include "qwenwork.hpp"
+#endif
 #include "access_ip.hpp"
 #include "ssh.hpp"
 #include <libwebsockets.h>
@@ -17,6 +20,9 @@ struct Connection {
   size_t queued = 0;
   std::deque<ProbeHandle> probes;
   std::future<UpdateCheckResult> updateResult;
+#if defined(_WIN32) && defined(_M_X64)
+  std::future<ManagementResult> installResult;
+#endif
   string session, buffer;
   bool closed = false;
   lws *active = nullptr;
@@ -37,6 +43,13 @@ struct Connection {
     }
     if (session.empty())
       return;
+#if defined(_WIN32) && defined(_M_X64)
+    if (installResult.valid() && installResult.wait_for(0s) == std::future_status::ready) {
+      Frame f;
+      *f.mutable_result() = installResult.get();
+      enqueue(f);
+    }
+#endif
     if (updateResult.valid() && updateResult.wait_for(0s) == std::future_status::ready) {
       Frame f;
       *f.mutable_update_check_result() = updateResult.get();
@@ -85,7 +98,23 @@ struct Connection {
       Frame out;
       auto *r = out.mutable_result();
       r->set_id(f.action().id());
-      r->set_status(collector.manage(f.action(), session));
+      if (f.action().action() == INSTALL_QWENWORK) {
+        if (!f.action().key().empty() || !collector.authorize(f.action(), session))
+          r->set_status("denied");
+        else {
+#if defined(_WIN32) && defined(_M_X64)
+          if (!installResult.valid()) {
+            installResult = qwenwork::request(r->id(), online);
+            if (installResult.valid())
+              return 0;
+          }
+          r->set_status("busy");
+#else
+          r->set_status("unsupported");
+#endif
+        }
+      } else
+        r->set_status(collector.manage(f.action(), session));
       enqueue(out);
     } else if (f.has_update_check()) {
       const auto &id = f.update_check().id();
@@ -148,6 +177,9 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       h->set_management(config.management);
 #ifdef _WIN32
       h->set_platform("windows");
+#if defined(_M_X64)
+      h->add_capabilities("install-qwenwork-v1");
+#endif
 #elif defined(OPENWRT)
       h->set_platform("openwrt");
 #else

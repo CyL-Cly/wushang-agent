@@ -132,6 +132,7 @@ class Collector {
 public:
   void subscribe(const Subscription &);
   void tick(const Send &);
+  bool authorize(const ManagementAction &, const string &);
   string manage(const ManagementAction &, const string &);
 };
 void run(const std::vector<Config> &servers);
