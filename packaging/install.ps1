@@ -49,6 +49,8 @@ if ($import) {
 }
 if ($tokens.Count -eq 1 -and !(Test-Path -LiteralPath (Join-Path $root $tokens[0]))) {
     $code = Read-Host 'Pairing code' -AsSecureString
+    # A PowerShell profile may add a BOM or UTF-16 NULs to native stdin.
+    $OutputEncoding = [Text.Encoding]::ASCII
     [Net.NetworkCredential]::new('', $code).Password | & $exe pair $cfg
     if ($LASTEXITCODE) { throw 'Pairing failed' }
 }
