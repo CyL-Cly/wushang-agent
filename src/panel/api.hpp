@@ -2,6 +2,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "store.hpp"
+#include "tasks/tasks.hpp"
 #include "util.hpp"
 #include <atomic>
 #include <functional>
@@ -59,24 +60,7 @@ std::string trashDir();
 std::string backupDir();
 std::string composeDir();
 
-// Long-running background tasks (software compilation, image pulls, etc.)
-struct Task {
-  std::string id, name, kind;
-  std::atomic<int> status{0}; // 0 running, 1 success, 2 failed, 3 cancelled
-  mutable std::mutex mu;
-  std::string log;
-  int64_t created = 0, finished = 0;
-  std::shared_ptr<std::atomic<int>> pid = std::make_shared<std::atomic<int>>(0);
-  std::atomic_bool cancel{false};
-  void append(const std::string &line);
-};
-std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind,
-                                std::function<int(Task &)> fn);
-std::shared_ptr<Task> findTask(const std::string &id);
-std::vector<Json> listTasks();
-Json taskToJson(const Task &t);
-void cancelTask(const std::string &id);
-int taskRun(Task &task, const std::string &cmd, int timeoutSec = 0);
+// Long-running background tasks live in tasks/tasks.hpp (persistent, restart safe).
 
 // Route modules
 void registerCoreRoutes();

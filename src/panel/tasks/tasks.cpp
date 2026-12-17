@@ -1,0 +1,544 @@
+#include "tasks.hpp"
+#include "core/audit.hpp"
+#include "store.hpp"
+#include "util.hpp"
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <map>
+#include <set>
+#include <sys/types.h>
+#include <thread>
+
+namespace panel {
+
+namespace {
+
+struct KindRunner {
+  TaskRunner fn;
+  bool resumable = false;
+};
+
+std::mutex g_mu; // guards g_tasks, g_locks and g_kinds
+std::map<std::string, std::shared_ptr<Task>> g_tasks;
+std::set<std::string> g_locks;
+std::map<std::string, KindRunner> g_kinds;
+
+const char *const kStateNames[] = {"pending", "running", "retry_wait", "paused",
+                                   "success", "failed",  "cancelled",   "interrupted"};
+const char *const kStateLabels[] = {"等待中", "运行中", "等待重试", "已暂停",
+                                    "已完成", "已失败", "已取消",   "已中断"};
+
+void flushLogLocked(Task &t) {
+  if (t.pendingLog.empty()) return;
+  try {
+    std::string now = std::to_string(util::nowSec());
+    for (auto &line : t.pendingLog)
+      db().insert("INSERT INTO task_logs(task_id,t,line) VALUES(?,?,?)", {t.id, now, line});
+    t.pendingLog.clear();
+  } catch (...) {
+  }
+}
+
+void persistCreateLocked(const Task &t) {
+  try {
+    db().insert("INSERT OR REPLACE INTO tasks(id,name,kind,status,state,log,created,finished,progress,parent,"
+                "attempts,max_attempts,retry_at,lock_key,started,result,payload,resumable,user) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                {t.id, t.name, t.kind, std::to_string(taskLegacyStatus(t.state)), taskStateName(t.state), "",
+                 std::to_string(t.created), "0", std::to_string(t.progress), t.parent, "0",
+                 std::to_string(t.maxAttempts), "0", t.lockKey, "0", "", t.payload, t.resumable ? "1" : "0",
+                 t.user});
+  } catch (...) {
+  }
+}
+
+void persistUpdateLocked(const Task &t) {
+  try {
+    std::string log = t.log.size() > 200000 ? t.log.substr(t.log.size() - 200000) : t.log;
+    db().insert("UPDATE tasks SET status=?,state=?,progress=?,log=?,started=?,finished=?,attempts=?,retry_at=?,"
+                "result=? WHERE id=?",
+                {std::to_string(taskLegacyStatus(t.state)), taskStateName(t.state), std::to_string(t.progress), log,
+                 std::to_string(t.started), std::to_string(t.finished), std::to_string(t.attempts),
+                 std::to_string(t.retryAt), t.result, t.id});
+  } catch (...) {
+  }
+}
+
+// Persists state and flushes buffered log lines. Takes the task lock itself.
+void syncTask(const std::shared_ptr<Task> &t) {
+  std::lock_guard lock(t->mu);
+  flushLogLocked(*t);
+  persistUpdateLocked(*t);
+}
+
+bool dbLockBusy(const std::string &key) {
+  try {
+    auto rows = db().query("SELECT id FROM tasks WHERE lock_key=? AND (state IN "
+                           "('pending','running','retry_wait','paused') OR (state='' AND status='0')) LIMIT 1",
+                           {key});
+    return !rows.empty();
+  } catch (...) {
+    return false;
+  }
+}
+
+TaskState stateOfRow(const Db::Row &r) {
+  TaskState s = TaskState::Interrupted;
+  std::string name = r.get("state");
+  if (!name.empty() && taskStateFromName(name, s)) return s;
+  switch (r.getInt("status")) {
+  case 0: return TaskState::Running;
+  case 1: return TaskState::Success;
+  case 2: return TaskState::Failed;
+  case 3: return TaskState::Cancelled;
+  default: return TaskState::Interrupted;
+  }
+}
+
+std::shared_ptr<Task> taskFromRow(const Db::Row &r) {
+  auto t = std::make_shared<Task>();
+  t->id = r.get("id");
+  t->name = r.get("name");
+  t->kind = r.get("kind");
+  t->state = stateOfRow(r);
+  t->status = taskLegacyStatus(t->state);
+  t->progress = int(r.getInt("progress"));
+  t->parent = r.get("parent");
+  t->lockKey = r.get("lock_key");
+  t->payload = r.get("payload");
+  t->result = r.get("result");
+  t->user = r.get("user");
+  t->attempts = int(r.getInt("attempts"));
+  t->maxAttempts = int(r.getInt("max_attempts"));
+  t->retryAt = r.getInt("retry_at");
+  t->started = r.getInt("started");
+  t->created = r.getInt("created");
+  t->finished = r.getInt("finished");
+  t->resumable = r.getInt("resumable") == 1;
+  t->log = r.get("log");
+  return t;
+}
+
+int64_t backoffSeconds(int attempts) {
+  int64_t s = 60;
+  for (int i = 1; i < attempts && s < 3600; ++i) s *= 2;
+  return std::min<int64_t>(s, 3600);
+}
+
+// Runs fn in a detached thread, driving the persisted state machine.
+void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
+  try {
+    std::thread([task, fn]() {
+      int rc = -1;
+      {
+        std::lock_guard lock(task->mu);
+        task->state = TaskState::Running;
+        task->status = taskLegacyStatus(task->state);
+        task->started = util::nowSec();
+        task->finished = 0;
+        task->attempts += 1;
+      }
+      try {
+        task->runId = db().insert("INSERT INTO task_runs(task_id,started,status,exit_code) VALUES(?,?,?,?)",
+                                  {task->id, std::to_string(task->started), "running", "0"});
+      } catch (...) {
+      }
+      task->append("[" + util::formatLocal(task->started) + "] 开始任务：" + task->name);
+      syncTask(task);
+      try {
+        rc = fn(*task);
+      } catch (const std::exception &e) {
+        task->append(std::string("异常：") + e.what());
+        rc = 1;
+      } catch (...) {
+        task->append("未知异常");
+        rc = 1;
+      }
+      int64_t now = util::nowSec();
+      TaskState finalState;
+      if (task->cancel.load()) {
+        finalState = TaskState::Cancelled;
+      } else if (rc == 0) {
+        finalState = TaskState::Success;
+      } else if (task->maxAttempts > 0 && task->attempts < task->maxAttempts) {
+        finalState = TaskState::RetryWait;
+      } else {
+        finalState = TaskState::Failed;
+      }
+      {
+        std::lock_guard lock(task->mu);
+        task->state = finalState;
+        task->status = taskLegacyStatus(finalState);
+        if (finalState == TaskState::RetryWait) {
+          task->retryAt = now + backoffSeconds(task->attempts);
+          task->finished = 0;
+        } else {
+          task->finished = now;
+          task->retryAt = 0;
+        }
+        if (finalState == TaskState::Success) task->progress = 100;
+      }
+      std::string tail;
+      if (finalState == TaskState::Success)
+        tail = "任务完成";
+      else if (finalState == TaskState::Cancelled)
+        tail = "任务已取消";
+      else if (finalState == TaskState::RetryWait)
+        tail = "任务失败，将于 " + util::formatLocal(now + backoffSeconds(task->attempts)) + " 重试（退出码 " +
+               std::to_string(rc) + "）";
+      else
+        tail = "任务失败，退出码 " + std::to_string(rc);
+      task->append("[" + util::formatLocal(now) + "] " + tail);
+      try {
+        if (task->runId > 0)
+          db().insert("UPDATE task_runs SET finished=?,status=?,exit_code=? WHERE id=?",
+                      {std::to_string(now), taskStateName(finalState), std::to_string(rc),
+                       std::to_string(task->runId)});
+      } catch (...) {
+      }
+      syncTask(task);
+      if (finalState == TaskState::RetryWait) {
+        // Keep the lock while waiting so a duplicate submission stays blocked.
+        std::this_thread::sleep_for(std::chrono::seconds(backoffSeconds(task->attempts)));
+        if (task->cancel.load()) {
+          std::lock_guard lock(task->mu);
+          task->state = TaskState::Cancelled;
+          task->status = taskLegacyStatus(task->state);
+          task->finished = util::nowSec();
+          task->retryAt = 0;
+          task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
+          syncTask(task);
+          std::lock_guard glock(g_mu);
+          if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+          return;
+        }
+        task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
+                     " 次）");
+        spawn(task, fn);
+        return;
+      }
+      std::lock_guard glock(g_mu);
+      if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+    }).detach();
+  } catch (const std::exception &e) {
+    std::lock_guard lock(task->mu);
+    task->state = TaskState::Failed;
+    task->status = taskLegacyStatus(task->state);
+    task->finished = util::nowSec();
+    task->append(std::string("无法启动任务线程：") + e.what());
+    syncTask(task);
+  }
+}
+
+} // namespace
+
+const char *taskStateName(TaskState s) { return kStateNames[int(s)]; }
+const char *taskStateLabel(TaskState s) { return kStateLabels[int(s)]; }
+
+bool taskStateFromName(const std::string &name, TaskState &out) {
+  for (int i = 0; i < 8; ++i)
+    if (name == kStateNames[i]) {
+      out = TaskState(i);
+      return true;
+    }
+  return false;
+}
+
+bool taskStateActive(TaskState s) {
+  return s == TaskState::Pending || s == TaskState::Running || s == TaskState::RetryWait || s == TaskState::Paused;
+}
+
+int taskLegacyStatus(TaskState s) {
+  switch (s) {
+  case TaskState::Success: return 1;
+  case TaskState::Failed:
+  case TaskState::Interrupted: return 2;
+  case TaskState::Cancelled: return 3;
+  default: return 0;
+  }
+}
+
+void Task::append(const std::string &line) {
+  std::string safe = redactSecrets(line);
+  std::lock_guard lock(mu);
+  if (log.size() > 400000) log.erase(0, log.size() - 300000);
+  log += safe;
+  log += '\n';
+  pendingLog.push_back(safe);
+  if (pendingLog.size() >= 20) flushLogLocked(*this);
+}
+
+void Task::setProgress(int percent) {
+  std::lock_guard lock(mu);
+  progress = std::clamp(percent, 0, 100);
+}
+
+void Task::setState(TaskState s) {
+  std::lock_guard lock(mu);
+  state = s;
+  status = taskLegacyStatus(s);
+}
+
+void Task::setResult(const std::string &text) {
+  std::lock_guard lock(mu);
+  result = redactSecrets(text);
+}
+
+std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind, TaskFn fn,
+                                const TaskOptions &opt) {
+  auto task = std::make_shared<Task>();
+  task->id = util::randomHex(8);
+  task->name = name;
+  task->kind = kind;
+  task->created = util::nowSec();
+  task->lockKey = opt.lockKey;
+  task->payload = opt.payload;
+  task->parent = opt.parent;
+  task->user = opt.user;
+  task->maxAttempts = opt.maxAttempts;
+  task->resumable = opt.resumable;
+  {
+    std::lock_guard lock(g_mu);
+    if (!task->lockKey.empty()) {
+      if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey)) return nullptr;
+      g_locks.insert(task->lockKey);
+    }
+    g_tasks[task->id] = task;
+  }
+  {
+    std::lock_guard lock(task->mu);
+    persistCreateLocked(*task);
+  }
+  spawn(task, std::move(fn));
+  return task;
+}
+
+void registerTaskKind(const std::string &kind, TaskRunner runner, bool resumable) {
+  std::lock_guard lock(g_mu);
+  g_kinds[kind] = KindRunner{std::move(runner), resumable};
+}
+
+void recoverTasks() {
+  std::vector<Db::Row> rows;
+  try {
+    rows = db().query("SELECT * FROM tasks WHERE state IN ('pending','running','retry_wait','paused') "
+                      "OR (state='' AND status='0') ORDER BY created");
+  } catch (...) {
+    return;
+  }
+  for (auto &r : rows) {
+    std::string kind = r.get("kind");
+    TaskRunner runner;
+    bool resumable = false;
+    {
+      std::lock_guard lock(g_mu);
+      auto it = g_kinds.find(kind);
+      if (it != g_kinds.end()) {
+        runner = it->second.fn;
+        resumable = it->second.resumable;
+      }
+    }
+    if (!runner || !resumable || r.getInt("resumable") != 1) {
+      try {
+        db().insert("UPDATE tasks SET state='interrupted',status='2',finished=?,result=? WHERE id=?",
+                    {std::to_string(util::nowSec()), "服务重启，任务被中断", r.get("id")});
+      } catch (...) {
+      }
+      continue;
+    }
+    auto task = taskFromRow(r);
+    {
+      std::lock_guard lock(g_mu);
+      if (!task->lockKey.empty()) {
+        if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey)) {
+          db().insert("UPDATE tasks SET state='interrupted',status='2',finished=?,result=? WHERE id=?",
+                      {std::to_string(util::nowSec()), "服务重启后锁被占用，任务被中断", task->id});
+          continue;
+        }
+        g_locks.insert(task->lockKey);
+      }
+      g_tasks[task->id] = task;
+    }
+    task->append("[" + util::formatLocal(util::nowSec()) + "] 服务重启后恢复执行");
+    std::string payload = task->payload;
+    spawn(task, [runner, payload](Task &t) { return runner(t, payload); });
+  }
+}
+
+std::shared_ptr<Task> findTask(const std::string &id) {
+  std::lock_guard lock(g_mu);
+  auto it = g_tasks.find(id);
+  return it == g_tasks.end() ? nullptr : it->second;
+}
+
+Json taskToJson(const Task &t) {
+  Json j = Json::object();
+  j["id"] = t.id;
+  j["name"] = t.name;
+  j["kind"] = t.kind;
+  TaskState s;
+  int progress = 0;
+  std::string log, result;
+  {
+    std::lock_guard lock(t.mu);
+    s = t.state;
+    progress = t.progress;
+    log = t.log;
+    result = t.result;
+  }
+  j["status"] = taskLegacyStatus(s);
+  j["state"] = taskStateName(s);
+  j["state_label"] = taskStateLabel(s);
+  j["progress"] = progress;
+  j["parent"] = t.parent;
+  j["lock_key"] = t.lockKey;
+  j["user"] = t.user;
+  j["attempts"] = t.attempts;
+  j["max_attempts"] = t.maxAttempts;
+  j["retry_at"] = t.retryAt;
+  j["resumable"] = t.resumable;
+  j["payload"] = t.payload;
+  j["created"] = t.created;
+  j["started"] = t.started;
+  j["finished"] = t.finished;
+  j["result"] = result;
+  j["log"] = log;
+  return j;
+}
+
+std::vector<Json> listTasks() {
+  std::vector<Json> out;
+  std::set<std::string> seen;
+  {
+    std::lock_guard lock(g_mu);
+    for (auto &[id, t] : g_tasks) {
+      out.push_back(taskToJson(*t));
+      seen.insert(id);
+    }
+  }
+  try {
+    for (auto &r : db().query("SELECT * FROM tasks ORDER BY created DESC LIMIT 40")) {
+      if (seen.count(r.get("id"))) continue;
+      auto t = taskFromRow(r);
+      Json j = taskToJson(*t);
+      j["log"] = ""; // history rows only expose the log through the detail endpoint
+      out.push_back(j);
+    }
+  } catch (...) {
+  }
+  std::sort(out.begin(), out.end(),
+            [](const Json &a, const Json &b) { return a.at("created").asInt() > b.at("created").asInt(); });
+  if (out.size() > 50) out.resize(50);
+  return out;
+}
+
+Json taskDetailJson(const std::string &id) {
+  if (auto t = findTask(id)) return taskToJson(*t);
+  auto rows = db().query("SELECT * FROM tasks WHERE id=?", {id});
+  if (rows.empty()) return Json();
+  auto t = taskFromRow(rows[0]);
+  Json j = taskToJson(*t);
+  // Prefer the streamed log rows when the summary log was trimmed.
+  try {
+    auto logs = db().query("SELECT line FROM task_logs WHERE task_id=? ORDER BY id", {id});
+    if (!logs.empty()) {
+      std::string text;
+      for (auto &l : logs) {
+        text += l.get("line");
+        text += '\n';
+      }
+      j["log"] = text;
+    }
+  } catch (...) {
+  }
+  return j;
+}
+
+void cancelTask(const std::string &id) {
+  auto t = findTask(id);
+  if (!t) return;
+  t->cancel = true;
+  int pid = t->pid->load();
+  if (pid > 0) ::kill(-pid, SIGTERM);
+  if (t->state == TaskState::Pending || t->state == TaskState::Paused) {
+    std::lock_guard lock(t->mu);
+    t->state = TaskState::Cancelled;
+    t->status = taskLegacyStatus(t->state);
+    t->finished = util::nowSec();
+    t->append("[" + util::formatLocal(t->finished) + "] 任务已取消");
+    syncTask(t);
+    std::lock_guard glock(g_mu);
+    if (!t->lockKey.empty()) g_locks.erase(t->lockKey);
+  }
+}
+
+void retryTask(const std::string &id) {
+  std::shared_ptr<Task> t = findTask(id);
+  if (!t) {
+    auto rows = db().query("SELECT * FROM tasks WHERE id=?", {id});
+    if (rows.empty()) throw std::runtime_error("任务不存在");
+    t = taskFromRow(rows[0]);
+  }
+  TaskState s;
+  {
+    std::lock_guard lock(t->mu);
+    s = t->state;
+  }
+  if (taskStateActive(s)) throw std::runtime_error("任务仍在执行，无法重试");
+  TaskRunner runner;
+  {
+    std::lock_guard lock(g_mu);
+    auto it = g_kinds.find(t->kind);
+    if (it != g_kinds.end()) runner = it->second.fn;
+  }
+  if (!runner) throw std::runtime_error("该任务类型不支持重试，请重新发起操作");
+  {
+    std::lock_guard lock(g_mu);
+    if (!t->lockKey.empty()) {
+      if (g_locks.count(t->lockKey) || dbLockBusy(t->lockKey)) throw std::runtime_error("已有相同任务正在执行");
+      g_locks.insert(t->lockKey);
+    }
+    g_tasks[t->id] = t;
+  }
+  t->cancel = false;
+  t->append("[" + util::formatLocal(util::nowSec()) + "] 手动重试");
+  std::string payload = t->payload;
+  spawn(t, [runner, payload](Task &task) { return runner(task, payload); });
+}
+
+void pauseTask(const std::string &id) {
+  auto t = findTask(id);
+  if (!t) throw std::runtime_error("任务不存在或已结束");
+  std::lock_guard lock(t->mu);
+  if (t->state != TaskState::Pending && t->state != TaskState::RetryWait)
+    throw std::runtime_error("只有等待中的任务可以暂停");
+  t->state = TaskState::Paused;
+  t->status = taskLegacyStatus(t->state);
+  t->pauseRequested = true;
+  t->append("[" + util::formatLocal(util::nowSec()) + "] 任务已暂停");
+  syncTask(t);
+}
+
+void resumeTask(const std::string &id) {
+  auto t = findTask(id);
+  if (!t) throw std::runtime_error("任务不存在或已结束");
+  std::lock_guard lock(t->mu);
+  if (t->state != TaskState::Paused) throw std::runtime_error("任务未处于暂停状态");
+  t->state = TaskState::Pending;
+  t->status = taskLegacyStatus(t->state);
+  t->pauseRequested = false;
+  t->append("[" + util::formatLocal(util::nowSec()) + "] 任务已恢复排队");
+  syncTask(t);
+}
+
+int taskRun(Task &task, const std::string &cmd, int timeoutSec) {
+  task.append("$ " + cmd);
+  int rc = util::runStream(
+      cmd, [&](const std::string &line) { task.append(line); },
+      [&](pid_t pid) { task.pid->store(int(pid)); }, timeoutSec, &task.cancel);
+  task.pid->store(0);
+  return rc;
+}
+
+} // namespace panel

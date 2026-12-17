@@ -119,10 +119,10 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/api_software.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
     src/panel/api_dns.cpp
     src/panel/core/crypto.cpp src/panel/core/migrations.cpp src/panel/core/audit.cpp src/panel/core/selfcert.cpp
-    src/panel/auth/auth.cpp
+    src/panel/auth/auth.cpp src/panel/tasks/tasks.cpp
     src/panel/app/bootstrap.cpp src/panel/app/cli.cpp src/panel/app/panel_main.cpp
     ${PANEL_WEB_EMBED})
-  target_include_directories(core PRIVATE src/panel src/panel/core src/panel/auth src/panel/app)
+  target_include_directories(core PRIVATE src/panel src/panel/core src/panel/auth src/panel/app src/panel/tasks)
   # Single switch for the panel entry point so OpenWrt and Windows builds can
   # never reference it by accident.
   target_compile_definitions(core PUBLIC WUSHANG_PANEL)
@@ -157,7 +157,7 @@ if(BUILD_TESTING)
  endif()
  if(NOT WIN32 AND NOT OPENWRT)
    target_sources(unit PRIVATE tests/panel.cpp)
-   target_include_directories(unit PRIVATE src/panel src/panel/core src/panel/auth src/panel/app)
+   target_include_directories(unit PRIVATE src/panel src/panel/core src/panel/auth src/panel/app src/panel/tasks)
  endif()
  target_link_libraries(unit PRIVATE core GTest::gtest_main)
  add_test(NAME unit COMMAND unit)
@@ -173,6 +173,6 @@ else()
   if(OPENWRT)
     install(FILES packaging/wushang-agent.init packaging/wushang-update.init DESTINATION .)
   else()
-    install(FILES packaging/wushang-agent.service packaging/wushang-update.service packaging/wushang-update.timer DESTINATION .)
+    install(FILES packaging/wushang-agent.service packaging/wushang-panel.service packaging/wushang-update.service packaging/wushang-update.timer DESTINATION .)
   endif()
 endif()
