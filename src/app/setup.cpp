@@ -349,12 +349,12 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
     auto display = serverList(servers, started);
     auto show = [&] {
       output << display
-             << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nE 卸载软件\nF 远程控制开关";
+             << "\nA 增加服务器\nB 删除服务器\nC 修改服务器\nD 启动服务\nF 远程控制开关";
       if (servers.size() == 1)
         output << "（当前：" << controlMode(servers.front().management) << "）";
       else if (servers.size() > 1)
         output << "（按服务器编号切换）";
-      output << "\n状态自动更新，回车刷新，Q 退出\n请选择： " << std::flush;
+      output << "\nU 卸载软件\n状态自动更新，回车刷新，Q 退出\n请选择： " << std::flush;
     };
     show();
     // Keep a single pending line read. A Welcome or disconnect can arrive
@@ -377,7 +377,7 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
       auto action = choice.size() == 1 ? std::toupper(static_cast<unsigned char>(choice[0])) : 0;
       if (action == 'Q')
         break;
-      if (action == 'E') {
+      if (action == 'U') {
         string confirm;
         if (prompt(input, output, "确认卸载系统服务及已安装的程序？配置和凭据将保留。输入 YES 确认：",
                    confirm) &&
@@ -393,7 +393,7 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         continue;
       }
       if (action != 'B' && action != 'C' && action != 'D' && action != 'F')
-        throw std::runtime_error("请选择 A–F 或 Q");
+        throw std::runtime_error("请选择 A、B、C、D、F、U 或 Q");
       if (servers.empty())
         throw std::runtime_error("请先增加服务器");
       if (action == 'D') {

@@ -21,7 +21,7 @@ async def exercise(binary, work):
     cfg = work / "config.toml"
     binary = Path(shutil.copy2(binary, work))
     initial = subprocess.check_output([binary], input=b"q\n", cwd=work.parent).decode()
-    for item in ("当前服务器：暂无", "A 增加服务器", "B 删除服务器", "C 修改服务器", "D 启动服务", "E 卸载软件"):
+    for item in ("当前服务器：暂无", "A 增加服务器", "B 删除服务器", "C 修改服务器", "D 启动服务"):
         assert item in initial, initial
 
     async def menu(lines=""):
@@ -32,7 +32,10 @@ async def exercise(binary, work):
         assert proc.returncode == 0, out
         return out.decode()
 
-    assert "F 远程控制开关" in initial
+    assert "F 远程控制开关\nU 卸载软件\n状态自动更新" in initial.replace("\r\n", "\n")
+    assert "E 卸载软件" not in initial
+    assert "确认卸载" not in await menu("E\n")
+    assert "确认卸载" in await menu("u\nno\n")
     assert "请先增加服务器" in await menu("F\n")
     assert not cfg.exists()
 
@@ -103,7 +106,7 @@ async def exercise(binary, work):
     before = cfg.read_bytes()
     assert "操作失败" in await menu("C\n1\n127.0.0.1:1\ninvalid\n")
     assert cfg.read_bytes() == before
-    assert "未连接" in await menu("B\n1\nn\nE\nno\n")
+    assert "未连接" in await menu("B\n1\nn\nU\nno\n")
     async with AsyncExitStack() as stack:
         welcome = asyncio.Event()
         next1, connections = await listen(stack, *first, welcome)
