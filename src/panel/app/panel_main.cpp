@@ -40,6 +40,7 @@ constexpr const char *kUsage =
     "  wushang-agent --port 8888         指定监听端口\n"
     "  wushang-agent --bind 0.0.0.0      指定监听地址\n"
     "  wushang-agent --data-dir DIR      指定数据目录\n"
+    "  wushang-agent health              检查面板 HTTP 服务\n"
     "  wushang-agent info                查看面板地址和账号\n"
     "  wushang-agent reset-password      交互式重置管理员密码\n"
     "  wushang-agent reset-entry         重新生成安全入口\n"
@@ -100,6 +101,14 @@ Response dispatchHttp(Request &req) {
   if (!auth::networkGuard(req, netResp)) return netResp;
   std::string stripped;
   if (!auth::matchEntry(req.path, stripped)) return genericNotFound();
+  if (stripped == "/" && !req.path.empty() && req.path.back() != '/') {
+    Response r;
+    r.status = 302;
+    r.headers["Location"] = req.path + "/";
+    r.headers["Cache-Control"] = "no-store";
+    r.headers["Referrer-Policy"] = "no-referrer";
+    return r;
+  }
   req.path = stripped;
   try {
     if (!util::startsWith(req.path, "/api/")) return serveStatic(req);
@@ -121,12 +130,20 @@ void rejectWs(Conn &conn, int status, const char *text) {
 }
 
 void handleWs(Conn &conn, const Request &req) {
+  Request r = req;
+  Response denied;
   std::string stripped;
-  if (!auth::matchEntry(req.path, stripped)) {
+  if (!auth::networkGuard(r, denied) || !auth::matchEntry(req.path, stripped)) {
     rejectWs(conn, 404, "Not Found");
     return;
   }
-  Request r = req;
+  const std::string origin = util::lower(r.header("origin"));
+  const std::string host = util::lower(r.header("host"));
+  if (!origin.empty() && (host.empty() || (origin != "https://" + host &&
+      !(getSetting("panel_https", "1") == "0" && origin == "http://" + host)))) {
+    rejectWs(conn, 403, "Forbidden");
+    return;
+  }
   r.path = stripped;
   auto s = auth::sessionFromRequest(r);
   if (!s.ok) {
@@ -193,7 +210,7 @@ int runPanel(int argc, char **argv) {
     return 0;
   }
   if (!opt.command.empty()) {
-    static const char *commands[] = {"info", "reset-password", "reset-entry", "reset-network", "doctor"};
+    static const char *commands[] = {"info", "health", "reset-password", "reset-entry", "reset-network", "doctor"};
     bool known = false;
     for (auto *c : commands)
       if (opt.command == c) known = true;
@@ -204,7 +221,7 @@ int runPanel(int argc, char **argv) {
     return runCli(opt.command, opt.root);
   }
 
-  umask(0022);
+  umask(0077);
   g_argv.clear();
   g_argv.push_back("/proc/self/exe");
   for (int i = 1; i < argc; ++i) {
@@ -224,7 +241,7 @@ int runPanel(int argc, char **argv) {
     return 1;
   }
   PanelInfo info = preparePanel(opt.bind, opt.port);
-  printPanelInfo(info);
+  if (std::getenv("WUSHANG_SYSTEM_SERVICE") == nullptr) printPanelInfo(info);
   if (!info.initialPassword.empty())
     util::writeFileAtomic(dataDir() + "/initial-password.txt",
                           "用户名：admin\n初始密码：" + info.initialPassword + "\n登录后请立即修改密码并删除本文件。\n",
@@ -234,6 +251,8 @@ int runPanel(int argc, char **argv) {
     return 1;
   }
 
+  // Website directories and generated assets must be readable by the web worker.
+  umask(0022);
   startMonitorThread();
   startLegacyMonitorAgent();
 
@@ -247,6 +266,9 @@ int runPanel(int argc, char **argv) {
   registerTerminalRoutes();
   registerDnsRoutes();
   router().setGuard(auth::guard);
+  // Re-queue resumable work and mark everything else that was in flight as
+  // interrupted. Must run after every task kind has registered itself.
+  recoverTasks();
 
   HttpServer server;
   server.setHandler(dispatchHttp);
@@ -258,7 +280,10 @@ int runPanel(int argc, char **argv) {
     if (port < 1 || port > 65535) port = 8888;
     bool tls = getSetting("panel_https", "1") != "0";
     std::string cert = panelCertFile(), key = panelKeyFile();
-    if (tls && (!util::exists(cert) || !util::exists(key))) tls = false;
+    if (tls && (!util::exists(cert) || !util::exists(key))) {
+      std::cerr << "HTTPS 证书或私钥缺失，拒绝降级为明文监听\n";
+      return false;
+    }
     std::string serr;
     if (!server.start(bind, port, tls ? cert : "", tls ? key : "", serr)) {
       // Retry on the dual-stack wildcard when IPv6 was requested but unavailable.
@@ -271,7 +296,10 @@ int runPanel(int argc, char **argv) {
       std::cerr << "面板监听失败 " << bind << ":" << port << " - " << serr << "\n";
       return false;
     }
-    std::cout << "面板已启动：" << panelUrl(bind, port, tls) << "\n" << std::flush;
+    if (std::getenv("WUSHANG_SYSTEM_SERVICE") == nullptr)
+      std::cout << "面板已启动：" << panelUrl(bind, port, tls) << "\n" << std::flush;
+    else
+      std::cout << "面板已启动\n" << std::flush;
     return true;
   };
   if (!startServer()) return 1;

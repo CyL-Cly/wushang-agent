@@ -163,6 +163,8 @@ CREATE TABLE IF NOT EXISTS task_logs(
   line TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, id);
 )SQL"},
+
+    {7, "task-state", ""},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -201,6 +203,8 @@ void runMigrations() {
     if (m.version <= current) continue;
     db().exec("BEGIN IMMEDIATE");
     try {
+      // The v7 indexes reference the new state column.
+      if (m.version == 7) addColumnIfMissing("tasks", "state", "TEXT NOT NULL DEFAULT ''");
       if (m.sql && *m.sql) db().exec(m.sql);
       // Column additions are kept out of the raw SQL above because SQLite has no
       // "ADD COLUMN IF NOT EXISTS"; they are applied idempotently here.
@@ -228,6 +232,14 @@ void runMigrations() {
         addColumnIfMissing("tasks", "payload", "TEXT NOT NULL DEFAULT ''");
         addColumnIfMissing("tasks", "resumable", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing("tasks", "user", "TEXT NOT NULL DEFAULT ''");
+      } else if (m.version == 7) {
+        addColumnIfMissing("tasks", "state", "TEXT NOT NULL DEFAULT ''");
+        // Legacy rows only carry the numeric status; derive the state name once.
+        db().exec("UPDATE tasks SET state=CASE status WHEN '0' THEN 'running' WHEN '1' THEN 'success' "
+                  "WHEN '2' THEN 'failed' WHEN '3' THEN 'cancelled' ELSE 'interrupted' END WHERE state=''");
+        // Indexes can only be created once the column exists.
+        db().exec("CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state)");
+        db().exec("CREATE INDEX IF NOT EXISTS idx_tasks_lock ON tasks(lock_key, state)");
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

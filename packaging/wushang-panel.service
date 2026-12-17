@@ -1,0 +1,19 @@
+[Unit]
+Description=Wushang Server Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=WUSHANG_SYSTEM_SERVICE=1
+ExecStart=/usr/local/bin/wushang-agent
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StateDirectory=wushang
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/wushang
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

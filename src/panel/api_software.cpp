@@ -233,6 +233,36 @@ void writeWebServiceUnit(const std::string &id) {
   util::execArgs({"systemctl", "daemon-reload"}, 20);
 }
 
+struct Tool {
+  const char *pkg, *name, *desc;
+};
+constexpr Tool toolList[] = {
+    {"git", "Git", "版本控制工具"},
+    {"curl", "cURL", "HTTP 命令行工具"},
+    {"wget", "Wget", "文件下载工具"},
+    {"zip", "Zip", "ZIP 压缩（文件管理压缩功能依赖）"},
+    {"unzip", "Unzip", "ZIP 解压（文件管理解压功能依赖）"},
+    {"xz-utils", "XZ Utils", "tar.xz 解压（Node.js 安装依赖）"},
+    {"htop", "htop", "交互式进程查看器"},
+    {"net-tools", "net-tools", "netstat 等网络工具"},
+    {"ufw", "UFW", "防火墙前端工具"},
+    {"fail2ban", "Fail2ban", "SSH / 服务防暴力破解"},
+};
+
+void checkTool(const std::string &pkg) {
+  for (const auto &tool : toolList)
+    if (pkg == tool.pkg) return;
+  fail("软件不在工具目录中", 403);
+}
+
+bool managedService(const std::string &unit) {
+  if (unit.empty() || unit.front() == '-') return false;
+  auto name = util::lower(unit);
+  for (const auto *excluded : {"php", "mysql", "mariadb", "postgres", "mssql", "sqlserver", "percona", "ftp"})
+    if (name.find(excluded) != std::string::npos) return false;
+  return true;
+}
+
 Response softwareList(Request &req) {
   (void)req;
   Json out = Json::object();
@@ -280,21 +310,6 @@ Response softwareList(Request &req) {
   out["docker"] = docker;
 
   Json tools = Json::array();
-  struct Tool {
-    const char *pkg, *name, *desc;
-  };
-  const Tool toolList[] = {
-      {"git", "Git", "版本控制工具"},
-      {"curl", "cURL", "HTTP 命令行工具"},
-      {"wget", "Wget", "文件下载工具"},
-      {"zip", "Zip", "ZIP 压缩（文件管理压缩功能依赖）"},
-      {"unzip", "Unzip", "ZIP 解压（文件管理解压功能依赖）"},
-      {"xz-utils", "XZ Utils", "tar.xz 解压（Node.js 安装依赖）"},
-      {"htop", "htop", "交互式进程查看器"},
-      {"net-tools", "net-tools", "netstat 等网络工具"},
-      {"ufw", "UFW", "防火墙前端工具"},
-      {"fail2ban", "Fail2ban", "SSH / 服务防暴力破解"},
-  };
   for (auto &t : toolList) {
     Json j = Json::object();
     j["id"] = t.pkg;
@@ -321,6 +336,11 @@ Response softwareInstall(Request &req) {
     for (auto &a : body.at("addons").arr()) addons.push_back(a.str());
   }
   std::shared_ptr<Task> task;
+  // One installation per software id at a time; the lock survives restarts
+  // because active rows are also checked in the database.
+  TaskOptions opt;
+  opt.lockKey = "software:" + id;
+  opt.user = req.user;
 
   if (id == "openresty" || id == "nginx") {
     // 版本号由上游（openresty.org / nginx.org）决定，不接受手工版本号与编译参数。
@@ -346,7 +366,7 @@ Response softwareInstall(Request &req) {
       t.append(st.out);
       if (st.code != 0) t.append("[面板] 服务启动失败（常见原因：80 端口被占用），可在软件管理中手动启动。");
       return 0;
-    });
+    }, opt);
   } else if (id == "nodejs") {
     std::string version = validateVersion(body.at("version").str("22.12.0"));
     std::string cmd;
@@ -362,21 +382,22 @@ Response softwareInstall(Request &req) {
     cmd += "ln -sfn /www/server/nodejs/v" + version + "/bin/npm /usr/local/bin/npm\n";
     cmd += "ln -sfn /www/server/nodejs/v" + version + "/bin/npx /usr/local/bin/npx\n";
     cmd += "/usr/local/bin/node -v\n";
-    task = startTask("安装 Node.js v" + version, "install", [cmd](Task &t) { return taskRun(t, cmd); });
+    task = startTask("安装 Node.js v" + version, "install", [cmd](Task &t) { return taskRun(t, cmd); }, opt);
   } else if (id == "redis") {
     std::string cmd = "exec 9>/var/lock/wushang-apt.lock; flock 9; export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq redis-server && systemctl enable --now redis-server && redis-server --version";
-    task = startTask("安装 Redis（apt）", "install", [cmd](Task &t) { return taskRun(t, cmd); });
+    task = startTask("安装 Redis（apt）", "install", [cmd](Task &t) { return taskRun(t, cmd); }, opt);
   } else if (id == "docker") {
     std::string cmd = "exec 9>/var/lock/wushang-apt.lock; flock 9; export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq docker.io docker-compose-v2 && systemctl enable --now docker && docker --version";
-    task = startTask("安装 Docker（apt）", "install", [cmd](Task &t) { return taskRun(t, cmd); });
+    task = startTask("安装 Docker（apt）", "install", [cmd](Task &t) { return taskRun(t, cmd); }, opt);
   } else if (id == "tool") {
     std::string pkg = body.at("package").str();
-    check(!pkg.empty() && pkg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.+-") == std::string::npos, "软件包名无效");
+    checkTool(pkg);
     std::string cmd = "exec 9>/var/lock/wushang-apt.lock; flock 9; export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq " + pkg;
-    task = startTask("安装工具 " + pkg, "install", [cmd](Task &t) { return taskRun(t, cmd); });
+    task = startTask("安装工具 " + pkg, "install", [cmd](Task &t) { return taskRun(t, cmd); }, opt);
   } else {
     fail("未知的软件：" + id);
   }
+  check(task != nullptr, "该软件已有安装任务正在执行，请等待其完成");
   return Response::ok(taskToJson(*task));
 }
 
@@ -426,7 +447,7 @@ Response softwareUninstall(Request &req) {
     }
   } else if (id == "tool") {
     std::string pkg = body.at("package").str();
-    check(!pkg.empty() && pkg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.+-") == std::string::npos, "软件包名无效");
+    checkTool(pkg);
     util::exec("export DEBIAN_FRONTEND=noninteractive; apt-get remove -y -qq " + pkg, 180);
   } else {
     fail("未知软件");
@@ -458,23 +479,40 @@ Response tasksList(Request &req) {
 }
 
 Response taskDetail(Request &req) {
-  auto t = findTask(req.param("id"));
-  if (t) return Response::ok(taskToJson(*t));
-  auto rows = db().query("SELECT id,name,kind,status,log,created,finished FROM tasks WHERE id=?", {req.param("id")});
-  if (rows.empty()) fail("任务不存在", 404);
-  Json j = Json::object();
-  j["id"] = rows[0].get("id");
-  j["name"] = rows[0].get("name");
-  j["kind"] = rows[0].get("kind");
-  j["status"] = rows[0].getInt("status");
-  j["log"] = rows[0].get("log");
-  j["created"] = rows[0].getInt("created");
-  j["finished"] = rows[0].getInt("finished");
+  Json j = taskDetailJson(req.param("id"));
+  check(j.isObject(), "任务不存在", 404);
   return Response::ok(j);
 }
 
 Response taskCancel(Request &req) {
   cancelTask(req.param("id"));
+  return Response::ok();
+}
+
+Response taskRetry(Request &req) {
+  try {
+    retryTask(req.param("id"));
+  } catch (const std::exception &e) {
+    fail(e.what(), 409);
+  }
+  return Response::ok();
+}
+
+Response taskPause(Request &req) {
+  try {
+    pauseTask(req.param("id"));
+  } catch (const std::exception &e) {
+    fail(e.what(), 409);
+  }
+  return Response::ok();
+}
+
+Response taskResume(Request &req) {
+  try {
+    resumeTask(req.param("id"));
+  } catch (const std::exception &e) {
+    fail(e.what(), 409);
+  }
   return Response::ok();
 }
 
@@ -727,7 +765,7 @@ Response servicesList(Request &req) {
     std::istringstream ss(line);
     std::string unit, load, active, sub;
     if (!(ss >> unit >> load >> active >> sub)) continue;
-    if (unit.find(".service") == std::string::npos) continue;
+    if (!util::endsWith(unit, ".service") || !managedService(unit)) continue;
     std::string desc;
     std::getline(ss, desc);
     Json j = Json::object();
@@ -746,6 +784,7 @@ Response servicesAction(Request &req) {
   auto body = req.json();
   std::string unit = body.at("unit").str();
   std::string action = body.at("action").str();
+  check(managedService(unit), "该服务不在面板管理范围内", 403);
   check(unit.size() > 8 && util::endsWith(unit, ".service") &&
             unit.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-") == std::string::npos,
         "无效的服务名");
@@ -761,6 +800,7 @@ Response servicesAction(Request &req) {
 
 Response servicesLogs(Request &req) {
   std::string unit = req.queryParam("unit");
+  check(managedService(unit), "该服务不在面板管理范围内", 403);
   check(unit.size() > 8 && util::endsWith(unit, ".service") &&
             unit.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-") == std::string::npos,
         "无效的服务名");
@@ -783,6 +823,9 @@ void registerSoftwareRoutes() {
   r.add("GET", "/api/tasks", tasksList);
   r.add("GET", "/api/tasks/:id", taskDetail);
   r.add("POST", "/api/tasks/:id/cancel", taskCancel);
+  r.add("POST", "/api/tasks/:id/retry", taskRetry);
+  r.add("POST", "/api/tasks/:id/pause", taskPause);
+  r.add("POST", "/api/tasks/:id/resume", taskResume);
   r.add("GET", "/api/node/versions", nodeVersions);
   r.add("POST", "/api/node/default", nodeSetDefault);
   r.add("GET", "/api/node/projects", nodeProjectsList);

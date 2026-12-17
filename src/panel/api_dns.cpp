@@ -1,5 +1,7 @@
 // DNS provider accounts, domain listing and wildcard + apex certificate automation (acme.sh DNS-01).
 #include "api.hpp"
+#include "core/audit.hpp"
+#include "core/crypto.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -345,6 +347,34 @@ std::vector<Json> providerDomains(const Provider &p, const Json &cred, std::stri
 
 // ------------------------- accounts -------------------------
 
+// Credentials are sealed with the panel master key (AES-256-GCM) and bound to
+// the account id, so a copied row cannot be decrypted under another account.
+std::string credAad(const std::string &id) { return "dns_account:" + id; }
+
+// Reads the credentials of a row, transparently migrating legacy plaintext.
+Json accountCred(const Db::Row &r) {
+  std::string id = r.get("id");
+  std::string enc = r.get("credentials_enc");
+  std::string plain;
+  if (!enc.empty() && crypto::unseal(enc, plain, credAad(id))) return Json::parseOr(plain, Json::object());
+  std::string legacy = r.get("credentials");
+  if (legacy.empty()) return Json::object();
+  std::string blob;
+  if (crypto::seal(legacy, blob, credAad(id))) {
+    try {
+      db().insert("UPDATE dns_accounts SET credentials_enc=?,credentials='' WHERE id=?", {blob, id});
+    } catch (...) {
+    }
+  }
+  return Json::parseOr(legacy, Json::object());
+}
+
+void storeCred(const std::string &id, const Json &cred) {
+  std::string blob;
+  if (!crypto::seal(cred.dump(), blob, credAad(id))) fail("凭据加密失败：主密钥不可用", 500);
+  db().insert("UPDATE dns_accounts SET credentials_enc=?,credentials='' WHERE id=?", {blob, id});
+}
+
 Json accountJson(const Db::Row &r) {
   Json j = Json::object();
   j["id"] = r.getInt("id");
@@ -352,10 +382,13 @@ Json accountJson(const Db::Row &r) {
   j["type"] = r.get("type");
   j["remark"] = r.get("remark");
   j["created"] = r.getInt("created");
+  j["status"] = r.get("status", "active");
+  j["last_sync"] = r.getInt("last_sync");
+  j["last_error"] = r.get("last_error");
   const Provider *p = findProvider(r.get("type"));
   j["provider_name"] = p ? p->name : r.get("type");
   j["can_list"] = p ? p->canList : false;
-  Json cred = Json::parseOr(r.get("credentials"), Json::object());
+  Json cred = accountCred(r);
   Json masked = Json::object();
   for (auto &[k, v] : cred.obj()) {
     bool secret = false;
@@ -430,14 +463,51 @@ Response dnsAccountAdd(Request &req) {
   }
   std::string remark = util::trim(body.at("remark").str());
   int64_t id = db().insert("INSERT INTO dns_accounts(name,type,credentials,remark,created) VALUES(?,?,?,?,?)",
-                           {name, type, clean.dump(), remark, std::to_string(util::nowSec())});
+                           {name, type, "", remark, std::to_string(util::nowSec())});
+  storeCred(std::to_string(id), clean);
   return Response::ok(accountJson(loadAccount(std::to_string(id))));
+}
+
+Response dnsAccountUpdate(Request &req) {
+  std::string id = req.param("id");
+  auto row = loadAccount(id);
+  const Provider *p = findProvider(row.get("type"));
+  check(p, "不支持的 DNS 服务商类型");
+  auto body = req.json();
+  Json current = accountCred(row);
+  Json incoming = body.at("credentials");
+  if (!incoming.isObject()) incoming = Json::object();
+  Json merged = Json::object();
+  for (auto &f : p->fields) {
+    std::string v = util::trim(incoming.at(f.key).str());
+    // The list endpoint masks secrets; keep the stored value when the mask comes back.
+    if (v.empty() || v == "******") {
+      std::string old = util::trim(current.at(f.key).str());
+      if (!old.empty()) merged[f.key] = old;
+      continue;
+    }
+    merged[f.key] = v;
+  }
+  for (auto &f : p->fields)
+    if (f.required && merged.at(f.key).str().empty()) fail("请填写 " + f.label);
+  std::string name = body.contains("name") ? util::trim(body.at("name").str()) : row.get("name");
+  if (name.empty()) name = p->name;
+  std::string remark = body.contains("remark") ? util::trim(body.at("remark").str()) : row.get("remark");
+  db().insert("UPDATE dns_accounts SET name=?,remark=? WHERE id=?", {name, remark, id});
+  storeCred(id, merged);
+  auditLog("dns.account.update", "dns_account:" + id, "ok", "轮换凭据", &req);
+  return Response::ok(accountJson(loadAccount(id)));
 }
 
 Response dnsAccountDel(Request &req) {
   std::string id = req.param("id");
   loadAccount(id);
+  auto certs = db().query("SELECT COUNT(*) AS n FROM dns_certs WHERE account_id=?", {id});
+  int64_t n = certs.empty() ? 0 : certs[0].getInt("n");
+  bool force = req.queryParam("force") == "1";
+  check(n == 0 || force, "该账号下仍有 " + std::to_string(n) + " 张证书，请先删除或迁移后再移除账号");
   db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
+  auditLog("dns.account.delete", "dns_account:" + id, "ok", "", &req);
   return Response::ok();
 }
 
@@ -449,7 +519,7 @@ Response dnsAccountTest(Request &req) {
   if (!accId.empty()) {
     auto row = loadAccount(accId);
     type = row.get("type");
-    cred = Json::parseOr(row.get("credentials"), Json::object());
+    cred = accountCred(row);
   } else {
     type = util::trim(body.at("type").str());
     cred = body.at("credentials");
@@ -483,7 +553,7 @@ Response dnsDomains(Request &req) {
   auto row = loadAccount(id);
   const Provider *p = findProvider(row.get("type"));
   check(p, "不支持的 DNS 服务商类型");
-  Json cred = Json::parseOr(row.get("credentials"), Json::object());
+  Json cred = accountCred(row);
   std::string err;
   auto domains = providerDomains(*p, cred, err);
   if (!err.empty()) fail(err);
@@ -642,7 +712,7 @@ int issueCertsTask(Task &task, const std::vector<std::string> &domains, const st
     task.append("未知的 DNS 服务商类型：" + type);
     return 1;
   }
-  Json cred = Json::parseOr(rows[0].get("credentials"), Json::object());
+  Json cred = accountCred(rows[0]);
   if (pluginFor(*p, cred).empty()) {
     task.append("DNS 插件配置无效");
     return 1;
@@ -738,6 +808,66 @@ std::vector<std::string> parseDomains(const Json &body) {
   return domains;
 }
 
+// One issuance per domain at a time: an in-flight task or a certificate row
+// still marked "issuing" blocks a duplicate submission.
+bool certBusy(const std::vector<std::string> &domains, std::string &conflict) {
+  for (auto &d : domains) {
+    auto rows = db().query("SELECT domain FROM dns_certs WHERE domain=? AND status='issuing'", {d});
+    if (!rows.empty()) {
+      conflict = d;
+      return true;
+    }
+  }
+  for (auto &t : listTasks()) {
+    if (t.at("kind").str() != "dns-ssl") continue;
+    std::string state = t.at("state").str();
+    if (state != "pending" && state != "running" && state != "retry_wait" && state != "paused") continue;
+    std::string payload = t.at("payload").str();
+    for (auto &d : domains)
+      if (payload.find("\"" + d + "\"") != std::string::npos) {
+        conflict = d;
+        return true;
+      }
+  }
+  return false;
+}
+
+std::string certPayload(const std::vector<std::string> &domains, const std::string &accountId,
+                        const std::string &email, bool staging, bool applySites) {
+  Json p = Json::object();
+  Json arr = Json::array();
+  for (auto &d : domains) arr.push(d);
+  p["domains"] = arr;
+  p["account_id"] = accountId;
+  p["email"] = email;
+  p["staging"] = staging;
+  p["apply_sites"] = applySites;
+  return p.dump();
+}
+
+std::shared_ptr<Task> startCertTask(const std::string &name, const std::vector<std::string> &domains,
+                                    const std::string &accountId, const std::string &email, bool staging,
+                                    bool applySites, const Request &req) {
+  std::string conflict;
+  check(!certBusy(domains, conflict), "域名 " + conflict + " 已有签发任务正在执行");
+  std::vector<std::string> sorted = domains;
+  std::sort(sorted.begin(), sorted.end());
+  std::string key = "cert:";
+  for (auto &d : sorted) key += d + ",";
+  TaskOptions opt;
+  opt.lockKey = key;
+  opt.payload = certPayload(domains, accountId, email, staging, applySites);
+  opt.resumable = true;
+  opt.user = req.user;
+  auto task = startTask(name, "dns-ssl",
+                        [domains, accountId, email, staging, applySites](Task &t) {
+                          return issueCertsTask(t, domains, accountId, email, staging, applySites);
+                        },
+                        opt);
+  check(task != nullptr, "已有相同的签发任务正在执行");
+  return task;
+}
+
 Response dnsCertsIssue(Request &req) {
   auto body = req.json();
   std::string accountId = idOf(body, "account_id");
@@ -756,10 +886,8 @@ Response dnsCertsIssue(Request &req) {
   }
   bool staging = body.at("staging").asBool();
   bool applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
-  auto task = startTask("申请泛域名证书 ×" + std::to_string(domains.size()), "dns-ssl",
-                        [domains, accountId, email, staging, applySites](Task &t) {
-                          return issueCertsTask(t, domains, accountId, email, staging, applySites);
-                        });
+  auto task = startCertTask("申请泛域名证书 ×" + std::to_string(domains.size()), domains, accountId, email, staging,
+                            applySites, req);
   return Response::ok(taskToJson(*task));
 }
 
@@ -773,9 +901,7 @@ Response dnsCertsRenew(Request &req) {
   bool staging = body.at("staging").asBool();
   bool applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
   std::string email = getSetting("dns_acme_email", "");
-  auto task = startTask("续期证书 " + domain, "dns-ssl", [domain, accountId, email, staging, applySites](Task &t) {
-    return issueCertsTask(t, {domain}, accountId, email, staging, applySites);
-  });
+  auto task = startCertTask("续期证书 " + domain, {domain}, accountId, email, staging, applySites, req);
   return Response::ok(taskToJson(*task));
 }
 
@@ -844,12 +970,32 @@ Response dnsRenewalInstall(Request &req) {
 
 } // namespace
 
+// Lets the task system recover and retry certificate work after a restart.
+void registerDnsTaskKinds() {
+  registerTaskKind(
+      "dns-ssl",
+      [](Task &t, const std::string &payload) {
+        Json p = Json::parseOr(payload, Json::object());
+        std::vector<std::string> domains;
+        for (auto &d : p.at("domains").arr()) domains.push_back(d.str());
+        if (domains.empty()) {
+          t.append("任务参数缺少域名");
+          return 1;
+        }
+        return issueCertsTask(t, domains, p.at("account_id").str(), p.at("email").str(), p.at("staging").asBool(),
+                              p.at("apply_sites").asBool());
+      },
+      true);
+}
+
 void registerDnsRoutes() {
+  registerDnsTaskKinds();
   auto &r = router();
   r.add("GET", "/api/dns/providers", dnsProviders);
   r.add("GET", "/api/dns/accounts", dnsAccounts);
   r.add("POST", "/api/dns/accounts", dnsAccountAdd);
   r.add("POST", "/api/dns/accounts/test", dnsAccountTest);
+  r.add("POST", "/api/dns/accounts/:id", dnsAccountUpdate);
   r.add("DELETE", "/api/dns/accounts/:id", dnsAccountDel);
   r.add("GET", "/api/dns/domains", dnsDomains);
   r.add("GET", "/api/dns/certs", dnsCerts);
