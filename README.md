@@ -165,6 +165,51 @@ Windows 默认使用配置目录下的 access-data，Linux 和 OpenWrt 默认使
 
 在线模式向 AA1 发送待查公网 IP，每秒一次，每小时最多 1000 个。超过上限时整轮使用离线库，直到管理员手动切回。任何已启用面板选择离线时优先离线，即使该面板断线或 Agent 重启。离线库按需下载，国内优先 gh-proxy.com，国外优先 GitHub。支持手工将 ip2region v3.18.0 的 data/ip2region_v4.xdb 与 data/ip2region_v6.xdb 放到数据目录，两者合计约 46 MiB。校验失败保留统计，下次重试。
 
+## 服务器面板（wushang-agent panel）
+
+Linux 版二进制内置独立的服务器管理面板，以单独进程、单独端口运行，不启动遥测 Agent，也不影响原有 dashboard / agent 模式。未提及 `panel` 子命令时行为与之前完全一致。
+
+```sh
+wushang-agent panel [--port 8888] [--bind 0.0.0.0] [--data-dir /www/server/panel] [--reset-password <新密码>]
+```
+
+- 数据目录默认为 `/www/server/panel`，包含 `data`（SQLite 数据库、初始密码文件）、`logs`、`certs`、`trash`、`backup`、`compose`。初始管理员账号 `admin` 的随机密码写入 `<data-dir>/data/initial-password.txt`，首次登录后请在「设置 → 账号管理」中修改密码并删除该文件；忘记密码可用 `--reset-password` 重置。
+- 面板自身支持在「设置 → 面板设置」修改监听端口/地址、名称、会话超时，以及填入 PEM 证书与私钥启用面板 HTTPS（证书内容会保存到数据目录，而非引用服务器上的文件路径）。
+- 推荐以 systemd 常驻运行（示例）：
+
+```ini
+[Unit]
+Description=Wushang Server Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/wushang-agent panel --data-dir /www/server/panel
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+```
+
+功能范围（对标宝塔常用运维能力，全部在真实 Linux 主机上执行）：
+
+- 网站：静态站点与反向代理站点、域名管理、URL 重写、自定义配置规则、站点启停/重载/删除、自定义 server 配置与恢复、访问/错误日志与访问统计。
+- SSL：一键自签名证书、Let's Encrypt（acme.sh）、粘贴自定义 PEM 证书、强制 HTTPS、证书到期信息。
+- Web 服务器：OpenResty 与 Nginx 源码编译安装（版本号自动从 openresty.org / nginx.org 上游拉取，无需选择；编译参数由面板固定，含 stream 及 echo / headers-more / set-misc 扩展模块）、启动/停止/重启、一键切换默认 Web 服务器并自动迁移站点配置。
+- WAF：基于 OpenResty + Lua 的站点级 WAF，SQL 注入 / XSS / 路径穿越 / 命令注入 / 扫描器 UA 规则、自定义正则、CC 限流、IP 黑白名单（支持 CIDR）、拦截日志。
+- 文件管理：目录浏览、在线编辑、上传/下载、重命名、权限修改、压缩/解压（zip / tar.gz）、递归搜索、回收站与恢复。
+- 监控：CPU / 内存 / 磁盘 / 网络 / IO 概览与历史曲线（后台采样）、进程列表与结束进程、TCP 连接。
+- 软件商店：Node.js 多版本安装与卸载、Node 项目（systemd 服务）创建/启停/日志/删除、Redis、Docker（容器/镜像/网络/卷/Compose 项目管理）、SSH/数据库/系统常用工具与系统服务管理。
+- 计划任务：cron 任务增删改、启停、立即执行、运行日志（写入 `/etc/cron.d/wushang-panel`）。
+- 安全：安全扫描、UFW 防火墙开关与规则管理、SSH 配置修改（备份 + `sshd -t` 校验 + reload）、Fail2ban  jail 查看与封禁/解封、登录记录。
+- 日志、在线终端（WebSocket PTY）、面板备份与恢复、多用户与只读账号。
+- 域名：DNS 解析提供商账号管理（Cloudflare、DNSPod、阿里云 DNS、腾讯云 DNS、GoDaddy、华为云 DNS 及其它 acme.sh 插件），自动查询账号下的域名，为域名申请「泛域名 + 主域名」合一的单张 SSL 证书（acme.sh DNS-01），证书落盘到面板证书目录、自动续期（cron）、一键套用到站点；另含站点域名解析检测与 `/etc/hosts` 编辑。
+- 其它：SMTP 邮件通知、全局任务中心（异步安装/编译任务进度）、面板备份与恢复（恢复后面板自动重启）。
+
+不包含 PHP / MySQL / FTP / WordPress 一键部署及完整邮件服务器；邮件功能仅用于 SMTP 发送通知。需要 root 权限运行（文件管理、防火墙、systemd、服务安装等系统操作依赖 root）。Linux 构建会打包面板页面资源；Windows 与 OpenWrt 构建不包含面板。
+
 ## 从源码构建
 
 首次构建会下载并校验 TinyXML2 11.0.0。Windows 和 OpenWrt 另静态编译 SQLite 3.50.4，Linux 需要带 JSON 支持的 SQLite 3 开发包（Debian 系为 libsqlite3-dev）。

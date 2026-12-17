@@ -1,0 +1,28 @@
+.linux-build: &linux-build
+  name: linux-panel-build
+  docker:
+    image: ubuntu:24.04
+  stages:
+    - name: install-deps
+      script: |
+        set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq build-essential cmake ninja-build pkg-config protobuf-compiler \
+          libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
+          libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
+          zip unzip tar curl wget ca-certificates
+    - name: build-test
+      script: |
+        set -e
+        JOBS=4 sh build.sh
+        ls -la dist/
+        sha256sum dist/wushang-agent-linux-amd64.tar.gz
+
+feat/server-panel:
+  push:
+    - *linux-build
+
+main:
+  push:
+    - *linux-build
