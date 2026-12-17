@@ -191,8 +191,13 @@ toml::table document(bool allowMissing = false) {
     toml::array entries;
     if (doc.contains("host")) {
       doc.insert_or_assign("token", "device.token");
+      toml::table global;
+      if (doc.contains("access")) {
+        global.insert("access", doc["access"]);
+        doc.erase("access");
+      }
       entries.push_back(std::move(doc));
-      doc = toml::table{};
+      doc = std::move(global);
     } else if (!allowMissing)
       throw std::runtime_error("no server address in configuration");
     doc.insert("servers", std::move(entries));
@@ -206,6 +211,11 @@ std::vector<Config> decode(const toml::table &doc) {
     if (!entry.is_table())
       throw std::runtime_error("invalid server entry");
     auto cfg = load(*entry.as_table());
+    cfg.accessDir = doc["access"]["data_dir"].value_or("");
+    if (auto paths = doc["access"]["paths"].as_array())
+      for (const auto &path : *paths)
+        if (auto item = path.value<string>())
+          cfg.accessPaths.insert(*item);
     cfg.token = (*entry.as_table())["token"].value_or("");
     if (!validHost(cfg.host) || cfg.port < 1 || cfg.port > 65535 || !validToken(cfg.token) ||
         !tokens.insert(cfg.token).second || !names.insert(normalized(cfg)).second)

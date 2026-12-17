@@ -10,6 +10,8 @@ RestartSec=5
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
+StateDirectory=wushang
+StateDirectoryMode=0700
 ProtectHome=read-only
 PrivateTmp=true
 

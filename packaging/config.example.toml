@@ -8,3 +8,8 @@ services = []
 interfaces = []
 disks = []
 private_targets = []
+
+# Global, optional local paths. The panel administrator controls activation.
+# [access]
+# paths = ["/srv/web/logs/*.log", "/opt/nginx/conf/nginx.conf"]
+# data_dir = "/mnt/storage/wushang"

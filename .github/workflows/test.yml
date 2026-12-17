@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev
       - run: sh build.sh
       - run: |
           sudo apt-get install -y python3-websockets openssl

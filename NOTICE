@@ -19,6 +19,14 @@ The Go implementation and its updater have been replaced with a C++20
 agent, a versioned WSS/Protobuf protocol, local pairing and local policy.
 The executable is wushang-agent. Legacy Nezha agents cannot register.
 
+This build embeds the ip2region C++ searcher v3.18.0 (Apache-2.0),
+https://github.com/lionsoul2014/ip2region/tree/v3.18.0/binding/cpp .
+Local changes include thread-local state, bounded search, UTF-8 paths
+and exceptions in place of process termination.
+
+Includes TinyXML2 (Lee Thomason, zlib license) and uses SQLite
+(public domain). The Windows and OpenWrt builds embed SQLite.
+
 The Linux portable preset links protobuf-lite and libwebsockets archives
 and uses the toml++ headers. See the corresponding NOTICE-* files in
 Debian/Ubuntu builds. System libraries remain dynamically linked.

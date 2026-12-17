@@ -1,4 +1,5 @@
 #include "setup.hpp"
+#include "access_ip.hpp"
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
@@ -6,6 +7,7 @@ namespace agent {
 struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
+  std::shared_ptr<accessip::Channel> access;
   std::shared_ptr<void> online;
   std::shared_ptr<ProbeBudget> probeBudget;
   std::deque<string> queue;
@@ -39,6 +41,10 @@ struct Connection {
     }
     if (queue.empty())
       collector.tick([&](const Frame &f) { enqueue(f); });
+    if (access && queue.empty()) {
+      if (auto frame = access->take())
+        enqueue(*frame);
+    }
     while (!probes.empty()) {
       auto result = probes.front()->take();
       if (!result)
@@ -75,6 +81,11 @@ struct Connection {
           probes.push_back(std::move(task));
       }
       // Excess requests expire at the panel without a synthetic health failure.
+    } else if (f.has_access_settings()) {
+      access = accessip::connect(config, f.access_settings());
+    } else if (f.has_access_ack()) {
+      if (access)
+        access->ack(f.access_ack());
     } else if (!f.has_heartbeat())
       return -1;
     return 0;
@@ -113,6 +124,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
 #endif
       for (auto &t : topics)
         h->add_capabilities(t);
+      h->add_capabilities("access-ips-v1");
       s->enqueue(f);
       lws_callback_on_writable(w);
       lws_set_timer_usecs(w, 100000);
@@ -262,6 +274,7 @@ void run(const std::vector<Config> &servers) {
   if (!lws_create_context(&info))
     throw std::runtime_error("TLS initialization failed");
   auto budget = std::make_shared<ProbeBudget>();
+  std::jthread accessWorker(accessip::run);
   std::map<string, std::pair<Config, std::jthread>> workers;
   auto apply = [&](const std::vector<Config> &next) {
     std::erase_if(workers,

@@ -65,10 +65,23 @@ message ManagementAction { string id=1; Action action=2; string key=3; string se
 message ManagementResult { string id=1; string status=2; }
 message Probe { uint64 id=1; uint64 type=2; string target=3; }
 message ProbeResult { uint64 id=1; uint64 type=2; float delay=3; string data=4; bool successful=5; }
+// Both peers must advertise support before sending access frames.
+message AccessSettings {
+  bool enabled=1; bool offline=2; bool china=3; string reset_id=4; string revision=5;
+}
+message AccessRow {
+  string ip=1; int64 visits=2; string region=3; int64 first_seen=4; int64 last_seen=5;
+}
+message AccessReport {
+  string revision=1; int64 cursor=2; repeated AccessRow rows=3;
+  bool offline=4; bool forced=5; string database=6; int64 processed=7; string warning=8;
+}
+message AccessAck { string revision=1; int64 cursor=2; }
 message Frame {
   oneof body {
     Hello hello=1; Welcome welcome=2; Host host=3; State state=4; Subscription subscription=5;
     Snapshot snapshot=6; ManagementAction action=7; ManagementResult result=8;
     Probe probe=9; ProbeResult report=10; uint64 heartbeat=11;
+    AccessSettings access_settings=12; AccessReport access_report=13; AccessAck access_ack=14;
   }
 }

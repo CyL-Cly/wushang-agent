@@ -7,6 +7,7 @@ case "$target" in
     test "$(uname -m)" = x86_64 || exit 2
     package=linux-amd64 ;;
   openwrt)
+    : "${OPENWRT_CC:?SDK C compiler}"
     : "${OPENWRT_CXX:?SDK C++ compiler}" "${TARGET_STAGING:?target staging dir}" "${HOST_PROTOC:?matching host protoc}" "${STAGING_DIR:?SDK staging_dir}"
     export PKG_CONFIG_SYSROOT_DIR="$TARGET_STAGING" PKG_CONFIG_LIBDIR="$TARGET_STAGING/usr/lib/pkgconfig" PKG_CONFIG_PATH=
     package=openwrt-25.12-arm64 ;;

@@ -25,6 +25,8 @@ struct Config {
   bool operator==(const Config &) const = default;
   int port = 443;
   bool management = false;
+  string accessDir;
+  std::set<string> accessPaths;
   std::set<string> processes, services, interfaces, disks, privateTargets;
 };
 // Each connection and its platform samplers run on one dedicated thread.
