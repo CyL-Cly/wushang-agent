@@ -56,6 +56,7 @@ Db &db();
 void initSchema();
 std::string getSetting(const std::string &key, const std::string &def = "");
 void setSetting(const std::string &key, const std::string &value);
+bool isSensitiveSetting(const std::string &key);
 Json allSettings();
 
 } // namespace panel

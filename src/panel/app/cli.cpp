@@ -1,0 +1,201 @@
+#include "bootstrap.hpp"
+#include "cli.hpp"
+#include "api.hpp"
+#include "audit.hpp"
+#include "auth.hpp"
+#include "crypto.hpp"
+#include "migrations.hpp"
+#include "store.hpp"
+#include "util.hpp"
+#include <filesystem>
+#include <iostream>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace panel {
+
+namespace {
+
+bool readLine(const char *prompt, std::string &out) {
+  std::cout << prompt << std::flush;
+  if (!std::getline(std::cin, out)) return false;
+  out = util::trim(out);
+  return true;
+}
+
+int cmdInfo(const std::string &root) {
+  PanelInfo info = preparePanel();
+  (void)root;
+  int port = 8888;
+  try {
+    port = std::stoi(getSetting("panel_port", "8888"));
+  } catch (...) {
+  }
+  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, info.https) << "\n";
+  std::cout << "安全入口：" << info.entry << "\n";
+  std::cout << "用户名：admin\n";
+  std::cout << "数据目录：" << panelRoot() << "\n";
+  std::cout << "主密钥：" << crypto::masterKeyPath() << "\n";
+  auto users = db().query("SELECT name,role FROM users ORDER BY id");
+  std::cout << "账号：";
+  for (size_t i = 0; i < users.size(); ++i) std::cout << (i ? ", " : "") << users[i].get("name") << "("
+                                                      << users[i].get("role") << ")";
+  std::cout << "\n";
+  return 0;
+}
+
+int cmdResetPassword(const std::string &root) {
+  (void)root;
+  std::string pw, again;
+  if (!readLine("请输入新密码：", pw) || !readLine("请再次输入新密码：", again)) {
+    std::cerr << "读取密码失败\n";
+    return 1;
+  }
+  if (pw != again) {
+    std::cerr << "两次输入的密码不一致\n";
+    return 1;
+  }
+  std::string reason;
+  if (!auth::checkPasswordPolicy(pw, reason)) {
+    std::cerr << reason << "\n";
+    return 1;
+  }
+  db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE name='admin'",
+              {crypto::hashPassword(pw), std::to_string(util::nowSec())});
+  auth::destroyAllSessions();
+  auditLogSystem("user.password", "admin", "ok", "命令行重置密码");
+  std::cout << "admin 密码已重置，所有会话已失效\n";
+  return 0;
+}
+
+int cmdResetEntry(const std::string &root) {
+  (void)root;
+  std::string entry = auth::resetEntry();
+  auth::destroyAllSessions();
+  int port = 8888;
+  try {
+    port = std::stoi(getSetting("panel_port", "8888"));
+  } catch (...) {
+  }
+  std::cout << "新的安全入口：" << entry << "\n";
+  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, getSetting("panel_https", "1") != "0")
+            << "\n";
+  std::cout << "旧地址已失效，所有会话已失效\n";
+  return 0;
+}
+
+int cmdResetNetwork(const std::string &root) {
+  (void)root;
+  setSetting("panel_bind", "0.0.0.0");
+  setSetting("panel_port", "8888");
+  setSetting("panel_ipv6", "1");
+  for (const char *k : {"panel_domain", "panel_allowed_ips", "panel_trusted_proxies", "panel_ip_whitelist"})
+    setSetting(k, "");
+  auditLogSystem("panel.network.reset", "panel", "ok", "恢复默认网络访问配置");
+  std::cout << "已恢复默认监听 0.0.0.0:8888，并清除域名、授权 IP 与可信代理限制\n";
+  std::cout << "如面板由 systemd 托管，请执行：systemctl restart wushang-agent\n";
+  return 0;
+}
+
+int cmdDoctor(const std::string &root) {
+  int failures = 0;
+  auto check = [&](bool ok, const std::string &label, const std::string &detail = "") {
+    std::cout << (ok ? "[通过] " : "[失败] ") << label;
+    if (!detail.empty()) std::cout << "：" << detail;
+    std::cout << "\n";
+    if (!ok) ++failures;
+  };
+
+  std::cout << "== 系统 ==\n";
+  auto os = util::execArgs({"uname", "-sr"}, 10);
+  check(os.code == 0, "内核", util::trim(os.out));
+  check(geteuid() == 0, "运行身份", geteuid() == 0 ? "root" : "非 root，部分功能不可用");
+
+  std::cout << "== 存储 ==\n";
+  std::error_code ec;
+  check(fs::is_directory(panelRoot(), ec), "数据目录", panelRoot());
+  std::string probe = dataDir() + "/.doctor-" + util::randomHex(4);
+  std::string werr;
+  bool writable = util::writeFileAtomic(probe, "x", 0600, &werr) && ::unlink(probe.c_str()) == 0;
+  check(writable, "数据目录可写", werr);
+  struct stat st{};
+  if (::stat(crypto::masterKeyPath().c_str(), &st) == 0) {
+    check((st.st_mode & 0077) == 0, "主密钥权限", crypto::masterKeyPath());
+  } else {
+    check(false, "主密钥文件", crypto::masterKeyPath());
+  }
+  check(crypto::masterKeyReady(), "主密钥可加载");
+  try {
+    auto rows = db().query("PRAGMA integrity_check");
+    check(!rows.empty() && rows[0].get("integrity_check") == "ok", "数据库完整性");
+    check(schemaVersion() >= 1, "数据库迁移版本", "v" + std::to_string(schemaVersion()));
+  } catch (const std::exception &e) {
+    check(false, "数据库", e.what());
+  }
+
+  std::cout << "== 面板 ==\n";
+  check(auth::isValidEntry(auth::entry()), "安全入口", auth::entry());
+  std::string terr;
+  check(ensurePanelTls(terr), "HTTPS 证书", terr);
+  int port = 8888;
+  try {
+    port = std::stoi(getSetting("panel_port", "8888"));
+  } catch (...) {
+  }
+  check(port > 0 && port < 65536, "监听端口", std::to_string(port));
+  if (!util::exec("command -v ss", 5).out.empty()) {
+    auto listeners = util::exec("ss -ltnp 2>/dev/null | grep ':" + std::to_string(port) + " '", 10);
+    std::string who = util::trim(listeners.out);
+    if (who.empty()) {
+      check(true, "监听端口空闲", std::to_string(port));
+    } else if (who.find("wushang-agent") != std::string::npos) {
+      check(true, "监听端口已由本面板占用", std::to_string(port));
+    } else {
+      check(false, "监听端口被其他进程占用", who.substr(0, 160));
+    }
+  } else {
+    std::cout << "[跳过] 端口占用检查（未安装 ss）\n";
+  }
+
+  std::cout << "== 依赖 ==\n";
+  struct Dep {
+    const char *bin;
+    bool required;
+  };
+  const Dep deps[] = {{"openssl", true}, {"curl", true},   {"tar", true},      {"systemctl", false},
+                      {"nginx", false},   {"docker", false}, {"redis-cli", false}, {"ss", false}};
+  for (const auto &d : deps) {
+    auto r = util::exec(std::string("command -v ") + d.bin, 5);
+    bool present = r.code == 0 && !util::trim(r.out).empty();
+    if (d.required) check(present, std::string("可执行文件 ") + d.bin);
+    else std::cout << (present ? "[可选] " : "[缺失] ") << d.bin << "\n";
+  }
+  std::string acme = util::readSmall("/root/.acme.sh/acme.sh", 16);
+  std::cout << (acme.empty() ? "[缺失] " : "[可选] ") << "acme.sh（证书自动化）\n";
+
+  (void)root;
+  std::cout << (failures == 0 ? "诊断通过\n" : "存在 " + std::to_string(failures) + " 项失败\n");
+  return failures == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int runCli(const std::string &command, const std::string &rootOverride) {
+  std::string root = rootOverride.empty() ? defaultRoot() : rootOverride;
+  std::string err;
+  if (!openPanelStorage(root, err)) {
+    std::cerr << "无法打开面板数据：" << err << "\n";
+    return 1;
+  }
+  if (command == "info") return cmdInfo(root);
+  if (command == "reset-password") return cmdResetPassword(root);
+  if (command == "reset-entry") return cmdResetEntry(root);
+  if (command == "reset-network") return cmdResetNetwork(root);
+  if (command == "doctor") return cmdDoctor(root);
+  std::cerr << "未知命令：" << command << "\n";
+  return 2;
+}
+
+} // namespace panel

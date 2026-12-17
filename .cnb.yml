@@ -11,6 +11,7 @@
         apt-get install -y -qq build-essential cmake ninja-build pkg-config protobuf-compiler \
           libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
           libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
+          libargon2-dev \
           zip unzip tar curl wget ca-certificates
     - name: build-test
       script: |

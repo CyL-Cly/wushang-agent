@@ -1,0 +1,608 @@
+#include "auth.hpp"
+#include "api.hpp"
+#include "audit.hpp"
+#include "crypto.hpp"
+#include "store.hpp"
+#include "util.hpp"
+#include <algorithm>
+#include <cctype>
+#include <set>
+
+namespace panel::auth {
+
+namespace {
+
+constexpr const char *kCookie = "ws_panel";
+constexpr const char *kEntrySetting = "panel_entry";
+
+std::string cookieValue(const Request &req, const std::string &name) {
+  for (auto &part : util::split(req.header("cookie"), ';')) {
+    auto eq = part.find('=');
+    if (eq == std::string::npos) continue;
+    if (util::trim(part.substr(0, eq)) == name) return util::trim(part.substr(eq + 1));
+  }
+  return "";
+}
+
+std::string bearerToken(const Request &req) {
+  auto a = req.header("authorization");
+  if (util::startsWith(a, "Bearer ")) return util::trim(a.substr(7));
+  return "";
+}
+
+int64_t settingInt(const std::string &key, int64_t def, int64_t minValue) {
+  try {
+    int64_t v = std::stoll(getSetting(key, std::to_string(def)));
+    return v < minValue ? minValue : v;
+  } catch (...) {
+    return def;
+  }
+}
+
+std::string sessionCookie(const std::string &token, int64_t maxAge) {
+  std::string c = std::string(kCookie) + "=" + token + "; Path=" + entryPrefix() +
+                  "/; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(maxAge);
+  if (getSetting("panel_https", "1") != "0") c += "; Secure";
+  return c;
+}
+
+std::string clearedCookie() {
+  return std::string(kCookie) + "=; Path=" + entryPrefix() + "/; HttpOnly; SameSite=Strict; Max-Age=0";
+}
+
+bool readonlyAllowedPost(const std::string &path) {
+  return path == "/api/auth/password" || path == "/api/auth/logout";
+}
+
+} // namespace
+
+// ------------------------- secure entry -------------------------
+
+bool isValidEntry(const std::string &entry) {
+  if (entry.size() < 16 || entry.size() > 64) return false;
+  for (char c : entry)
+    if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
+  return true;
+}
+
+std::string entry() { return getSetting(kEntrySetting); }
+
+std::string entryPrefix() {
+  std::string e = entry();
+  return e.empty() ? std::string("") : "/" + e;
+}
+
+std::string resetEntry() {
+  // 16 random bytes = 128 bits of entropy.
+  std::string e = crypto::randomHex(16);
+  setSetting(kEntrySetting, e);
+  setSetting("panel_entry_changed", std::to_string(util::nowSec()));
+  auditLogSystem("panel.entry.reset", "panel", "ok", "安全入口已重新生成");
+  return e;
+}
+
+bool setEntry(const std::string &value, std::string &err) {
+  if (!isValidEntry(value)) {
+    err = "安全入口需为 16-64 位字母、数字、连字符或下划线";
+    return false;
+  }
+  setSetting(kEntrySetting, value);
+  setSetting("panel_entry_changed", std::to_string(util::nowSec()));
+  auditLogSystem("panel.entry.set", "panel", "ok", "安全入口已自定义");
+  return true;
+}
+
+std::string ensureEntry() {
+  std::string e = entry();
+  if (isValidEntry(e)) return e;
+  return resetEntry();
+}
+
+bool matchEntry(const std::string &path, std::string &stripped) {
+  std::string prefix = entryPrefix();
+  if (prefix.empty()) return false;
+  if (path == prefix || path == prefix + "/") {
+    stripped = "/";
+    return true;
+  }
+  if (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0 && path[prefix.size()] == '/') {
+    stripped = path.substr(prefix.size());
+    return true;
+  }
+  return false;
+}
+
+// ------------------------- policy -------------------------
+
+PasswordPolicy passwordPolicy() {
+  PasswordPolicy p;
+  p.minLength = int(settingInt("password_min_len", 10, 8));
+  p.requireMixed = getSetting("password_complexity", "1") != "0";
+  return p;
+}
+
+bool checkPasswordPolicy(const std::string &pw, std::string &reason) {
+  auto p = passwordPolicy();
+  if (int(pw.size()) < p.minLength) {
+    reason = "密码长度至少 " + std::to_string(p.minLength) + " 位";
+    return false;
+  }
+  if (!p.requireMixed) return true;
+  bool lower = false, upper = false, digit = false, other = false;
+  for (unsigned char c : pw) {
+    if (islower(c)) lower = true;
+    else if (isupper(c)) upper = true;
+    else if (isdigit(c)) digit = true;
+    else other = true;
+  }
+  int classes = int(lower) + int(upper) + int(digit) + int(other);
+  if (classes < 3) {
+    reason = "密码需至少包含大写字母、小写字母、数字、符号中的三类";
+    return false;
+  }
+  return true;
+}
+
+std::string generatePassword(size_t len) {
+  static const std::string lower = "abcdefghijkmnpqrstuvwxyz";
+  static const std::string upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  static const std::string digits = "23456789";
+  static const std::string symbols = "!@#$%^&*-_=+";
+  std::string all = lower + upper + digits + symbols;
+  std::string pw = crypto::randomFromAlphabet(len, all);
+  // Guarantee one character of each class so the result always passes policy.
+  auto force = [&](const std::string &set, size_t index) {
+    std::string one = crypto::randomFromAlphabet(1, set);
+    pw[index % pw.size()] = one[0];
+  };
+  force(lower, 0);
+  force(upper, 1);
+  force(digits, 2);
+  force(symbols, 3);
+  return pw;
+}
+
+// ------------------------- bootstrap -------------------------
+
+std::string ensureAdmin() {
+  auto cnt = db().query("SELECT COUNT(*) AS c FROM users");
+  if (!cnt.empty() && cnt[0].getInt("c") > 0) return "";
+  std::string pw = generatePassword(24);
+  db().insert("INSERT INTO users(name,password,role,created,must_change,password_changed) VALUES(?,?,?,?,?,?)",
+              {"admin", crypto::hashPassword(pw), "admin", std::to_string(util::nowSec()), "1", "0"});
+  auditLogSystem("user.create", "admin", "ok", "初始化管理员账号");
+  return pw;
+}
+
+// ------------------------- sessions -------------------------
+
+int64_t sessionTimeout() { return settingInt("session_timeout", 86400, 300); }
+int64_t sessionIdle() { return settingInt("session_idle", 7200, 60); }
+
+std::string tokenHash(const std::string &token) { return util::sha256Hex(token); }
+
+std::string createSession(const std::string &user, const Request &req) {
+  std::string token = crypto::randomBase64Url(32);
+  int64_t now = util::nowSec();
+  db().insert("INSERT INTO auth_sessions(token_hash,user,created,last_seen,expires,ip,ua) VALUES(?,?,?,?,?,?,?)",
+              {tokenHash(token), user, std::to_string(now), std::to_string(now),
+               std::to_string(now + sessionTimeout()), req.remote_ip, req.header("user-agent").substr(0, 255)});
+  db().insert("UPDATE users SET last_login=? WHERE name=?", {std::to_string(now), user});
+  return token;
+}
+
+Session sessionFromRequest(const Request &req) {
+  Session s;
+  std::string token = cookieValue(req, kCookie);
+  if (token.empty()) token = bearerToken(req);
+  if (token.empty()) return s;
+  std::string hash = tokenHash(token);
+  auto rows = db().query("SELECT s.user, s.expires, s.last_seen, u.role, u.disabled FROM auth_sessions s "
+                         "JOIN users u ON u.name=s.user WHERE s.token_hash=?",
+                         {hash});
+  if (rows.empty()) return s;
+  int64_t now = util::nowSec();
+  if (rows[0].getInt("disabled") == 1 || rows[0].getInt("expires") < now ||
+      now - rows[0].getInt("last_seen") > sessionIdle()) {
+    db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
+    return s;
+  }
+  s.ok = true;
+  s.user = rows[0].get("user");
+  s.role = rows[0].get("role", "admin");
+  s.token = token;
+  s.expires = rows[0].getInt("expires");
+  return s;
+}
+
+void touchSession(const std::string &token) {
+  std::string hash = tokenHash(token);
+  db().insert("UPDATE auth_sessions SET last_seen=? WHERE token_hash=? AND last_seen < ?",
+              {std::to_string(util::nowSec()), hash, std::to_string(util::nowSec() - 30)});
+}
+
+void destroySession(const std::string &token) {
+  db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {tokenHash(token)});
+}
+
+void destroyOtherSessions(const std::string &user, const std::string &keepToken) {
+  db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, tokenHash(keepToken)});
+}
+
+void destroyAllSessions() { db().exec("DELETE FROM auth_sessions"); }
+
+// ------------------------- guards -------------------------
+
+bool readonlyDenied(const std::string &path) {
+  static const char *denied[] = {"/api/files",   "/api/backup", "/api/backups", "/api/terminal",
+                                 "/ws/terminal", "/api/dns/accounts", "/api/certificates/download",
+                                 "/api/keys",    "/api/recovery"};
+  for (auto *p : denied)
+    if (path == p || util::startsWith(path, std::string(p) + "/")) return true;
+  return false;
+}
+
+bool isAdmin(const Request &req) { return req.role == "admin"; }
+
+namespace {
+
+// Matches an address against "ip" or "ip/prefix" entries.
+bool ipMatches(const std::string &ip, const std::string &rule) {
+  std::string r = util::trim(rule);
+  if (r.empty()) return false;
+  auto slash = r.find('/');
+  std::string base = slash == std::string::npos ? r : r.substr(0, slash);
+  if (slash == std::string::npos) return ip == base;
+  int prefix = 0;
+  try {
+    prefix = std::stoi(r.substr(slash + 1));
+  } catch (...) {
+    return false;
+  }
+  bool v6 = ip.find(':') != std::string::npos;
+  if (v6 != (base.find(':') != std::string::npos)) return false;
+  if (v6) {
+    // Compare the leading prefix bits of the textual forms.
+    auto expand = [](const std::string &s) {
+      std::string full;
+      size_t start = 0;
+      int groups = 0;
+      for (size_t i = 0; i <= s.size(); ++i) {
+        if (i == s.size() || s[i] == ':') {
+          std::string g = s.substr(start, i - start);
+          if (g == "::") {
+            while (groups < 8) {
+              full += "0000";
+              ++groups;
+            }
+          } else {
+            while (g.size() < 4) g.insert(g.begin(), '0');
+            full += g;
+            ++groups;
+          }
+          start = i + 1;
+        }
+      }
+      while (groups < 8) {
+        full += "0000";
+        ++groups;
+      }
+      return full;
+    };
+    std::string a = expand(ip), b = expand(base);
+    if (a.size() != 32 || b.size() != 32) return false;
+    int bits = prefix;
+    for (size_t i = 0; i < 32 && bits > 0; ++i) {
+      auto va = std::stoi(a.substr(i, 1), nullptr, 16);
+      auto vb = std::stoi(b.substr(i, 1), nullptr, 16);
+      int take = std::min(4, bits);
+      int mask = (0xf << (4 - take)) & 0xf;
+      if ((va & mask) != (vb & mask)) return false;
+      bits -= take;
+    }
+    return true;
+  }
+  auto toInt = [](const std::string &s) {
+    unsigned int v = 0;
+    try {
+      v = (unsigned int)std::stoul(s);
+    } catch (...) {
+    }
+    return v;
+  };
+  auto parts = util::split(ip, '.');
+  auto baseParts = util::split(base, '.');
+  if (parts.size() != 4 || baseParts.size() != 4) return false;
+  uint32_t a = 0, b = 0;
+  for (int i = 0; i < 4; ++i) {
+    a = (a << 8) | (toInt(parts[i]) & 0xff);
+    b = (b << 8) | (toInt(baseParts[i]) & 0xff);
+  }
+  if (prefix < 0 || prefix > 32) return false;
+  if (prefix == 0) return true;
+  uint32_t mask = prefix == 32 ? 0xffffffffu : ~((1u << (32 - prefix)) - 1);
+  return (a & mask) == (b & mask);
+}
+
+bool listMatches(const std::string &value, const std::string &ip) {
+  for (auto &entry : util::split(value, ','))
+    if (ipMatches(ip, entry)) return true;
+  for (auto &entry : util::split(value, '\n'))
+    if (ipMatches(ip, entry)) return true;
+  return false;
+}
+
+Response featureless404() {
+  Response r;
+  r.status = 404;
+  r.content_type = "text/html";
+  r.body = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n"
+           "</body>\r\n</html>\r\n";
+  return r;
+}
+
+} // namespace
+
+bool networkGuard(Request &req, Response &resp) {
+  // A trusted reverse proxy may rewrite the client address.
+  std::string proxies = getSetting("panel_trusted_proxies");
+  if (!proxies.empty() && listMatches(proxies, req.remote_ip)) {
+    std::string xff = req.header("x-forwarded-for");
+    if (!xff.empty()) {
+      auto first = util::trim(util::split(xff, ',')[0]);
+      if (!first.empty()) req.remote_ip = first;
+    }
+  }
+  std::string domain = util::lower(util::trim(getSetting("panel_domain")));
+  if (!domain.empty()) {
+    std::string host = util::lower(req.header("host"));
+    auto colon = host.find(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    if (host != domain) {
+      resp = featureless404();
+      return false;
+    }
+  }
+  std::string allowed = getSetting("panel_allowed_ips");
+  if (!allowed.empty() && !listMatches(allowed, req.remote_ip)) {
+    resp = featureless404();
+    return false;
+  }
+  return true;
+}
+
+bool guard(Request &req, Response &resp) {
+  auto s = sessionFromRequest(req);
+  if (!s.ok) {
+    resp = Response::error("未登录或会话已过期", 401);
+    return false;
+  }
+  const bool mutating = req.method != "GET" && req.method != "HEAD";
+  if (mutating && util::lower(req.header("x-wushang")) != "1") {
+    resp = Response::error("缺少防跨站请求头", 403);
+    return false;
+  }
+  if (s.role == "readonly") {
+    if (readonlyDenied(req.path)) {
+      resp = Response::error("只读账号无权访问该资源", 403);
+      return false;
+    }
+    if (mutating && !readonlyAllowedPost(req.path)) {
+      resp = Response::error("只读账号无法执行此操作", 403);
+      return false;
+    }
+  }
+  req.user = s.user;
+  req.role = s.role;
+  req.session_token = s.token;
+  touchSession(s.token);
+  return true;
+}
+
+// ------------------------- routes -------------------------
+
+namespace {
+
+void recordLogin(const std::string &ip, const std::string &user, bool ok, const std::string &reason) {
+  db().insert("INSERT INTO login_events(t,ip,user,ok,reason) VALUES(?,?,?,?,?)",
+              {std::to_string(util::nowSec()), ip, user, ok ? "1" : "0", reason});
+  // Keep the table bounded without losing recent forensic history.
+  db().exec("DELETE FROM login_events WHERE t < " + std::to_string(util::nowSec() - 30 * 86400));
+}
+
+bool rateLimited(const std::string &ip, std::string &reason) {
+  int64_t maxFail = settingInt("login_max_fail", 5, 1);
+  int64_t window = settingInt("login_window", 300, 30);
+  int64_t banSec = settingInt("login_ban_sec", 900, 30);
+  int64_t now = util::nowSec();
+  auto rows = db().query("SELECT COUNT(*) AS c, COALESCE(MAX(t),0) AS last FROM login_events WHERE ip=? AND ok=0 AND t>?",
+                         {ip, std::to_string(now - window)});
+  if (rows.empty()) return false;
+  if (rows[0].getInt("c") < maxFail) return false;
+  int64_t last = rows[0].getInt("last");
+  if (now - last < banSec) {
+    reason = "登录失败次数过多，请在 " + std::to_string((banSec - (now - last) + 59) / 60) + " 分钟后重试";
+    return true;
+  }
+  return false;
+}
+
+Response loginHandler(Request &req) {
+  auto body = req.json();
+  std::string username = util::trim(body.at("username").str());
+  std::string password = body.at("password").str();
+  if (username.empty() || password.empty()) fail("请输入用户名和密码");
+  std::string reason;
+  if (rateLimited(req.remote_ip, reason)) {
+    recordLogin(req.remote_ip, username, false, "rate-limited");
+    fail(reason, 429);
+  }
+  auto rows = db().query("SELECT id,name,password,role,disabled,must_change FROM users WHERE name=?", {username});
+  bool ok = !rows.empty() && rows[0].getInt("disabled") != 1 &&
+            crypto::verifyPassword(password, rows[0].get("password"));
+  if (!ok) {
+    recordLogin(req.remote_ip, username, false, "bad-credentials");
+    auditLog("auth.login", username, "failed", "用户名或密码错误", &req);
+    fail("用户名或密码错误", 401);
+  }
+  if (crypto::needsRehash(rows[0].get("password")))
+    db().insert("UPDATE users SET password=? WHERE id=?", {crypto::hashPassword(password), rows[0].get("id")});
+  recordLogin(req.remote_ip, username, true, "");
+  std::string token = createSession(username, req);
+  auditLog("auth.login", username, "ok", "", &req);
+  Json data = Json::object();
+  data["token"] = token;
+  Json user = Json::object();
+  user["name"] = username;
+  user["role"] = rows[0].get("role", "admin");
+  user["must_change"] = rows[0].getInt("must_change") == 1;
+  data["user"] = user;
+  Response r = Response::ok(data);
+  r.headers["Set-Cookie"] = sessionCookie(token, sessionTimeout());
+  return r;
+}
+
+Response logoutHandler(Request &req) {
+  auto s = sessionFromRequest(req);
+  if (s.ok) destroySession(s.token);
+  Response r = Response::ok();
+  r.headers["Set-Cookie"] = clearedCookie();
+  return r;
+}
+
+Response statusHandler(Request &req) {
+  auto s = sessionFromRequest(req);
+  Json data = Json::object();
+  data["logged_in"] = s.ok;
+  data["panel_name"] = getSetting("panel_name", "Wushang 服务器面板");
+  data["version"] = WUSHANG_VERSION;
+  if (s.ok) {
+    Json user = Json::object();
+    user["name"] = s.user;
+    user["role"] = s.role;
+    auto rows = db().query("SELECT must_change FROM users WHERE name=?", {s.user});
+    user["must_change"] = !rows.empty() && rows[0].getInt("must_change") == 1;
+    data["user"] = user;
+  }
+  return Response::ok(data);
+}
+
+Response changePasswordHandler(Request &req) {
+  auto body = req.json();
+  std::string oldPw = body.at("old").str();
+  std::string newPw = body.at("new").str();
+  std::string reason;
+  if (!checkPasswordPolicy(newPw, reason)) fail(reason);
+  if (oldPw == newPw) fail("新密码不能与原密码相同");
+  auto rows = db().query("SELECT id,password FROM users WHERE name=?", {req.user});
+  if (rows.empty() || !crypto::verifyPassword(oldPw, rows[0].get("password"))) fail("原密码错误");
+  db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE id=?",
+              {crypto::hashPassword(newPw), std::to_string(util::nowSec()), rows[0].get("id")});
+  destroyOtherSessions(req.user, req.session_token);
+  auditLog("user.password", req.user, "ok", "修改密码并撤销其他会话", &req);
+  return Response::ok();
+}
+
+Response listSessionsHandler(Request &req) {
+  (void)req;
+  Json arr = Json::array();
+  for (auto &r : db().query("SELECT id,user,created,last_seen,expires,ip,ua FROM auth_sessions ORDER BY last_seen DESC")) {
+    Json o = Json::object();
+    o["id"] = r.getInt("id");
+    o["user"] = r.get("user");
+    o["created"] = r.getInt("created");
+    o["last_seen"] = r.getInt("last_seen");
+    o["expires"] = r.getInt("expires");
+    o["ip"] = r.get("ip");
+    o["ua"] = r.get("ua");
+    arr.push(o);
+  }
+  return Response::ok(arr);
+}
+
+Response revokeSessionHandler(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT id,user FROM auth_sessions WHERE id=?", {id});
+  if (rows.empty()) fail("会话不存在", 404);
+  db().insert("DELETE FROM auth_sessions WHERE id=?", {id});
+  auditLog("session.revoke", rows[0].get("user"), "ok", "会话 #" + id, &req);
+  return Response::ok();
+}
+
+Response revokeOthersHandler(Request &req) {
+  destroyOtherSessions(req.user, req.session_token);
+  auditLog("session.revoke-others", req.user, "ok", "", &req);
+  return Response::ok();
+}
+
+Response loginEventsHandler(Request &req) {
+  size_t limit = 200;
+  try {
+    limit = std::clamp<size_t>(std::stoull(req.queryParam("limit", "200")), 1, 1000);
+  } catch (...) {
+  }
+  Json arr = Json::array();
+  for (auto &r : db().query("SELECT t,ip,user,ok,reason FROM login_events ORDER BY id DESC LIMIT ?",
+                             {std::to_string(limit)})) {
+    Json o = Json::object();
+    o["t"] = r.getInt("t");
+    o["ip"] = r.get("ip");
+    o["user"] = r.get("user");
+    o["ok"] = r.getInt("ok") == 1;
+    o["reason"] = r.get("reason");
+    arr.push(o);
+  }
+  return Response::ok(arr);
+}
+
+Response unbanHandler(Request &req) {
+  auto body = req.json();
+  std::string ip = util::trim(body.at("ip").str());
+  check(!ip.empty(), "缺少 ip");
+  db().insert("DELETE FROM login_events WHERE ip=? AND ok=0", {ip});
+  auditLog("auth.unban", ip, "ok", "", &req);
+  return Response::ok();
+}
+
+Response entryGetHandler(Request &req) {
+  (void)req;
+  Json data = Json::object();
+  data["entry"] = entry();
+  data["changed"] = std::atoll(getSetting("panel_entry_changed", "0").c_str());
+  return Response::ok(data);
+}
+
+Response entrySetHandler(Request &req) {
+  auto body = req.json();
+  std::string err;
+  if (body.at("reset").asBool()) {
+    resetEntry();
+  } else {
+    std::string value = util::trim(body.at("entry").str());
+    check(setEntry(value, err), err);
+  }
+  // The old URL stops working immediately, so every existing session is dropped.
+  destroyAllSessions();
+  Json data = Json::object();
+  data["entry"] = entry();
+  return Response::ok(data);
+}
+
+} // namespace
+
+void registerAuthRoutes() {
+  auto &r = router();
+  r.add("POST", "/api/auth/login", loginHandler, false);
+  r.add("POST", "/api/auth/logout", logoutHandler, false);
+  r.add("GET", "/api/auth/status", statusHandler, false);
+  r.add("POST", "/api/auth/password", changePasswordHandler);
+  r.add("GET", "/api/sessions", listSessionsHandler);
+  r.add("DELETE", "/api/sessions/:id", revokeSessionHandler);
+  r.add("POST", "/api/sessions/revoke-others", revokeOthersHandler);
+  r.add("GET", "/api/sessions/login-events", loginEventsHandler);
+  r.add("POST", "/api/access/unban", unbanHandler);
+  r.add("GET", "/api/access/entry", entryGetHandler);
+  r.add("POST", "/api/access/entry", entrySetHandler);
+}
+
+} // namespace panel::auth

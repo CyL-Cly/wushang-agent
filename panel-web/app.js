@@ -30,10 +30,14 @@ function toast(msg, ok) {
   $('#toast-root').appendChild(el);
   setTimeout(() => el.remove(), 3200);
 }
+// Every request must carry the random secure entry, which is the first path
+// segment of the page URL.
+const BASE = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+function apiUrl(path) { return BASE + path; }
 async function api(method, path, body, raw) {
   const opt = { method, credentials: 'same-origin', headers: { 'X-Wushang': '1' } };
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
-  const r = await fetch(path, opt);
+  const r = await fetch(apiUrl(path), opt);
   const text = await r.text();
   let j = {};
   try { j = text ? JSON.parse(text) : {}; } catch (e) { throw new Error('响应格式错误：' + text.slice(0, 100)); }
@@ -471,7 +475,7 @@ const App = {
       '<button class="small" data-p="' + esc(e.path) + '" data-n="' + esc(e.name) + '" data-d="' + (e.is_dir ? '1' : '0') + '" onclick="App.fileRename(this)">改名</button>' +
       '<button class="small" data-p="' + esc(e.path) + '" data-d="' + (e.is_dir ? '1' : '0') + '" onclick="App.fileChmod(this)">权限</button>' +
       '<button class="small" data-p="' + esc(e.path) + '" onclick="App.fileCompress(this)">压缩</button>' +
-      (e.is_dir ? '' : '<a href="/api/files/download?path=' + encodeURIComponent(e.path) + '"><button class="small">下载</button></a>') +
+      (e.is_dir ? '' : '<a href="' + apiUrl('/api/files/download?path=' + encodeURIComponent(e.path)) + '"><button class="small">下载</button></a>') +
       '<button class="small danger" data-p="' + esc(e.path) + '" onclick="App.fileDelete(this)">删除</button></div></td></tr>').join('');
     const crumbs = d.path.split('/').filter(Boolean).reduce((acc, part) => { const p = acc.p + '/' + part; return { p, html: acc.html + ' / <a href="#/files?path=' + encodeURIComponent(p) + '">' + esc(part) + '</a>' }; }, { p: '', html: '<a href="#/files?path=%2F">根目录</a>' }).html;
     const html = '<div class="card"><div class="between wrap"><div class="mono small">' + crumbs + '</div><div class="actions-inline">' +
@@ -1146,7 +1150,7 @@ const App = {
     const cols = 120, rows = 32;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     let ws;
-    try { ws = new WebSocket(proto + location.host + '/ws/terminal?cols=' + cols + '&rows=' + rows); } catch (e) { status.textContent = '无法连接：' + e.message; return; }
+    try { ws = new WebSocket(proto + location.host + apiUrl('/ws/terminal') + '?cols=' + cols + '&rows=' + rows); } catch (e) { status.textContent = '无法连接：' + e.message; return; }
     let buf = '';
     let connected = false;
     const decoder = new TextDecoder('utf-8');
@@ -1207,7 +1211,7 @@ const App = {
       '<div class="muted small" style="margin-bottom:10px">备份内容为面板数据库（站点、任务、用户、设置等配置），恢复后面板进程会自动重启。</div>' +
       '<table><thead><tr><th>文件名</th><th class="right">大小</th><th>时间</th><th>操作</th></tr></thead><tbody>' +
       ((list || []).map(b => '<tr><td class="mono">' + esc(b.name) + '</td><td class="right">' + fmtSize(b.size) + '</td><td class="small muted">' + fmtTime(b.mtime > 1e12 ? b.mtime / 1000 : b.mtime) + '</td>' +
-        '<td><div class="actions-inline"><a href="/api/backup/download?name=' + encodeURIComponent(b.name) + '"><button class="small">下载</button></a><button class="small" data-n="' + esc(b.name) + '" onclick="App.backupRestore(this)">恢复</button><button class="small danger" data-n="' + esc(b.name) + '" onclick="App.backupDel(this)">删除</button></div></td></tr>').join('') || '<tr><td colspan="4" class="muted" style="text-align:center;padding:20px">暂无备份</td></tr>') + '</tbody></table></div>';
+        '<td><div class="actions-inline"><a href="' + apiUrl('/api/backup/download?name=' + encodeURIComponent(b.name)) + '"><button class="small">下载</button></a><button class="small" data-n="' + esc(b.name) + '" onclick="App.backupRestore(this)">恢复</button><button class="small danger" data-n="' + esc(b.name) + '" onclick="App.backupDel(this)">删除</button></div></td></tr>').join('') || '<tr><td colspan="4" class="muted" style="text-align:center;padding:20px">暂无备份</td></tr>') + '</tbody></table></div>';
     App.render('backup', '备份', html);
   },
   async backupCreate() { try { const d = await api('POST', '/api/backup', {}); toast('已创建备份：' + d.name); App.route(); } catch (e) { toast(e.message, false); } },

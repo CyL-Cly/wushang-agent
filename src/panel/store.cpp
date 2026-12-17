@@ -1,4 +1,5 @@
 #include "store.hpp"
+#include "migrations.hpp"
 #include "util.hpp"
 #include <stdexcept>
 
@@ -129,6 +130,7 @@ CREATE TABLE IF NOT EXISTS dns_certs(id INTEGER PRIMARY KEY AUTOINCREMENT, domai
   for (auto &[k, v] : defaults) {
     db().insert("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", {k, v});
   }
+  runMigrations();
 }
 
 std::string getSetting(const std::string &key, const std::string &def) {
@@ -142,10 +144,24 @@ void setSetting(const std::string &key, const std::string &value) {
               {key, value});
 }
 
+bool isSensitiveSetting(const std::string &key) {
+  static const std::set<std::string> exact = {"mail_pass", "panel_tls_key", "backup_secret", "webhook_secret",
+                                              "s3_secret_key", "oss_access_key_secret", "cos_secret_key",
+                                              "obs_secret_access_key", "r2_secret_access_key"};
+  if (exact.count(key)) return true;
+  static const char *suffixes[] = {"_pass", "_password", "_secret", "_token", "_private_key", "_api_key"};
+  for (auto *s : suffixes)
+    if (util::endsWith(key, s)) return true;
+  return false;
+}
+
 Json allSettings() {
   Json out = Json::object();
-  for (const auto &r : db().query("SELECT key,value FROM settings"))
-    out[r.get("key")] = r.get("value");
+  for (const auto &r : db().query("SELECT key,value FROM settings")) {
+    const std::string key = r.get("key");
+    // Never hand secrets to the browser; callers expose a *_set flag instead.
+    out[key] = isSensitiveSetting(key) ? std::string("") : r.get("value");
+  }
   return out;
 }
 
