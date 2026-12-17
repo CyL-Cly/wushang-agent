@@ -53,7 +53,7 @@ size_t receive(char *data, size_t a, size_t b, void *ctx) noexcept {
     return 0;
   }
 }
-string get(const string &path, size_t limit) {
+string get(const string &path, size_t limit, long timeout = 120) {
   Buffer buffer{{}, limit};
   std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
   auto c = handle.get();
@@ -67,7 +67,7 @@ string get(const string &path, size_t limit) {
   curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
   curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout);
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, &buffer);
   long status = 0;
@@ -113,14 +113,52 @@ bool matches(const Release &r, const string &data) {
   }
   return hash == r.sha;
 }
-int check(bool stage) {
+static Release latest(long timeout) {
   if (!*platform)
     throw std::runtime_error("unsupported update platform");
+  const auto path = string("latest/download/wushang-agent-") + platform + ".manifest";
+  return verify(get(path, 512, timeout), platform);
+}
+std::future<UpdateCheckResult> request(const string &id) {
+  // One device-wide cooldown across reconnects and all paired panels.
+  static std::mutex mutex;
+  static Clock::time_point next{};
+  std::lock_guard lock(mutex);
+  if (Clock::now() < next)
+    return {};
+  std::packaged_task<UpdateCheckResult()> job([id, file = setup::activeConfig()] {
+    UpdateCheckResult result;
+    result.set_id(id);
+    try {
+      if (!setup::autoUpdate(file)) {
+        result.set_status("disabled");
+        return result;
+      }
+      auto release = latest(12);
+      result.set_latest(release.version);
+      if (!newer(release.version, WUSHANG_VERSION))
+        result.set_status("current");
+      else if (!setup::autoUpdate(file))
+        result.set_status("disabled");
+      else
+        result.set_status(setup::startUpdater(file) ? "requested" : "manual");
+    } catch (const std::exception &e) {
+      std::cerr << "Agent update check failed: " << e.what() << '\n';
+      result.set_status("failed");
+    }
+    return result;
+  });
+  auto result = job.get_future();
+  std::thread(std::move(job)).detach();
+  next = Clock::now() + 60s;
+  return result;
+}
+int check(bool stage) {
   const auto cfg = setup::defaultConfig();
   if (stage && !setup::autoUpdate(cfg))
     return 0;
   auto stem = string("wushang-agent-") + platform;
-  auto release = verify(get("latest/download/" + stem + ".manifest", 512), platform);
+  auto release = latest(120);
   std::cout << "installed " << WUSHANG_VERSION << " latest " << release.version << std::endl;
   if (!stage || !newer(release.version, WUSHANG_VERSION))
     return 0;

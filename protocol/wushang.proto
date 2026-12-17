@@ -81,6 +81,9 @@ message AccessAck { string revision=1; int64 cursor=2; }
 message SSHSettings { string revision=1; int64 since=2; }
 message SSHLogin { int64 at=1; string user=2; string ip=3; uint32 port=4; string method=5; }
 message SSHReport { string revision=1; repeated SSHLogin rows=2; int64 scanned=3; string warning=4; }
+// update-check-v1: only a correlation ID. The Agent owns source, policy and installation.
+message UpdateCheck { string id=1; }
+message UpdateCheckResult { string id=1; string status=2; string latest=3; }
 message Frame {
   oneof body {
     Hello hello=1; Welcome welcome=2; Host host=3; State state=4; Subscription subscription=5;
@@ -88,5 +91,6 @@ message Frame {
     Probe probe=9; ProbeResult report=10; uint64 heartbeat=11;
     AccessSettings access_settings=12; AccessReport access_report=13; AccessAck access_ack=14;
     SSHSettings ssh_settings=15; SSHReport ssh_report=16;
+    UpdateCheck update_check=17; UpdateCheckResult update_check_result=18;
   }
 }

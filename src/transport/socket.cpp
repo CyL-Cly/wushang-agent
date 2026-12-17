@@ -1,4 +1,5 @@
 #include "setup.hpp"
+#include "update.hpp"
 #include "access_ip.hpp"
 #include "ssh.hpp"
 #include <libwebsockets.h>
@@ -15,6 +16,7 @@ struct Connection {
   std::deque<string> queue;
   size_t queued = 0;
   std::deque<ProbeHandle> probes;
+  std::future<UpdateCheckResult> updateResult;
   string session, buffer;
   bool closed = false;
   lws *active = nullptr;
@@ -35,6 +37,11 @@ struct Connection {
     }
     if (session.empty())
       return;
+    if (updateResult.valid() && updateResult.wait_for(0s) == std::future_status::ready) {
+      Frame f;
+      *f.mutable_update_check_result() = updateResult.get();
+      enqueue(f);
+    }
     if (Clock::now() >= ping) {
       Frame f;
       f.set_heartbeat(epoch());
@@ -80,6 +87,19 @@ struct Connection {
       r->set_id(f.action().id());
       r->set_status(collector.manage(f.action(), session));
       enqueue(out);
+    } else if (f.has_update_check()) {
+      const auto &id = f.update_check().id();
+      if (id.size() != 32)
+        return -1;
+      auto job = updateResult.valid() ? std::future<UpdateCheckResult>{} : update::request(id);
+      if (job.valid()) {
+        updateResult = std::move(job);
+      } else {
+        Frame out;
+        out.mutable_update_check_result()->set_id(id);
+        out.mutable_update_check_result()->set_status("busy");
+        enqueue(out);
+      }
     } else if (f.has_probe()) {
       if (probes.size() < ProbeBudget::limit) {
         auto task = detachProbe(probeBudget, [q = f.probe(), cfg = config] { return probe(q, cfg); });
@@ -137,6 +157,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
         h->add_capabilities(t);
       h->add_capabilities("access-ips-v1");
       h->add_capabilities("ssh-logins-v1");
+      h->add_capabilities("update-check-v1");
       s->enqueue(f);
       lws_callback_on_writable(w);
       lws_set_timer_usecs(w, 100000);

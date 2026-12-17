@@ -11,6 +11,8 @@ Address parseAddress(const string &input);
 std::vector<Config> configure(const std::filesystem::path &file);
 std::vector<Config> readServers();
 bool autoUpdate(const std::filesystem::path &file);
+std::filesystem::path activeConfig();
+bool startUpdater(const std::filesystem::path &file);
 bool connected(const string &token);
 std::shared_ptr<void> markConnected(const string &token);
 std::filesystem::path defaultConfig();

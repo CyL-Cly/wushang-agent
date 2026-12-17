@@ -297,6 +297,7 @@ void editServer(toml::table &doc, const std::vector<Config> &servers, size_t ind
 }
 } // namespace
 std::vector<Config> readServers() { return decode(document()); }
+fs::path activeConfig() { return configPath; }
 bool autoUpdate(const fs::path &file) {
   std::ifstream in(file);
   if (!in) throw std::runtime_error("cannot read update policy");

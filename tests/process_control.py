@@ -34,7 +34,7 @@ async def exercise(binary, work):
         port = server.sockets[0].getsockname()[1]
         (work / "device.token").write_text(secrets.token_hex(32), encoding="ascii")
         (work / "config.toml").write_text(
-            f'host="127.0.0.1"\nport={port}\nca="test.pem"\nprocesses=["legacy-only"]\n',
+            f'host="127.0.0.1"\nport={port}\nca="test.pem"\nprocesses=["legacy-only"]\nauto_update=false\n',
             encoding="ascii")
         child = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(90)")
         agent = None
@@ -45,9 +45,15 @@ async def exercise(binary, work):
                     subprocess.run([binary, "setup", "config.toml"], cwd=work, input=b"F\nQ\n",
                                    stdout=subprocess.PIPE, timeout=5, check=True)
                 ws = await sessions.get()
-                assert (await receive(ws, "hello")).management == enabled
+                hello = await receive(ws, "hello")
+                assert hello.management == enabled and "update-check-v1" in hello.capabilities
                 session = str(uuid.uuid4())
                 await send(ws, welcome=dict(version=2, session=session))
+                if step < 2:
+                    request = uuid.uuid4().hex
+                    await send(ws, update_check=dict(id=request))
+                    reply = await receive(ws, "update_check_result")
+                    assert reply.id == request and reply.status == ("disabled" if not step else "busy")
                 await send(ws, subscription=dict(topics=["processes"], seconds=1))
                 targets = {}
                 while True:

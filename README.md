@@ -2,7 +2,7 @@
 
 Wushang Agent 是 [Wushang Panel](https://github.com/CyL-Cly/wushang-panel) 的跨平台监控客户端，使用 C++20 实现。它采集主机、进程、性能、服务、启动项和网络连接信息，并通过 HTTPS/WSS 与面板通信。
 
-Agent 可以同时主动连接本地配置的多台面板，各自配对、订阅、上报和断线重连，不开放监听端口，不提供命令解释器、文件传输、通用远程任务或远程自更新。
+Agent 可以同时主动连接本地配置的多台面板，各自配对、订阅、上报和断线重连，不开放监听端口，不提供命令解释器、文件传输或通用远程任务。
 
 > [!WARNING]
 > v2 协议与旧版 Go Agent、旧密钥及旧配置不兼容，只能连接 Wushang Panel v2。
@@ -129,9 +129,11 @@ sh install.sh uninstall
 
 已安装的 v2 服务需要先手工升级一次：校验并解压新版完整包，在解压目录以管理员执行 Windows 的 `.\install.ps1 -Upgrade` 或 root 执行 Linux / OpenWrt 的 `sh install.sh upgrade`。保留原配置和配对凭据。只替换程序不会安装定时任务。
 
-服务安装后默认启用本机定时更新（Windows 计划任务、systemd timer 或 procd），约每 6 小时检查一次，停止服务或前台独立运行时不会自动更新。在 config.toml 顶层、任意表之前设置 `auto_update = false` 可关闭。运行 `wushang-agent version` 查看当前版本，`wushang-agent check-update` 只查询并验证最新版本。
+服务安装后默认启用本机定时更新。Windows 计划任务在安装约 10 分钟后首次检查，此后每 6 小时一次。OpenWrt 更新服务启动 10 分钟后首次检查，之后每次检查结束再等 6 小时。Linux 的 systemd 定时器从开机 10 分钟起触发，之后每 6 小时检查，另有最多 15 分钟的随机延迟。停止服务或前台独立运行时不会自动安装更新。
 
-更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定下载地址或触发更新。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件；更新安装脚本或服务单元需重新运行升级命令。
+2.1.3 起，已配对面板的管理员也可以点击「检查更新」。所有面板共用每分钟一次的限制。检查独立于进程管理开关，发现更高版本时会请求本机更新服务执行升级。独立运行的程序仅提示可用版本。在 config.toml 顶层、任意表之前设置 `auto_update = false` 可同时关闭自动更新和面板发起的检查。运行 `wushang-agent version` 查看当前版本，`wushang-agent check-update` 只查询并验证最新版本。
+
+更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定版本、下载地址或执行参数。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件。更新安装脚本或服务单元需重新运行升级命令。
 
 2.1.x 的 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap 和 libsystemd。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
 

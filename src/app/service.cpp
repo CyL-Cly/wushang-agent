@@ -86,6 +86,28 @@ void waitState(SC_HANDLE service, DWORD state) {
   throw std::runtime_error("服务状态未在预期时间内更新");
 }
 fs::path installedConfig() { return installedExe().parent_path() / "config.toml"; }
+void updateTask(bool remove) {
+  wchar_t dir[MAX_PATH]{};
+  auto length = GetSystemDirectoryW(dir, MAX_PATH);
+  if (!length || length >= MAX_PATH)
+    throw std::runtime_error("Cannot locate scheduler");
+  auto scheduler = fs::path(dir) / "schtasks.exe";
+  std::wstring cmd = remove ? L"schtasks.exe /Delete /TN WushangAgentUpdate /F"
+                            : L"schtasks.exe /Run /TN WushangAgentUpdate";
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(scheduler.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                      nullptr, &startup, &process))
+    throw std::runtime_error("Cannot start scheduler");
+  CloseHandle(process.hThread);
+  DWORD code = 1;
+  bool done = WaitForSingleObject(process.hProcess, remove ? 30000 : 4000) == WAIT_OBJECT_0;
+  bool ok = done && (remove || (GetExitCodeProcess(process.hProcess, &code) && !code));
+  CloseHandle(process.hProcess);
+  if (!ok)
+    throw std::runtime_error("Update scheduler request failed");
+}
 #else
 fs::path installedConfig() { return "/etc/wushang/config.toml"; }
 #ifdef OPENWRT
@@ -130,6 +152,32 @@ fs::path defaultConfig() {
   return path == installedBinary ? installedConfig() : path.parent_path() / "config.toml";
 #endif
 }
+bool startUpdater(const fs::path &file) {
+  if (!installed(file) || !installed(defaultConfig()))
+    return false;
+#ifdef _WIN32
+  if (!fs::is_regular_file(installedExe().parent_path() / "update.ps1"))
+    return false;
+  auto service = openService(SERVICE_QUERY_STATUS);
+  SERVICE_STATUS_PROCESS status{};
+  DWORD size = 0;
+  if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE *>(&status),
+                            sizeof(status), &size) || status.dwProcessId != GetCurrentProcessId())
+    return false;
+  updateTask(false);
+#else
+  if (geteuid() != 0 || !fs::is_regular_file("/etc/wushang/update.sh") ||
+      fs::canonical("/proc/self/exe") != installedBinary)
+    return false;
+#ifdef OPENWRT
+  command("/etc/init.d/wushang-agent running");
+  command("/bin/sh /etc/wushang/update.sh </dev/null >/dev/null 2>&1 &");
+#else
+  command("/usr/bin/systemctl start --no-block wushang-update.service");
+#endif
+#endif
+  return true;
+}
 bool startService(const fs::path &file) {
   if (!installed(file))
     return false;
@@ -151,23 +199,7 @@ void uninstallService(const fs::path &file) {
 #ifdef _WIN32
   auto service = openService(SERVICE_STOP | DELETE);
   if (fs::exists(installedExe().parent_path() / "update.ps1")) {
-    wchar_t dir[MAX_PATH]{};
-    auto length = GetSystemDirectoryW(dir, MAX_PATH);
-    if (!length || length >= MAX_PATH)
-      throw std::runtime_error("Cannot locate scheduler");
-    auto scheduler = fs::path(dir) / "schtasks.exe";
-    std::wstring cmd = L"schtasks.exe /Delete /TN WushangAgentUpdate /F";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(scheduler.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                        nullptr, &startup, &process))
-      throw std::runtime_error("Cannot start scheduler");
-    CloseHandle(process.hThread);
-    auto result = WaitForSingleObject(process.hProcess, 30000);
-    CloseHandle(process.hProcess);
-    if (result != WAIT_OBJECT_0)
-      throw std::runtime_error("Cannot remove update task");
+    updateTask(true);
     fs::remove(installedExe().parent_path() / "update.ps1");
     fs::remove(installedExe().parent_path() / "wushang-agent.previous.exe");
   }
