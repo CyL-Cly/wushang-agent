@@ -1,0 +1,655 @@
+#include "api.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <grp.h>
+#include <map>
+#include <pwd.h>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace panel {
+namespace {
+
+std::string cleanPath(const std::string &in) {
+  std::string p = util::trim(in);
+  check(!p.empty(), "路径不能为空");
+  check(p[0] == '/', "路径必须是绝对路径");
+  check(p.find('\0') == std::string::npos, "路径无效");
+  std::vector<std::string> parts;
+  for (auto &seg : util::split(p, '/')) {
+    if (seg.empty() || seg == ".") continue;
+    if (seg == "..") fail("路径不允许包含 ..");
+    parts.push_back(seg);
+  }
+  return "/" + util::join(parts, "/");
+}
+
+std::string permString(mode_t m) {
+  std::string s(10, '-');
+  if (S_ISDIR(m)) s[0] = 'd';
+  else if (S_ISLNK(m)) s[0] = 'l';
+  const char *rwx = "rwxrwxrwx";
+  for (int i = 0; i < 9; ++i)
+    if (m & (1 << (8 - i))) s[size_t(i + 1)] = rwx[i];
+  return s;
+}
+
+Json entryJson(const std::string &path, const std::string &name, const struct stat &st) {
+  Json j = Json::object();
+  j["name"] = name;
+  j["path"] = path;
+  j["is_dir"] = S_ISDIR(st.st_mode);
+  j["is_link"] = S_ISLNK(st.st_mode);
+  j["size"] = S_ISDIR(st.st_mode) ? 0 : int64_t(st.st_size);
+  j["mode"] = int64_t(st.st_mode & 07777);
+  j["perm"] = permString(st.st_mode);
+  j["mtime"] = int64_t(st.st_mtime);
+  struct passwd *pw = getpwuid(st.st_uid);
+  struct group *gr = getgrgid(st.st_gid);
+  j["owner"] = pw ? pw->pw_name : std::to_string(st.st_uid);
+  j["group"] = gr ? gr->gr_name : std::to_string(st.st_gid);
+  j["uid"] = int64_t(st.st_uid);
+  j["gid"] = int64_t(st.st_gid);
+  return j;
+}
+
+Response filesList(Request &req) {
+  std::string path = cleanPath(req.queryParam("path", kWebRoot));
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) fail("目录不存在");
+  check(S_ISDIR(st.st_mode), "不是目录");
+  Json entries = Json::array();
+  std::error_code ec;
+  for (auto &e : fs::directory_iterator(path, fs::directory_options::skip_permission_denied, ec)) {
+    struct stat est{};
+    if (::lstat(e.path().c_str(), &est) != 0) continue;
+    entries.push(entryJson(e.path().string(), e.path().filename().string(), est));
+  }
+  auto &items = entries.arr();
+  std::sort(items.begin(), items.end(), [](const Json &a, const Json &b) {
+    bool ad = a.at("is_dir").asBool(), bd = b.at("is_dir").asBool();
+    if (ad != bd) return ad;
+    return a.at("name").str() < b.at("name").str();
+  });
+  Json data = Json::object();
+  data["path"] = path;
+  data["parent"] = path == "/" ? "/" : fs::path(path).parent_path().string();
+  data["entries"] = entries;
+  data["usage"] = Json::object();
+  struct statvfs vfs{};
+  if (statvfs(path.c_str(), &vfs) == 0) {
+    Json u = Json::object();
+    u["total"] = int64_t(vfs.f_blocks) * int64_t(vfs.f_frsize);
+    u["avail"] = int64_t(vfs.f_bavail) * int64_t(vfs.f_frsize);
+    u["free"] = int64_t(vfs.f_bfree) * int64_t(vfs.f_frsize);
+    data["usage"] = u;
+  }
+  return Response::ok(data);
+}
+
+Response filesRead(Request &req) {
+  std::string path = cleanPath(req.queryParam("path"));
+  struct stat st{};
+  check(::stat(path.c_str(), &st) == 0, "文件不存在", 404);
+  check(S_ISREG(st.st_mode), "不是普通文件");
+  check(st.st_size <= (4 << 20), "文件超过 4MB，无法在线编辑，请下载后查看");
+  std::string content;
+  check(util::readFile(path, content, 4 << 20), "无法读取文件");
+  if (content.find('\0') != std::string::npos) fail("二进制文件不支持在线编辑");
+  Json data = Json::object();
+  data["path"] = path;
+  data["content"] = content;
+  data["size"] = int64_t(st.st_size);
+  data["perm"] = permString(st.st_mode);
+  return Response::ok(data);
+}
+
+Response filesWrite(Request &req) {
+  auto body = req.json();
+  std::string path = cleanPath(body.at("path").str());
+  std::string content = body.at("content").str();
+  int mode = 0644;
+  struct stat st{};
+  if (::stat(path.c_str(), &st) == 0) mode = int(st.st_mode & 07777);
+  std::string err;
+  bool saved = util::writeFileAtomic(path, content, mode, &err);
+  check(saved, "保存失败：" + err);
+  Json data = Json::object();
+  data["saved"] = true;
+  data["size"] = int64_t(content.size());
+  return Response::ok(data);
+}
+
+Response filesCreate(Request &req) {
+  auto body = req.json();
+  std::string path = cleanPath(body.at("path").str());
+  std::string type = body.at("type").str("file");
+  if (type == "dir") {
+    check(!util::exists(path), "目录已存在");
+    check(util::mkdirp(path), "创建目录失败");
+  } else {
+    check(!util::exists(path), "文件已存在");
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    check(fd >= 0, std::string("创建文件失败：") + strerror(errno));
+    ::close(fd);
+  }
+  Json data = Json::object();
+  data["path"] = path;
+  return Response::ok(data);
+}
+
+Response filesRename(Request &req) {
+  auto body = req.json();
+  std::string path = cleanPath(body.at("path").str());
+  std::string name = util::trim(body.at("name").str());
+  check(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos, "名称无效");
+  std::string target = fs::path(path).parent_path().string() + "/" + name;
+  int rc = ::rename(path.c_str(), target.c_str());
+  if (rc != 0) fail(std::string("重命名失败：") + strerror(errno));
+  Json data = Json::object();
+  data["path"] = target;
+  return Response::ok(data);
+}
+
+Response filesDelete(Request &req) {
+  auto body = req.json();
+  check(body.at("paths").isArray(), "缺少要删除的文件");
+  bool permanent = body.at("permanent").asBool(false);
+  util::mkdirp(trashDir());
+  Json trashed = Json::array();
+  for (auto &p : body.at("paths").arr()) {
+    std::string path = cleanPath(p.str());
+    if (path == "/") fail("不能删除根目录");
+    if (!util::exists(path)) continue;
+    if (permanent) {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+      if (ec) fail("删除失败：" + ec.message());
+      continue;
+    }
+    std::string id = util::formatTime(util::nowSec(), "%Y%m%d%H%M%S") + "-" + util::randomHex(4);
+    std::string dir = trashDir() + "/" + id;
+    util::mkdirp(dir);
+    std::string base = fs::path(path).filename().string();
+    if (base.empty()) base = "root";
+    std::string safeBase = util::sanitizeName(base);
+    std::string dest = dir + "/" + safeBase;
+    std::error_code ec;
+    fs::rename(path, dest, ec);
+    if (ec) {
+      auto r = util::execArgs({"mv", path, dest}, 60);
+      if (r.code != 0) fail("移入回收站失败：" + r.out);
+    }
+    Json meta = Json::object();
+    meta["id"] = id;
+    meta["orig"] = path;
+    meta["name"] = safeBase;
+    meta["deleted"] = util::nowSec();
+    util::writeFileAtomic(dir + "/.trash-meta.json", meta.dump(), 0600);
+    trashed.push(id);
+  }
+  Json data = Json::object();
+  data["trashed"] = trashed;
+  return Response::ok(data);
+}
+
+Json trashListJson() {
+  Json arr = Json::array();
+  std::error_code ec;
+  if (!fs::is_directory(trashDir(), ec)) return arr;
+  for (auto &e : fs::directory_iterator(trashDir(), ec)) {
+    if (!e.is_directory()) continue;
+    auto meta = Json::parseOr(util::readSmall(e.path().string() + "/.trash-meta.json"), Json::object());
+    if (!meta.contains("orig")) continue;
+    Json j = Json::object();
+    j["id"] = e.path().filename().string();
+    j["name"] = fs::path(meta.at("orig").str()).filename().string();
+    j["orig"] = meta.at("orig").str();
+    j["deleted"] = meta.at("deleted").asInt();
+    arr.push(j);
+  }
+  return arr;
+}
+
+Response filesTrashList(Request &req) {
+  (void)req;
+  return Response::ok(trashListJson());
+}
+
+Response filesTrashRestore(Request &req) {
+  auto body = req.json();
+  check(body.at("ids").isArray(), "缺少回收站条目");
+  Json restored = Json::array();
+  for (auto &idv : body.at("ids").arr()) {
+    std::string id = util::sanitizeName(idv.str());
+    std::string dir = trashDir() + "/" + id;
+    auto meta = Json::parseOr(util::readSmall(dir + "/.trash-meta.json"), Json::object());
+    if (!meta.contains("orig")) continue;
+    std::string orig = meta.at("orig").str();
+    util::mkdirp(fs::path(orig).parent_path().string());
+    std::string src = dir + "/" + util::sanitizeName(meta.at("name").str());
+    std::error_code ec;
+    fs::rename(src, orig, ec);
+    if (ec) {
+      auto r = util::execArgs({"mv", src, orig}, 60);
+      if (r.code != 0) fail("恢复失败：" + r.out);
+    }
+    fs::remove_all(dir, ec);
+    restored.push(orig);
+  }
+  Json data = Json::object();
+  data["restored"] = restored;
+  return Response::ok(data);
+}
+
+Response filesTrashEmpty(Request &req) {
+  (void)req;
+  std::error_code ec;
+  fs::remove_all(trashDir(), ec);
+  util::mkdirp(trashDir());
+  return Response::ok();
+}
+
+Response filesTrashDelete(Request &req) {
+  std::string id = util::sanitizeName(req.param("id"));
+  std::error_code ec;
+  fs::remove_all(trashDir() + "/" + id, ec);
+  return Response::ok();
+}
+
+Response filesCopyMove(Request &req) {
+  auto body = req.json();
+  bool move = req.path == "/api/files/move";
+  std::string target = cleanPath(body.at("target").str());
+  check(util::isDir(target), "目标目录不存在");
+  check(body.at("paths").isArray(), "缺少文件列表");
+  Json done = Json::array();
+  for (auto &p : body.at("paths").arr()) {
+    std::string src = cleanPath(p.str());
+    std::string dest = target + "/" + fs::path(src).filename().string();
+    if (dest == src) continue;
+    if (util::exists(dest)) fail("目标已存在同名文件：" + dest);
+    if (move) {
+      std::error_code ec;
+      fs::rename(src, dest, ec);
+      if (ec) {
+        auto r = util::execArgs({"mv", src, dest}, 120);
+        if (r.code != 0) fail("移动失败：" + r.out);
+      }
+    } else {
+      auto r = util::execArgs({"cp", "-a", src, dest}, 600);
+      if (r.code != 0) fail("复制失败：" + r.out);
+    }
+    done.push(dest);
+  }
+  Json data = Json::object();
+  data["done"] = done;
+  return Response::ok(data);
+}
+
+Response filesChmod(Request &req) {
+  auto body = req.json();
+  std::string path = cleanPath(body.at("path").str());
+  std::string mode = body.at("mode").str();
+  check(!mode.empty() && mode.size() <= 4 && mode.find_first_not_of("01234567") == std::string::npos, "权限格式无效（如 755）");
+  int m = 0;
+  for (char c : mode) m = m * 8 + (c - '0');
+  int rc = ::chmod(path.c_str(), mode_t(m));
+  if (rc != 0) fail(std::string("修改权限失败：") + strerror(errno));
+  return Response::ok();
+}
+
+Response filesCompress(Request &req) {
+  auto body = req.json();
+  std::string format = body.at("format").str("zip");
+  check(body.at("paths").isArray() && body.at("paths").size() > 0, "请选择要压缩的文件");
+  std::string target = util::trim(body.at("target").str());
+  if (target.empty()) {
+    std::string first = cleanPath(body.at("paths").arr()[0].str());
+    target = fs::path(first).parent_path().string() + "/" + fs::path(first).filename().string() +
+             (format == "zip" ? ".zip" : ".tar.gz");
+  }
+  target = cleanPath(target);
+  check(!util::exists(target), "目标文件已存在");
+  util::ExecResult r;
+  if (format == "zip") {
+    std::string parent = fs::path(cleanPath(body.at("paths").arr()[0].str())).parent_path().string();
+    bool sameParent = true;
+    for (auto &p : body.at("paths").arr()) {
+      if (fs::path(cleanPath(p.str())).parent_path().string() != parent) sameParent = false;
+    }
+    if (sameParent) {
+      std::string cmd = "cd " + util::shellQuote(parent) + " && zip -r -q " + util::shellQuote(target);
+      for (auto &p : body.at("paths").arr()) cmd += " " + util::shellQuote(fs::path(cleanPath(p.str())).filename().string());
+      r = util::execArgs({"sh", "-c", cmd}, 1800);
+    } else {
+      std::vector<std::string> args = {"zip", "-r", "-q", target};
+      for (auto &p : body.at("paths").arr()) args.push_back(cleanPath(p.str()));
+      r = util::execArgs(args, 1800);
+    }
+  } else {
+    // group by parent directory so stored paths stay relative
+    std::string parent = fs::path(cleanPath(body.at("paths").arr()[0].str())).parent_path().string();
+    std::vector<std::string> args = {"tar", "czf", target, "-C", parent};
+    bool sameParent = true;
+    for (auto &p : body.at("paths").arr()) {
+      if (fs::path(cleanPath(p.str())).parent_path().string() != parent) sameParent = false;
+    }
+    if (sameParent) {
+      for (auto &p : body.at("paths").arr()) args.push_back(fs::path(cleanPath(p.str())).filename().string());
+    } else {
+      args = {"tar", "czf", target, "-P"};
+      for (auto &p : body.at("paths").arr()) args.push_back(cleanPath(p.str()));
+    }
+    r = util::execArgs(args, 1800);
+  }
+  if (r.code != 0) fail("压缩失败：" + r.out);
+  Json data = Json::object();
+  data["target"] = target;
+  return Response::ok(data);
+}
+
+Response filesDecompress(Request &req) {
+  auto body = req.json();
+  std::string path = cleanPath(body.at("path").str());
+  std::string target = cleanPath(body.at("target").str().empty() ? fs::path(path).parent_path().string() : body.at("target").str());
+  check(util::exists(path), "压缩包不存在");
+  util::mkdirp(target);
+  util::ExecResult r;
+  if (util::endsWith(util::lower(path), ".zip")) {
+    r = util::execArgs({"unzip", "-o", "-q", path, "-d", target}, 1800);
+  } else if (util::endsWith(util::lower(path), ".tar.gz") || util::endsWith(util::lower(path), ".tgz")) {
+    r = util::execArgs({"tar", "xzf", path, "-C", target}, 1800);
+  } else if (util::endsWith(util::lower(path), ".tar")) {
+    r = util::execArgs({"tar", "xf", path, "-C", target}, 1800);
+  } else if (util::endsWith(util::lower(path), ".gz")) {
+    r = util::execArgs({"sh", "-c", "gunzip -c " + util::shellQuote(path) + " > " + util::shellQuote(target + "/" + fs::path(path).stem().string())}, 1800);
+  } else {
+    fail("不支持的压缩格式");
+  }
+  if (r.code != 0) fail("解压失败：" + r.out);
+  Json data = Json::object();
+  data["target"] = target;
+  return Response::ok(data);
+}
+
+Response filesUpload(Request &req) {
+  std::string dir = cleanPath(req.queryParam("path", kWebRoot));
+  std::string name = req.queryParam("name");
+  check(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos && name.find('\0') == std::string::npos,
+        "文件名无效");
+  check(util::isDir(dir), "上传目录不存在");
+  std::string dest = dir + "/" + name;
+  if (req.queryParam("overwrite") != "1") check(!util::exists(dest), "目标文件已存在：" + name);
+  check(util::writeFileAtomic(dest, req.body, 0644), "写入文件失败（磁盘空间或权限不足）");
+  Json data = Json::object();
+  data["path"] = dest;
+  data["size"] = int64_t(req.body.size());
+  return Response::ok(data);
+}
+
+Response filesDownload(Request &req) {
+  std::string path = cleanPath(req.queryParam("path"));
+  struct stat st{};
+  check(::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode), "文件不存在", 404);
+  return Response::file(path, fs::path(path).filename().string());
+}
+
+Response filesSearch(Request &req) {
+  std::string path = cleanPath(req.queryParam("path", kWebRoot));
+  std::string q = util::lower(util::trim(req.queryParam("q")));
+  check(!q.empty(), "请输入搜索关键词");
+  check(util::isDir(path), "目录不存在");
+  Json results = Json::array();
+  int visited = 0;
+  std::error_code ec;
+  for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, ec);
+       it != fs::recursive_directory_iterator() && results.size() < 200 && visited < 20000; it.increment(ec), ++visited) {
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+    if (it.depth() > 6) {
+      it.disable_recursion_pending();
+      continue;
+    }
+    auto name = it->path().filename().string();
+    if (name == "node_modules" || name == ".git") {
+      if (it->is_directory()) it.disable_recursion_pending();
+      continue;
+    }
+    if (util::lower(name).find(q) != std::string::npos) {
+      struct stat st{};
+      if (::lstat(it->path().c_str(), &st) == 0) results.push(entryJson(it->path().string(), name, st));
+    }
+  }
+  Json data = Json::object();
+  data["items"] = results;
+  return Response::ok(data);
+}
+
+// ------------------------- cron -------------------------
+
+bool validCronExpr(const std::string &expr, std::string &err) {
+  auto fields = util::split(util::trim(expr), ' ', false);
+  if (fields.size() != 5) {
+    err = "Cron 表达式需要 5 个字段（分 时 日 月 周）";
+    return false;
+  }
+  const int maxv[5] = {59, 23, 31, 12, 7};
+  for (int i = 0; i < 5; ++i) {
+    const auto &f = fields[size_t(i)];
+    if (f.find_first_not_of("0123456789*,-/") != std::string::npos) {
+      err = "Cron 表达式包含非法字符：" + f;
+      return false;
+    }
+    for (auto &part : util::split(f, '/')) {
+      (void)part;
+    }
+    for (char c : f) {
+      if (isdigit((unsigned char)c)) {
+        // handled by range scan below
+      }
+    }
+    std::string num;
+    for (size_t j = 0; j <= f.size(); ++j) {
+      char c = j < f.size() ? f[j] : ',';
+      if (isdigit((unsigned char)c)) num += c;
+      else {
+        if (!num.empty()) {
+          int v = 0;
+          try {
+            v = std::stoi(num);
+          } catch (...) {
+            v = 999999;
+          }
+          int lo = i == 4 ? 0 : i == 2 || i == 3 ? 1 : 0;
+          if (v < lo || v > maxv[i]) {
+            err = "Cron 字段超出范围：" + f;
+            return false;
+          }
+        }
+        num.clear();
+      }
+    }
+  }
+  return true;
+}
+
+void syncCron() {
+  std::string out = "SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
+  util::mkdirp(logsDir());
+  for (auto &r : db().query("SELECT id,expr,command FROM crontab WHERE enabled=1 ORDER BY id")) {
+    std::string cmd = r.get("command");
+    std::string quot = util::shellQuote(cmd);
+    quot = util::replaceAll(quot, "%", "\\%");
+    std::string log = logsDir() + "/cron-" + r.get("id") + ".log";
+    out += r.get("expr") + " root /bin/sh -c " + quot + " >> " + util::shellQuote(log) + " 2>&1\n";
+  }
+  util::writeFileAtomic(kEtcCron, out, 0644);
+  auto st = util::execArgs({"systemctl", "is-active", "cron"}, 5);
+  if (util::trim(st.out) != "active") util::execArgs({"systemctl", "start", "cron"}, 10);
+}
+
+Json cronJson(const Db::Row &r) {
+  Json j = Json::object();
+  j["id"] = r.getInt("id");
+  j["name"] = r.get("name");
+  j["expr"] = r.get("expr");
+  j["command"] = r.get("command");
+  j["enabled"] = r.getInt("enabled") == 1;
+  j["remark"] = r.get("remark");
+  j["last_run"] = r.getInt("last_run");
+  j["last_status"] = r.get("last_status");
+  j["created"] = r.getInt("created");
+  return j;
+}
+
+Response cronList(Request &req) {
+  (void)req;
+  Json arr = Json::array();
+  for (auto &r : db().query("SELECT * FROM crontab ORDER BY id DESC")) arr.push(cronJson(r));
+  return Response::ok(arr);
+}
+
+Response cronCreate(Request &req) {
+  auto body = req.json();
+  std::string name = util::trim(body.at("name").str());
+  std::string expr = util::trim(body.at("expr").str());
+  std::string command = util::trim(body.at("command").str());
+  std::string remark = body.at("remark").str();
+  check(!name.empty(), "请填写任务名称");
+  check(!command.empty(), "请填写执行命令");
+  std::string err;
+  if (!validCronExpr(expr, err)) fail(err);
+  bool enabled = body.contains("enabled") ? body.at("enabled").asBool(true) : true;
+  db().insert("INSERT INTO crontab(name,expr,command,enabled,remark,created) VALUES(?,?,?,?,?,?)",
+              {name, expr, command, enabled ? "1" : "0", remark, std::to_string(util::nowSec())});
+  syncCron();
+  return Response::ok();
+}
+
+Response cronUpdate(Request &req) {
+  auto body = req.json();
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT * FROM crontab WHERE id=?", {id});
+  if (rows.empty()) fail("任务不存在", 404);
+  std::string name = body.contains("name") ? util::trim(body.at("name").str()) : rows[0].get("name");
+  std::string expr = body.contains("expr") ? util::trim(body.at("expr").str()) : rows[0].get("expr");
+  std::string command = body.contains("command") ? util::trim(body.at("command").str()) : rows[0].get("command");
+  std::string remark = body.contains("remark") ? body.at("remark").str() : rows[0].get("remark");
+  check(!name.empty() && !command.empty(), "名称和命令不能为空");
+  std::string err;
+  if (!validCronExpr(expr, err)) fail(err);
+  db().insert("UPDATE crontab SET name=?,expr=?,command=?,remark=? WHERE id=?", {name, expr, command, remark, id});
+  syncCron();
+  return Response::ok();
+}
+
+Response cronDelete(Request &req) {
+  db().insert("DELETE FROM crontab WHERE id=?", {req.param("id")});
+  syncCron();
+  return Response::ok();
+}
+
+Response cronToggle(Request &req) {
+  auto rows = db().query("SELECT enabled FROM crontab WHERE id=?", {req.param("id")});
+  if (rows.empty()) fail("任务不存在", 404);
+  int next = rows[0].getInt("enabled") == 1 ? 0 : 1;
+  db().insert("UPDATE crontab SET enabled=? WHERE id=?", {std::to_string(next), req.param("id")});
+  syncCron();
+  Json j = Json::object();
+  j["enabled"] = next == 1;
+  return Response::ok(j);
+}
+
+Response cronRun(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT * FROM crontab WHERE id=?", {id});
+  if (rows.empty()) fail("任务不存在", 404);
+  std::string command = rows[0].get("command");
+  std::string log = logsDir() + "/cron-" + id + ".log";
+  util::mkdirp(logsDir());
+  db().insert("UPDATE crontab SET last_run=? WHERE id=?", {std::to_string(util::nowSec()), id});
+  std::string name = rows[0].get("name");
+  startTask("计划任务：" + name, "cron", [command, log, id](Task &task) {
+    std::ofstream out(log, std::ios::app);
+    out << "---- " << util::formatLocal(util::nowSec()) << " ----\n";
+    task.append("$ " + command);
+    int rc = util::runStream(
+        command,
+        [&](const std::string &line) {
+          task.append(line);
+          out << line << "\n";
+        },
+        [&](pid_t pid) { task.pid->store(int(pid)); }, 3600, &task.cancel);
+    out << "(exit " << rc << ")\n";
+    try {
+      db().insert("UPDATE crontab SET last_status=? WHERE id=?", {rc == 0 ? "success" : "failed:" + std::to_string(rc), id});
+    } catch (...) {
+    }
+    return rc;
+  });
+  return Response::ok();
+}
+
+Response cronLogs(Request &req) {
+  std::string path = logsDir() + "/cron-" + util::sanitizeName(req.param("id")) + ".log";
+  Json arr = Json::array();
+  if (util::exists(path)) {
+    std::ifstream in(path, std::ios::binary);
+    in.seekg(0, std::ios::end);
+    std::streamoff size = in.tellg();
+    std::streamoff start = size > std::streamoff(256 * 1024) ? size - 256 * 1024 : 0;
+    in.seekg(start);
+    std::string content(size_t(size - start), '\0');
+    in.read(content.data(), std::streamsize(content.size()));
+    content.resize(size_t(in.gcount()));
+    auto lines = util::splitLines(content);
+    size_t from = lines.size() > 300 ? lines.size() - 300 : 0;
+    for (size_t i = from; i < lines.size(); ++i) arr.push(lines[i]);
+  }
+  return Response::ok(arr);
+}
+
+} // namespace
+
+void registerFileRoutes() {
+  auto &r = router();
+  r.add("GET", "/api/files", filesList);
+  r.add("GET", "/api/files/read", filesRead);
+  r.add("POST", "/api/files/write", filesWrite);
+  r.add("POST", "/api/files/create", filesCreate);
+  r.add("POST", "/api/files/rename", filesRename);
+  r.add("POST", "/api/files/delete", filesDelete);
+  r.add("POST", "/api/files/copy", filesCopyMove);
+  r.add("POST", "/api/files/move", filesCopyMove);
+  r.add("POST", "/api/files/chmod", filesChmod);
+  r.add("POST", "/api/files/compress", filesCompress);
+  r.add("POST", "/api/files/decompress", filesDecompress);
+  r.add("POST", "/api/files/upload", filesUpload);
+  r.add("GET", "/api/files/download", filesDownload);
+  r.add("GET", "/api/files/search", filesSearch);
+  r.add("GET", "/api/files/trash", filesTrashList);
+  r.add("POST", "/api/files/trash/restore", filesTrashRestore);
+  r.add("POST", "/api/files/trash/empty", filesTrashEmpty);
+  r.add("DELETE", "/api/files/trash/:id", filesTrashDelete);
+  r.add("GET", "/api/cron", cronList);
+  r.add("POST", "/api/cron", cronCreate);
+  r.add("POST", "/api/cron/:id", cronUpdate);
+  r.add("DELETE", "/api/cron/:id", cronDelete);
+  r.add("POST", "/api/cron/:id/toggle", cronToggle);
+  r.add("POST", "/api/cron/:id/run", cronRun);
+  r.add("GET", "/api/cron/:id/logs", cronLogs);
+}
+
+} // namespace panel

@@ -105,6 +105,26 @@ else()
     endif()
   endif()
 endif()
+if(NOT WIN32 AND NOT OPENWRT)
+  set(PANEL_WEB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/panel-web)
+  set(PANEL_WEB_EMBED ${CMAKE_CURRENT_BINARY_DIR}/panel_web_embed.cpp)
+  add_custom_command(
+    OUTPUT ${PANEL_WEB_EMBED}
+    COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${PANEL_WEB_DIR} -DOUT=${PANEL_WEB_EMBED} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+    DEPENDS ${PANEL_WEB_DIR}/index.html ${PANEL_WEB_DIR}/app.js ${PANEL_WEB_DIR}/style.css ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+    COMMENT "Embedding panel web assets")
+  target_sources(core PRIVATE
+    src/panel/json.hpp src/panel/util.cpp src/panel/store.cpp src/panel/http.cpp src/panel/api_common.cpp
+    src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp
+    src/panel/api_software.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
+    src/panel/api_dns.cpp
+    src/panel/panel_main.cpp ${PANEL_WEB_EMBED})
+  target_include_directories(core PRIVATE src/panel)
+  find_library(PANEL_UTIL_LIBRARY NAMES util)
+  if(PANEL_UTIL_LIBRARY)
+    target_link_libraries(core PUBLIC ${PANEL_UTIL_LIBRARY})
+  endif()
+endif()
 add_executable(wushang-agent src/app/main.cpp)
 target_link_libraries(wushang-agent PRIVATE core)
 include(CTest)

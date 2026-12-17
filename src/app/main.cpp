@@ -1,5 +1,8 @@
 #include "setup.hpp"
 #include "update.hpp"
+#ifndef _WIN32
+#include "panel.hpp"
+#endif
 #include <iostream>
 #include <filesystem>
 #include <csignal>
@@ -65,6 +68,10 @@ int main(int argc, char **argv) {
                 << " sockets=" << conns.size() << "\n";
       return rows.empty();
     }
+#ifndef _WIN32
+    if (mode == "panel")
+      return ::panel::run(argc - 2, argv + 2);
+#endif
     fs::path file = argc > 2 ? fs::path(argv[2]) : fs::path("config.toml");
     if (mode == "setup") {
       if (argc <= 2)
