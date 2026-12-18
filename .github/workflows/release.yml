@@ -1,8 +1,14 @@
 name: release
 
-# 打 v* 标签（或手动指定 tag）时构建 Windows + Linux 安装包并发布 GitHub Release。
-# 若仓库配置了 secrets.RELEASE_ED25519_KEY（.signature/update-ed25519.pem 的 base64），
-# 会额外生成自动更新所需的 .bin / .manifest；未配置时只发布压缩包与 SHA256SUMS。
+# 打 v* 标签（或手动指定 tag）时构建 Windows 安装包并发布。
+#
+# Linux / OpenWrt 包由 CNB 流水线（.cnb.yml 的 v* tag_push）构建；本工作流只负责
+# Windows 这一端：
+#   1. 构建 + 签名（secrets.RELEASE_ED25519_KEY，.signature/update-ed25519.pem 的 base64）
+#   2. 发布到 GitHub Release
+#   3. 调用 packaging/cnb-release.py 同步到 CNB Release（secrets.CNB_TOKEN）
+# CNB Release 由两侧共同完成：packaging/release-platforms.txt 列出的平台全部齐全后，
+# 由最后完成的一方把草稿发布为正式版。
 on:
   push:
     tags: ['v*']
@@ -40,36 +46,6 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "resolved version: $version"
 
-  linux:
-    needs: setup
-    runs-on: ubuntu-24.04
-    env:
-      JOBS: 4
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: install deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config protobuf-compiler \
-            libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
-            libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
-            libargon2-dev
-      - name: build panel-web
-        working-directory: panel-web
-        run: |
-          npm ci
-          npm run build
-      - name: build package
-        run: sh build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-amd64
-          path: dist/wushang-agent-linux-amd64.tar.gz
-          if-no-files-found: error
-
   windows:
     needs: setup
     runs-on: windows-2022
@@ -94,43 +70,36 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [setup, linux, windows]
+    needs: [setup, windows]
     runs-on: windows-2022
     env:
       VERSION: ${{ needs.setup.outputs.version }}
       SIGNING_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+      CNB_API_TOKEN: ${{ secrets.CNB_TOKEN }}
+      CNB_REPO_SLUG: runner_action/wushang-agent
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: windows-amd64
           path: dist/v${{ needs.setup.outputs.version }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-amd64
-          path: dist/v${{ needs.setup.outputs.version }}
+      - name: require secrets
+        shell: pwsh
+        run: |
+          if (-not $env:SIGNING_KEY) { throw 'secret RELEASE_ED25519_KEY is not configured' }
+          if (-not $env:CNB_API_TOKEN) { throw 'secret CNB_TOKEN is not configured' }
       - name: sign release
-        if: env.SIGNING_KEY != ''
         shell: pwsh
         run: |
           $key = Join-Path $env:RUNNER_TEMP 'update-ed25519.pem'
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:SIGNING_KEY.Trim()))
           $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
           if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
-          ./packaging/sign-release.ps1 -Version $env:VERSION -Platforms windows-amd64, linux-amd64 -KeyPath $key -OpenSSL $openssl
-      - name: checksums
-        if: env.SIGNING_KEY == ''
-        shell: pwsh
-        run: |
-          $dir = "dist/v$env:VERSION"
-          $lines = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object {
-            (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
-          }
-          [IO.File]::WriteAllText("$dir\SHA256SUMS", ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+          ./packaging/sign-release.ps1 -Version $env:VERSION -Platforms @('windows-amd64') -KeyPath $key -OpenSSL $openssl
       - name: verify assets
         shell: pwsh
         run: Get-ChildItem "dist/v$env:VERSION" -File | Select-Object Name, Length
-      - name: publish release
+      - name: publish github release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.setup.outputs.version }}
@@ -138,3 +107,13 @@ jobs:
           files: dist/v${{ needs.setup.outputs.version }}/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+      - name: publish cnb release
+        shell: pwsh
+        run: |
+          $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+          if (-not $py) { $py = (Get-Command py -ErrorAction SilentlyContinue).Source }
+          if (-not $py) { throw 'python not found on runner' }
+          $expect = (Get-Content packaging/release-platforms.txt -Raw).Trim()
+          & $py packaging/cnb-release.py --tag "v$env:VERSION" --dir "dist/v$env:VERSION" `
+            --expect $expect --body "Wushang Agent v$env:VERSION"
+          if ($LASTEXITCODE) { throw "cnb-release.py failed with exit code $LASTEXITCODE" }

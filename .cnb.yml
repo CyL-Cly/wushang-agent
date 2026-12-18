@@ -17,6 +17,54 @@
         ls -la dist/
         sha256sum dist/wushang-agent-linux-amd64.tar.gz
 
+# 发布流水线（CNB 侧）：构建 Linux 包 → 签名 → 上传到 CNB Release。
+# Windows 包由 GitHub Actions 构建后调用同一个 packaging/cnb-release.py 上传；
+# 两侧产物齐全（packaging/release-platforms.txt）后，由最后完成的一方把草稿
+# Release 发布为正式版，因此任意一端失败都不会产生"半截" Release。
+#
+# 签名私钥来自密钥仓库 runner_action/key 的 wushang-agent.yml：
+#   RELEASE_ED25519_KEY: <.signature/update-ed25519.pem 的 base64>
+.release-linux: &release-linux
+  name: release-linux
+  runner:
+    tags: cnb:arch:amd64
+    cpus: 16
+  docker:
+    image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env:latest
+  imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml
+  stages:
+    - name: build panel-web
+      script: |
+        set -e
+        cd panel-web
+        npm ci --registry=https://mirrors.cloud.tencent.com/npm/
+        npm run build
+    - name: build linux package
+      script: |
+        set -e
+        JOBS="$(nproc)" sh build.sh
+        version="$(sh packaging/release-version.sh)"
+        mkdir -p "dist/v$version"
+        cp dist/wushang-agent-linux-amd64.tar.gz "dist/v$version/"
+        ls -l "dist/v$version"
+    - name: sign
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
+          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
+          exit 1
+        fi
+        sh packaging/sign-release.sh --version "$version" --platforms linux-amd64
+    - name: publish
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        command -v python3 >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq python3; }
+        python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+          --expect "$(cat packaging/release-platforms.txt)" \
+          --body "Wushang Agent v$version"
+
 # 云原生开发环境：使用已推送到 CNB 制品库的自定义镜像
 # 镜像由 .ide/Dockerfile 构建，预装 cmake/ninja/gcc/protobuf/libwebsockets 等构建依赖
 .wushang-dev: &wushang-dev
@@ -44,6 +92,14 @@ main:
   vscode:
     - *wushang-dev
 
+# v<major>.<minor>.<patch> 标签触发发布；其它标签不触发。
+"v*":
+  tag_push:
+    - *release-linux
+
 $:
   vscode:
     - *wushang-dev
+  # 手动重跑发布（例如补传某一端产物）：POST /-/build/start
+  api_trigger:
+    - *release-linux
