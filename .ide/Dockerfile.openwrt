@@ -111,7 +111,7 @@ ARG PROTOBUF_VERSION=3.21.12
 
 RUN mkdir -p /tmp/pb \
  && wget -q -O /tmp/pb/pb.tar.gz \
-      "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOBUF_VERSION}/protobuf-cpp-${PROTOBUF_VERSION}.tar.gz" \
+      "https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protobuf-cpp-${PROTOBUF_VERSION}.tar.gz" \
  && tar -xf /tmp/pb/pb.tar.gz -C /tmp/pb
 
 RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/host -G Ninja \
