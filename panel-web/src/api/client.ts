@@ -45,6 +45,23 @@ interface RequestOptions {
   silent401?: boolean
 }
 
+async function parseResponse<T>(res: Response, silent401?: boolean): Promise<T> {
+  let payload: { ok?: boolean; data?: T; error?: string } | null = null
+  try {
+    payload = await res.json()
+  } catch {
+    payload = null
+  }
+  if (res.status === 401 && !silent401) {
+    if (unauthorizedHandler) unauthorizedHandler()
+  }
+  if (!res.ok || !payload || payload.ok === false) {
+    const msg = payload && payload.error ? payload.error : `请求失败（HTTP ${res.status}）`
+    throw new ApiError(msg, res.status)
+  }
+  return (payload.data ?? {}) as T
+}
+
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = (opts.method || 'GET').toUpperCase()
   const headers: Record<string, string> = { Accept: 'application/json' }
@@ -64,20 +81,30 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   } catch {
     throw new ApiError('无法连接面板服务，请检查网络或服务状态', 0)
   }
-  let payload: { ok?: boolean; data?: T; error?: string } | null = null
+  return parseResponse<T>(res, opts.silent401)
+}
+
+// Raw-body upload (file manager). The server reads the request body verbatim,
+// so the body must not be wrapped in JSON.
+export async function upload<T>(
+  path: string,
+  query: Record<string, string | number | undefined | null>,
+  body: Blob | ArrayBuffer | string,
+  contentType = 'application/octet-stream',
+): Promise<T> {
+  let res: Response
   try {
-    payload = await res.json()
+    res = await fetch(apiUrl(path, query), {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': contentType, 'X-Wushang': '1' },
+      body,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
   } catch {
-    payload = null
+    throw new ApiError('无法连接面板服务，请检查网络或服务状态', 0)
   }
-  if (res.status === 401 && !opts.silent401) {
-    if (unauthorizedHandler) unauthorizedHandler()
-  }
-  if (!res.ok || !payload || payload.ok === false) {
-    const msg = payload && payload.error ? payload.error : `请求失败（HTTP ${res.status}）`
-    throw new ApiError(msg, res.status)
-  }
-  return (payload.data ?? {}) as T
+  return parseResponse<T>(res)
 }
 
 export function get<T>(path: string, query?: Record<string, string | number | undefined | null>) {
@@ -86,8 +113,8 @@ export function get<T>(path: string, query?: Record<string, string | number | un
 export function post<T>(path: string, body: unknown = {}, query?: Record<string, string | number | undefined | null>) {
   return request<T>(path, { method: 'POST', body, query })
 }
-export function del<T>(path: string, body: unknown = {}) {
-  return request<T>(path, { method: 'DELETE', body })
+export function del<T>(path: string, body: unknown = {}, query?: Record<string, string | number | undefined | null>) {
+  return request<T>(path, { method: 'DELETE', body, query })
 }
 
 export function errorMessage(e: unknown): string {

@@ -1,0 +1,557 @@
+<script setup lang="ts">
+import { computed, h, onMounted, reactive, ref } from 'vue'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDataTable,
+  NDrawer,
+  NDrawerContent,
+  NForm,
+  NFormItem,
+  NInput,
+  NModal,
+  NPopconfirm,
+  NSelect,
+  NSpace,
+  NSwitch,
+  NTag,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+} from 'naive-ui'
+import { RefreshCw, Plus, Upload, RotateCw, ServerCog, History, Trash2, Download, KeyRound, ShieldCheck } from 'lucide-vue-next'
+import { certApi, dnsApi, type Certificate, type DnsAccount, type DnsZone } from '../../api/modules'
+import { apiUrl, errorMessage, formatTime } from '../../api/client'
+import { useAsync } from '../../composables/useAsync'
+
+const message = useMessage()
+const dialog = useDialog()
+
+const accounts = ref<DnsAccount[]>([])
+const zones = ref<DnsZone[]>([])
+const statusFilter = ref<string | null>(null)
+const keyword = ref('')
+const checked = ref<number[]>([])
+const renewal = ref<Record<string, any> | null>(null)
+
+const certs = useAsync(() =>
+  certApi.list({ status: statusFilter.value || undefined, q: keyword.value.trim() || undefined }),
+)
+
+const accountOptions = computed(() => accounts.value.map((a) => ({ label: `${a.name}（${a.provider_name}）`, value: a.id })))
+const zoneOptionsFor = (accountId: number | null) =>
+  zones.value
+    .filter((z) => !z.lost && z.authoritative && (!accountId || z.account_id === accountId))
+    .map((z) => ({ label: z.domain, value: z.domain }))
+
+const statusOptions = [
+  { label: '已签发', value: 'issued' },
+  { label: '签发中', value: 'issuing' },
+  { label: '失败', value: 'failed' },
+  { label: '已过期', value: 'expired' },
+]
+
+// ------------------------- 申请 -------------------------
+
+const issuer = reactive({
+  show: false,
+  busy: false,
+  accountId: null as number | null,
+  domains: [] as string[],
+  email: '',
+  keyType: 'ec-256',
+  staging: false,
+  force: false,
+  applySites: true,
+  result: '',
+})
+
+function openIssue() {
+  issuer.accountId = accounts.value[0]?.id ?? null
+  issuer.domains = []
+  issuer.result = ''
+  issuer.show = true
+}
+
+async function submitIssue() {
+  if (!issuer.accountId) {
+    message.warning('请选择 DNS 账号')
+    return
+  }
+  if (!issuer.domains.length) {
+    message.warning('请选择或填写至少一个域名')
+    return
+  }
+  issuer.busy = true
+  issuer.result = ''
+  try {
+    const r = await certApi.issue({
+      account_id: issuer.accountId,
+      domains: issuer.domains,
+      email: issuer.email,
+      key_type: issuer.keyType,
+      staging: issuer.staging,
+      force: issuer.force,
+      apply_sites: issuer.applySites,
+    })
+    const skipped = r.tasks.filter((t: any) => t.skipped)
+    const created = r.tasks.length - skipped.length
+    issuer.result = `已创建 ${created} 个签发任务` + (skipped.length ? `，${skipped.length} 个域名跳过：${skipped.map((s: any) => s.domain).join('、')}` : '')
+    if (created) message.success('签发任务已创建，可在后台任务中查看进度')
+    issuer.show = created === 0
+    await certs.run()
+  } catch (e) {
+    message.error('申请失败：' + errorMessage(e))
+  } finally {
+    issuer.busy = false
+  }
+}
+
+// ------------------------- 上传 -------------------------
+
+const uploader = reactive({ show: false, busy: false, domain: '', cert: '', key: '', overwrite: false, deploy: true })
+
+async function submitUpload() {
+  uploader.busy = true
+  try {
+    const r = await certApi.upload({
+      domain: uploader.domain,
+      cert: uploader.cert,
+      key: uploader.key,
+      overwrite: uploader.overwrite,
+      deploy: uploader.deploy,
+    })
+    message.success(
+      r.deployed !== undefined
+        ? `证书已上传：匹配站点 ${r.matched} 个，部署 ${r.deployed} 个${r.error ? '（' + r.error + '）' : ''}`
+        : '证书已上传',
+    )
+    uploader.show = false
+    uploader.cert = ''
+    uploader.key = ''
+    await certs.run()
+  } catch (e) {
+    message.error('上传失败：' + errorMessage(e))
+  } finally {
+    uploader.busy = false
+  }
+}
+
+// ------------------------- 版本 / 操作 -------------------------
+
+const versions = reactive({ show: false, cert: null as Certificate | null, rows: [] as any[], loading: false })
+
+async function openVersions(row: Certificate) {
+  versions.show = true
+  versions.cert = row
+  versions.loading = true
+  try {
+    versions.rows = await certApi.versions(row.id)
+  } catch (e) {
+    message.error('获取版本失败：' + errorMessage(e))
+  } finally {
+    versions.loading = false
+  }
+}
+
+async function rollback(version: string) {
+  if (!versions.cert) return
+  try {
+    await certApi.rollback(versions.cert.id, version)
+    message.success(`已回滚到 ${version}，并重新部署到匹配站点`)
+    await openVersions(versions.cert)
+    await certs.run()
+  } catch (e) {
+    message.error('回滚失败：' + errorMessage(e))
+  }
+}
+
+async function deploy(row: Certificate) {
+  try {
+    const r = await certApi.deploy(row.id)
+    if (r.error) message.warning(`匹配 ${r.matched} 个站点，部署 ${r.deployed} 个：${r.error}`)
+    else message.success(`匹配 ${r.matched} 个站点，成功部署 ${r.deployed} 个`)
+    await certs.run()
+  } catch (e) {
+    message.error('部署失败：' + errorMessage(e))
+  }
+}
+
+async function batchDeploy() {
+  if (!checked.value.length) return
+  try {
+    const rows = await certApi.deployBatch(checked.value)
+    const failed = rows.filter((r: any) => r.error)
+    message.success(`批量部署完成：${rows.length} 张证书${failed.length ? `，${failed.length} 张有错误` : ''}`)
+    checked.value = []
+    await certs.run()
+  } catch (e) {
+    message.error('批量部署失败：' + errorMessage(e))
+  }
+}
+
+async function batchRenew() {
+  if (!checked.value.length) return
+  try {
+    await certApi.renew({ ids: checked.value, key_type: 'ec-256' })
+    message.success('已为选中证书创建续期任务')
+    checked.value = []
+  } catch (e) {
+    message.error('续期失败：' + errorMessage(e))
+  }
+}
+
+async function toggleAutoRenew(row: Certificate, value: boolean) {
+  try {
+    await certApi.update(row.id, { auto_renew: value })
+    row.auto_renew = value
+  } catch (e) {
+    message.error('操作失败：' + errorMessage(e))
+    await certs.run()
+  }
+}
+
+function bindPanel(row: Certificate) {
+  dialog.warning({
+    title: '绑定为面板证书',
+    content: `将面板 HTTPS 证书切换为 ${row.domain} 的证书，监听会立即重绑。确认继续？`,
+    positiveText: '绑定',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await certApi.bindPanel(row.id)
+        message.success('面板证书已更新')
+      } catch (e) {
+        message.error('绑定失败：' + errorMessage(e))
+      }
+    },
+  })
+}
+
+async function remove(row: Certificate) {
+  try {
+    await certApi.remove(row.id)
+    message.success('证书已删除')
+    await certs.run()
+  } catch (e) {
+    message.error('删除失败：' + errorMessage(e))
+  }
+}
+
+function download(row: Certificate, type: 'cert' | 'key') {
+  window.open(apiUrl(`/api/certificates/${row.id}/download`, { type: type === 'key' ? 'key' : undefined }), '_blank')
+}
+
+const statusTag = (row: Certificate) => {
+  const map: Record<string, { type: 'success' | 'error' | 'warning' | 'info' | 'default'; label: string }> = {
+    issued: { type: 'success', label: '已签发' },
+    issuing: { type: 'info', label: '签发中' },
+    failed: { type: 'error', label: '失败' },
+    expired: { type: 'warning', label: '已过期' },
+  }
+  const s = map[row.status] || { type: 'default', label: row.status || '未知' }
+  const extra = row.staging ? '（测试环境）' : ''
+  return h(NTag, { size: 'small', bordered: false, type: s.type }, { default: () => s.label + extra })
+}
+
+const columns = computed<DataTableColumns<Certificate>>(() => [
+  { type: 'selection' },
+  {
+    title: '域名',
+    key: 'domain',
+    minWidth: 220,
+    render: (row) =>
+      h('div', null, [
+        h('div', { class: 'cert-domain' }, row.domain),
+        h('div', { class: 'ws-muted cert-sub' }, row.covers),
+      ]),
+  },
+  {
+    title: '服务商 / CA',
+    key: 'provider',
+    minWidth: 190,
+    render: (row) =>
+      h('div', null, [
+        h('div', null, row.account_name ? `${row.provider_name} · ${row.account_name}` : row.provider_name || row.provider),
+        h('div', { class: 'ws-muted cert-sub' }, [row.ca || row.issuer || '-', row.algorithm ? ` · ${row.algorithm}` : ''].join('')),
+      ]),
+  },
+  {
+    title: '到期',
+    key: 'expires',
+    minWidth: 190,
+    render: (row) =>
+      h('div', null, [
+        h('div', null, row.not_after || (row.expires ? formatTime(row.expires) : '-')),
+        row.days_left !== undefined
+          ? h(
+              'div',
+              { class: 'cert-sub', style: { color: row.days_left <= 7 ? '#ef4444' : row.days_left <= 30 ? '#f59e0b' : 'var(--ws-text-2)' } },
+              `剩余 ${row.days_left} 天`,
+            )
+          : null,
+      ]),
+  },
+  { title: '状态', key: 'status', minWidth: 150, render: (row) => statusTag(row) },
+  { title: '已部署', key: 'deployed_sites', width: 90, render: (row) => String(row.deployed_sites ?? 0) },
+  {
+    title: '自动续期',
+    key: 'auto_renew',
+    width: 110,
+    render: (row) =>
+      h(NSwitch, {
+        value: row.auto_renew,
+        size: 'small',
+        disabled: row.provider === 'manual',
+        'onUpdate:value': (v: boolean) => toggleAutoRenew(row, v),
+      }),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 330,
+    render: (row) =>
+      h(NSpace, { size: 4, wrap: false }, {
+        default: () => [
+          h(NButton, { size: 'tiny', secondary: true, onClick: () => deploy(row) }, { icon: () => h(ServerCog, { size: 13 }), default: () => '部署' }),
+          h(NButton, { size: 'tiny', quaternary: true, onClick: () => openVersions(row) }, { icon: () => h(History, { size: 13 }), default: () => '版本' }),
+          h(NButton, { size: 'tiny', quaternary: true, onClick: () => download(row, 'cert') }, { icon: () => h(Download, { size: 13 }), default: () => '证书' }),
+          h(NButton, { size: 'tiny', quaternary: true, onClick: () => download(row, 'key') }, { icon: () => h(KeyRound, { size: 13 }), default: () => '私钥' }),
+          h(NButton, { size: 'tiny', quaternary: true, onClick: () => bindPanel(row) }, { icon: () => h(ShieldCheck, { size: 13 }), default: () => '面板' }),
+          h(
+            NPopconfirm,
+            { onPositiveClick: () => remove(row) },
+            {
+              trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
+              default: () => `删除 ${row.domain} 的证书及全部版本，已部署站点将保留现有证书文件。确认删除？`,
+            },
+          ),
+        ],
+      }),
+  },
+])
+
+async function loadMeta() {
+  try {
+    const [acc, zn, ren] = await Promise.all([dnsApi.accounts(), dnsApi.zones(), certApi.renewal()])
+    accounts.value = acc
+    zones.value = zn
+    renewal.value = ren
+  } catch (e) {
+    message.error('加载基础数据失败：' + errorMessage(e))
+  }
+}
+
+onMounted(async () => {
+  await loadMeta()
+  await certs.run()
+})
+</script>
+
+<template>
+  <div class="ws-page">
+    <div class="ws-page-head">
+      <div>
+        <h1 class="ws-page-title">证书列表</h1>
+        <div class="ws-muted head-sub">
+          每张证书覆盖「主域名 + 泛域名」；添加 DNS 账号后会自动为缺失证书的域名创建签发任务，续期由面板统一调度。
+        </div>
+      </div>
+      <n-space>
+        <n-button secondary @click="certs.run()">
+          <template #icon><RefreshCw :size="15" /></template>
+          刷新
+        </n-button>
+        <n-button secondary :disabled="!checked.length" @click="batchRenew">
+          <template #icon><RotateCw :size="15" /></template>
+          续期选中（{{ checked.length }}）
+        </n-button>
+        <n-button secondary :disabled="!checked.length" @click="batchDeploy">
+          <template #icon><ServerCog :size="15" /></template>
+          部署选中
+        </n-button>
+        <n-button secondary @click="uploader.show = true">
+          <template #icon><Upload :size="15" /></template>
+          上传证书
+        </n-button>
+        <n-button type="primary" :disabled="!accounts.length" @click="openIssue">
+          <template #icon><Plus :size="15" /></template>
+          申请证书
+        </n-button>
+      </n-space>
+    </div>
+
+    <n-alert v-if="!accounts.length" type="info" :show-icon="true" style="margin-bottom: 12px">
+      还没有 DNS 账号。先在「域名 → DNS 账号」添加账号，面板会自动同步域名并为缺失证书的域名创建签发任务。
+    </n-alert>
+    <n-alert v-if="certs.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ certs.error.value }}</n-alert>
+
+    <n-card v-if="renewal" :bordered="true" size="small" style="margin-bottom: 12px">
+      <div class="renew-bar">
+        <span>acme.sh：{{ renewal.acme_installed ? `已安装（固定版本 ${renewal.acme_version}）` : `未安装（首次签发时自动安装 ${renewal.acme_version}）` }}</span>
+        <span>兜底续期：{{ renewal.timer_installed ? 'systemd timer 已启用' : renewal.cron_installed ? 'cron 已启用' : '未启用（面板内置调度仍会每日检查）' }}</span>
+        <n-button v-if="!renewal.timer_installed && !renewal.cron_installed" size="tiny" secondary @click="certApi.installRenewal().then(() => loadMeta())">
+          安装兜底定时器
+        </n-button>
+      </div>
+    </n-card>
+
+    <n-card :bordered="true" content-style="padding: 12px">
+      <div class="toolbar">
+        <n-space>
+          <n-select v-model:value="statusFilter" :options="statusOptions" placeholder="状态" clearable style="width: 140px" @update:value="certs.run()" />
+          <n-input v-model:value="keyword" placeholder="搜索域名" clearable style="width: 220px" @keyup.enter="certs.run()" />
+          <n-button quaternary @click="certs.run()">查询</n-button>
+        </n-space>
+      </div>
+      <n-data-table
+        v-model:checked-row-keys="checked"
+        :columns="columns"
+        :data="certs.data.value || []"
+        :loading="certs.loading.value"
+        :row-key="(r: Certificate) => r.id"
+        size="small"
+        style="margin-top: 12px; min-height: 240px"
+      />
+    </n-card>
+
+    <!-- 申请证书 -->
+    <n-modal v-model:show="issuer.show" preset="card" title="申请证书（DNS-01）" style="width: min(560px, 94vw)">
+      <n-form label-placement="top">
+        <n-form-item label="DNS 账号">
+          <n-select v-model:value="issuer.accountId" :options="accountOptions" />
+        </n-form-item>
+        <n-form-item label="域名（每个域名签发 主域名 + 泛域名 证书）">
+          <n-select
+            v-model:value="issuer.domains"
+            multiple
+            filterable
+            tag
+            :options="zoneOptionsFor(issuer.accountId)"
+            placeholder="选择已同步域名，或直接输入域名"
+          />
+        </n-form-item>
+        <n-form-item label="ACME 联系邮箱（可选）">
+          <n-input v-model:value="issuer.email" placeholder="留空使用账号默认设置" />
+        </n-form-item>
+        <n-form-item label="密钥类型">
+          <n-select
+            v-model:value="issuer.keyType"
+            :options="[
+              { label: 'ECC P-256（推荐）', value: 'ec-256' },
+              { label: 'RSA 2048', value: 'rsa2048' },
+              { label: 'RSA 4096', value: 'rsa4096' },
+            ]"
+          />
+        </n-form-item>
+        <n-form-item label="使用 Let's Encrypt 测试环境">
+          <n-switch v-model:value="issuer.staging" />
+        </n-form-item>
+        <n-form-item label="强制重新签发（已有有效证书时也签发）">
+          <n-switch v-model:value="issuer.force" />
+        </n-form-item>
+        <n-form-item label="签发后自动部署到匹配站点">
+          <n-switch v-model:value="issuer.applySites" />
+        </n-form-item>
+      </n-form>
+      <n-alert v-if="issuer.result" type="info" :show-icon="true">{{ issuer.result }}</n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button quaternary @click="issuer.show = false">取消</n-button>
+          <n-button type="primary" :loading="issuer.busy" @click="submitIssue">开始申请</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 上传证书 -->
+    <n-modal v-model:show="uploader.show" preset="card" title="手动上传 PEM 证书" style="width: min(620px, 94vw)">
+      <n-form label-placement="top">
+        <n-form-item label="主域名">
+          <n-input v-model:value="uploader.domain" placeholder="例如 example.com（证书必须覆盖该域名）" />
+        </n-form-item>
+        <n-form-item label="证书（fullchain.pem）">
+          <n-input v-model:value="uploader.cert" type="textarea" :rows="6" placeholder="-----BEGIN CERTIFICATE-----" />
+        </n-form-item>
+        <n-form-item label="私钥（privkey.pem）">
+          <n-input v-model:value="uploader.key" type="textarea" :rows="6" placeholder="-----BEGIN PRIVATE KEY-----" />
+        </n-form-item>
+        <n-form-item label="覆盖已有的自动管理证书">
+          <n-switch v-model:value="uploader.overwrite" />
+        </n-form-item>
+        <n-form-item label="上传后部署到匹配站点">
+          <n-switch v-model:value="uploader.deploy" />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button quaternary @click="uploader.show = false">取消</n-button>
+          <n-button type="primary" :loading="uploader.busy" @click="submitUpload">上传</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 版本 -->
+    <n-drawer v-model:show="versions.show" placement="right" :width="520">
+      <n-drawer-content :title="`证书版本 · ${versions.cert?.domain || ''}`" :native-scrollbar="false">
+        <n-alert v-if="versions.cert" type="info" :show-icon="true" style="margin-bottom: 12px">
+          <div>下次续期：{{ versions.cert.next_renew ? formatTime(versions.cert.next_renew) : '未安排' }}</div>
+          <div>上次续期：{{ versions.cert.last_renew ? formatTime(versions.cert.last_renew) : '-' }} {{ versions.cert.last_renew_result || '' }}</div>
+          <div v-if="versions.cert.message">失败原因：{{ versions.cert.message }}</div>
+        </n-alert>
+        <div v-for="v in versions.rows" :key="v.version" class="ver-item">
+          <div class="ver-head">
+            <span class="ws-mono">{{ v.version }}</span>
+            <n-tag v-if="v.active" size="small" type="success" :bordered="false">当前版本</n-tag>
+            <span class="ws-muted">{{ v.created ? formatTime(v.created) : '' }}</span>
+          </div>
+          <div class="ws-muted ver-sub">到期：{{ v.expires ? formatTime(v.expires) : '-' }}</div>
+          <div class="ws-muted ver-sub ws-mono">{{ v.fingerprint || '' }}</div>
+          <n-button v-if="!v.active" size="tiny" secondary style="margin-top: 6px" @click="rollback(v.version)">回滚到此版本</n-button>
+        </div>
+      </n-drawer-content>
+    </n-drawer>
+  </div>
+</template>
+
+<style scoped>
+.head-sub {
+  font-size: 13px;
+  margin-top: 4px;
+  max-width: 900px;
+}
+.cert-domain {
+  font-weight: 500;
+}
+.cert-sub {
+  font-size: 12px;
+}
+.renew-bar {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ws-text-2);
+}
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ver-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--ws-border);
+}
+.ver-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ver-sub {
+  font-size: 12px;
+  margin-top: 2px;
+  word-break: break-all;
+}
+</style>

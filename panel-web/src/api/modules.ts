@@ -1,0 +1,472 @@
+// Typed wrappers for the panel HTTP API. Response shapes mirror the C++
+// handlers in src/panel/api_*.cpp; unknown extra fields stay accessible through
+// the row index signature so new backend fields never break the frontend.
+import { get, post, del, upload, apiUrl } from './client'
+
+export type Row = Record<string, any>
+
+// ------------------------- DNS -------------------------
+
+export interface DnsProviderField {
+  key: string
+  label: string
+  hint: string
+  secret: boolean
+  required: boolean
+}
+
+export interface DnsProvider {
+  type: string
+  name: string
+  plugin: string
+  can_list: boolean
+  fields: DnsProviderField[]
+}
+
+export interface DnsAccount extends Row {
+  id: number
+  name: string
+  type: string
+  provider_name: string
+  remark: string
+  created: number
+  status: string
+  last_sync: number
+  last_error: string
+  can_list: boolean
+  credentials: Record<string, string>
+}
+
+export interface DnsZone extends Row {
+  id: number
+  account_id: number
+  account_name: string
+  domain: string
+  zone_id: string
+  provider: string
+  status: string
+  authoritative: boolean
+  auto_issue: boolean
+  lost: boolean
+  synced_at: number
+  record_count: number
+  name_servers: string[]
+  cert_status: string
+  cert_expires: number
+}
+
+export interface DnsRecord extends Row {
+  record_id: string
+  type: string
+  name: string
+  value: string
+  ttl: number
+  priority: number
+  line: string
+  weight: number
+  proxied: number
+  values: string[]
+}
+
+export interface DdnsRule extends Row {
+  id: number
+  zone_id: number
+  account_id: number
+  domain: string
+  record_id: string
+  name: string
+  type: string
+  source: string
+  iface: string
+  interval: number
+  enabled: boolean
+  last_ip: string
+  last_run: number
+  last_change: number
+  last_result: string
+  last_ok: boolean
+}
+
+export interface FailoverRule extends Row {
+  id: number
+  zone_id: number
+  account_id: number
+  domain: string
+  record_id: string
+  name: string
+  type: string
+  primary_ip: string
+  backups: string[]
+  proto: string
+  port: number
+  path: string
+  check_host: string
+  expect_status: string
+  expect_body: string
+  interval: number
+  timeout: number
+  fail_threshold: number
+  recover_threshold: number
+  cooldown: number
+  auto_failback: boolean
+  mode: string
+  enabled: boolean
+  active_ip: string
+  state: string
+  fail_count: number
+  ok_count: number
+  last_check: number
+  last_latency: number
+  last_error: string
+  last_switch: number
+}
+
+export interface HealthCheck extends Row {
+  id: number
+  rule_id: number
+  t: number
+  target_ip: string
+  ok: boolean
+  latency_ms: number
+  status_code: number
+  error: string
+}
+
+export const dnsApi = {
+  providers: () => get<DnsProvider[]>('/api/dns/providers'),
+  accounts: () => get<DnsAccount[]>('/api/dns/accounts'),
+  addAccount: (body: Row) => post<DnsAccount>('/api/dns/accounts', body),
+  updateAccount: (id: number | string, body: Row) => post<DnsAccount>(`/api/dns/accounts/${id}`, body),
+  testAccount: (body: Row) =>
+    post<{ ok: boolean; can_list: boolean; count: number; domains?: string[]; message?: string }>(
+      '/api/dns/accounts/test',
+      body,
+    ),
+  syncAccount: (id: number | string) => post<Row>(`/api/dns/accounts/${id}/sync`),
+  deleteAccount: (id: number | string, force = false) =>
+    del<Row>(`/api/dns/accounts/${id}`, {}, force ? { force: 1 } : undefined),
+  zones: (accountId?: number | string) => get<DnsZone[]>('/api/dns/zones', { account_id: accountId }),
+  updateZone: (id: number | string, body: Row) => post<Row>(`/api/dns/zones/${id}`, body),
+
+  records: (zoneId: number | string, query: Row = {}) =>
+    get<{ zone: Row; records: DnsRecord[] }>('/api/dns/records', { zone_id: zoneId, ...query }),
+  syncRecords: (zoneId: number | string) => post<{ zone: Row; records: DnsRecord[]; count: number }>('/api/dns/records/sync', { zone_id: zoneId }),
+  addRecord: (body: Row) => post<{ record: DnsRecord; conflicts: Array<{ kind: string; detail: string }> }>('/api/dns/records', body),
+  updateRecord: (id: string, body: Row) =>
+    post<{ record: DnsRecord; conflicts: Array<{ kind: string; detail: string }> }>(`/api/dns/records/${encodeURIComponent(id)}`, body),
+  deleteRecord: (zoneId: number | string, id: string, value = '') =>
+    del<Row>(`/api/dns/records/${encodeURIComponent(id)}`, {}, { zone_id: zoneId, value }),
+  batchRecords: (body: Row) => post<{ results: Row[]; ok: number; failed: number; dry_run: boolean }>('/api/dns/records/batch', body),
+  importRecords: (body: Row) => post<{ results: Row[]; ok: number; failed: number; dry_run: boolean }>('/api/dns/records/import', body),
+  exportRecords: (zoneId: number | string, refresh = false) =>
+    get<{ domain: string; provider: string; exported_at: number; records: DnsRecord[] }>('/api/dns/records/export', {
+      zone_id: zoneId,
+      refresh: refresh ? 1 : undefined,
+    }),
+  recordHistory: (zoneId: number | string, limit = 200) =>
+    get<Row[]>('/api/dns/records/history', { zone_id: zoneId, limit }),
+  checkResolve: (domain: string, type = 'A') =>
+    post<{ domain: string; type: string; ok: boolean; values: string[]; error?: string }>('/api/dns/records/check', { domain, type }),
+  replaceIp: (body: Row) => post<{ matched: number; changed: number; dry_run: boolean; errors: string[] }>('/api/dns/records/replace-ip', body),
+
+  ddns: (zoneId?: number | string) => get<{ rules: DdnsRule[]; note: string }>('/api/dns/ddns', { zone_id: zoneId }),
+  createDdns: (body: Row) => post<DdnsRule>('/api/dns/ddns', body),
+  updateDdns: (id: number | string, body: Row) => post<DdnsRule>(`/api/dns/ddns/${id}`, body),
+  deleteDdns: (id: number | string) => del<Row>(`/api/dns/ddns/${id}`),
+  runDdns: (id: number | string) =>
+    post<{ ok: boolean; changed: boolean; skipped: boolean; verified: boolean; ip: string; message: string; rule: DdnsRule }>(
+      `/api/dns/ddns/${id}/run`,
+    ),
+  ddnsHistory: (id: number | string, limit = 100) => get<{ history: Row[] }>(`/api/dns/ddns/${id}/history`, { limit }),
+
+  failover: (zoneId?: number | string) => get<{ rules: FailoverRule[]; note: string }>('/api/dns/failover', { zone_id: zoneId }),
+  createFailover: (body: Row) => post<FailoverRule>('/api/dns/failover', body),
+  updateFailover: (id: number | string, body: Row) => post<FailoverRule>(`/api/dns/failover/${id}`, body),
+  deleteFailover: (id: number | string) => del<Row>(`/api/dns/failover/${id}`),
+  switchFailover: (id: number | string, ip: string) => post<{ ok: boolean; rule: FailoverRule }>(`/api/dns/failover/${id}/switch`, { ip }),
+  checkFailover: (id: number | string) =>
+    post<{ ok: boolean; switched: boolean; event: string; message: string; status_code: number; latency_ms: number; rule: FailoverRule }>(
+      `/api/dns/failover/${id}/check`,
+    ),
+  failoverHistory: (id: number | string, limit = 100) =>
+    get<{ history: Row[]; checks: Row[] }>(`/api/dns/failover/${id}/history`, { limit }),
+  health: (ruleId?: number | string, limit = 100) => get<{ checks: HealthCheck[] }>('/api/dns/health', { rule_id: ruleId, limit }),
+}
+
+// ------------------------- certificates -------------------------
+
+export interface Certificate extends Row {
+  id: number
+  domain: string
+  covers: string
+  account_id: number
+  account_name: string
+  provider: string
+  provider_name: string
+  status: string
+  message: string
+  staging: boolean
+  auto_renew: boolean
+  last_renew: number
+  last_renew_result: string
+  next_renew: number
+  expires: number
+  days_left?: number
+  not_after?: string
+  not_before?: string
+  san: string
+  issuer: string
+  ca: string
+  fingerprint: string
+  algorithm: string
+  version?: string
+  deployed_sites: number
+}
+
+export const certApi = {
+  list: (query: Row = {}) => get<Certificate[]>('/api/certificates', query),
+  issue: (body: Row) => post<{ tasks: Row[] }>('/api/certificates/issue', body),
+  renew: (body: Row) => post<Row>('/api/certificates/renew', body),
+  upload: (body: Row) => post<{ cert: Certificate; matched?: number; deployed?: number; skipped_locked?: number; error?: string }>('/api/certificates/upload', body),
+  update: (id: number | string, body: Row) => post<Certificate>(`/api/certificates/${id}`, body),
+  deploy: (id: number | string, body: Row = {}) =>
+    post<{ matched: number; deployed: number; skipped_locked: number; error: string }>(`/api/certificates/${id}/deploy`, body),
+  // Batch deployment goes through the same route with an `ids` array; the id in
+  // the path is only used for routing and must be one of the batch members.
+  deployBatch: (ids: Array<number | string>) =>
+    ids.length ? post<Row[]>(`/api/certificates/${ids[0]}/deploy`, { ids }) : Promise.resolve([] as Row[]),
+  versions: (id: number | string) => get<Row[]>(`/api/certificates/${id}/versions`),
+  rollback: (id: number | string, version: string) => post<Row>(`/api/certificates/${id}/rollback`, { version }),
+  bindPanel: (id: number | string) => post<{ domain: string; rebound: boolean }>(`/api/certificates/${id}/panel`),
+  remove: (id: number | string) => del<Row>(`/api/dns/certs/${id}`),
+  renewal: () => get<Row>('/api/dns/renewal'),
+  installRenewal: (body: Row = {}) => post<Row>('/api/dns/renewal', body),
+}
+
+// ------------------------- sites & web server -------------------------
+
+export interface Site extends Row {
+  id: number
+  name: string
+  type: string
+  domains: string[]
+  root: string
+  proxy_target: string
+  proxy_opts: Row
+  rewrite: Row[]
+  ssl: boolean
+  ssl_mode: string
+  force_https: boolean
+  rewrite_rules: string
+  waf: boolean
+  remark: string
+  enabled: boolean
+  custom_config: boolean
+  created: number
+  access_log: string
+  error_log: string
+  config_exists?: boolean
+}
+
+export const siteApi = {
+  list: () => get<Site[]>('/api/sites'),
+  create: (body: Row) => post<Site>('/api/sites', body),
+  detail: (id: number | string) => get<Site>(`/api/sites/${id}`),
+  update: (id: number | string, body: Row) => post<Site>(`/api/sites/${id}`, body),
+  action: (id: number | string, action: string) => post<Row>(`/api/sites/${id}/action`, { action }),
+  config: (id: number | string) => get<{ path: string; content: string; custom: boolean }>(`/api/sites/${id}/config`),
+  saveConfig: (id: number | string, body: Row) => post<Row>(`/api/sites/${id}/config`, body),
+  logs: (id: number | string, type: 'access' | 'error' = 'access', lines = 200) =>
+    get<{ lines: string[]; path: string }>(`/api/sites/${id}/logs`, { type, lines }),
+  stats: (id: number | string) => get<Row>(`/api/sites/${id}/stats`),
+  ssl: (id: number | string) => get<Row>(`/api/sites/${id}/ssl`),
+  setSsl: (id: number | string, body: Row) => post<Site>(`/api/sites/${id}/ssl`, body),
+
+  webInfo: () => get<Row>('/api/webserver'),
+  webAction: (action: string) => post<{ output: string; running?: boolean }>('/api/webserver/action', { action }),
+  webConfig: () => get<{ path: string; content: string }>('/api/webserver/config'),
+  saveWebConfig: (content: string) => post<{ output: string }>('/api/webserver/config', { content }),
+}
+
+// ------------------------- files -------------------------
+
+export interface FileEntry extends Row {
+  name: string
+  path: string
+  is_dir: boolean
+  is_link: boolean
+  size: number
+  mode: number
+  perm: string
+  mtime: number
+  owner: string
+  group: string
+  uid: number
+  gid: number
+}
+
+export const fileApi = {
+  list: (path: string) => get<{ path: string; parent: string; entries: FileEntry[]; usage: Row }>('/api/files', { path }),
+  read: (path: string) => get<{ path: string; content: string; size: number; perm: string }>('/api/files/read', { path }),
+  write: (path: string, content: string) => post<Row>('/api/files/write', { path, content }),
+  create: (path: string, type: 'file' | 'dir') => post<Row>('/api/files/create', { path, type }),
+  rename: (path: string, name: string) => post<Row>('/api/files/rename', { path, name }),
+  remove: (paths: string[], permanent = false) => post<{ trashed: string[] }>('/api/files/delete', { paths, permanent }),
+  copy: (target: string, paths: string[]) => post<{ done: string[] }>('/api/files/copy', { target, paths }),
+  move: (target: string, paths: string[]) => post<{ done: string[] }>('/api/files/move', { target, paths }),
+  chmod: (path: string, mode: string) => post<Row>('/api/files/chmod', { path, mode }),
+  compress: (paths: string[], format: 'zip' | 'tar.gz' = 'zip', target = '') =>
+    post<{ target: string }>('/api/files/compress', { paths, format, target }),
+  decompress: (path: string, target = '') => post<{ target: string }>('/api/files/decompress', { path, target }),
+  upload: (dir: string, file: File, overwrite = false) =>
+    upload<{ path: string; size: number }>(
+      '/api/files/upload',
+      { path: dir, name: file.name, overwrite: overwrite ? 1 : undefined },
+      file,
+      file.type || 'application/octet-stream',
+    ),
+  downloadUrl: (path: string) => apiUrl('/api/files/download', { path }),
+  search: (path: string, q: string) => get<{ items: FileEntry[] }>('/api/files/search', { path, q }),
+  trash: () => get<Row[]>('/api/files/trash'),
+  restore: (ids: string[]) => post<{ restored: string[] }>('/api/files/trash/restore', { ids }),
+  emptyTrash: () => post<Row>('/api/files/trash/empty'),
+  deleteTrash: (id: string) => del<Row>(`/api/files/trash/${id}`),
+}
+
+// ------------------------- cron -------------------------
+
+export interface CronJob extends Row {
+  id: number
+  name: string
+  expr: string
+  command: string
+  enabled: boolean
+  remark: string
+  last_run: number
+  last_status: string
+  created: number
+}
+
+export const cronApi = {
+  list: () => get<CronJob[]>('/api/cron'),
+  create: (body: Row) => post<Row>('/api/cron', body),
+  update: (id: number | string, body: Row) => post<Row>(`/api/cron/${id}`, body),
+  remove: (id: number | string) => del<Row>(`/api/cron/${id}`),
+  toggle: (id: number | string) => post<{ enabled: boolean }>(`/api/cron/${id}/toggle`),
+  run: (id: number | string) => post<Row>(`/api/cron/${id}/run`),
+  logs: (id: number | string) => get<string[]>(`/api/cron/${id}/logs`),
+}
+
+// ------------------------- docker -------------------------
+
+export const dockerApi = {
+  overview: () => get<Row>('/api/docker'),
+  containers: () => get<Row[]>('/api/docker/containers'),
+  createContainer: (body: Row) => post<{ output: string }>('/api/docker/containers/create', body),
+  containerAction: (id: string, action: string) => post<{ output: string }>(`/api/docker/containers/${id}/action`, { action }),
+  containerLogs: (id: string, lines = 300) => get<{ output: string }>(`/api/docker/containers/${id}/logs`, { lines }),
+  inspect: (id: string) => get<Row>(`/api/docker/containers/${id}/inspect`),
+  stats: () => get<Row[]>('/api/docker/stats'),
+  images: () => get<Row[]>('/api/docker/images'),
+  pull: (image: string) => post<Row>('/api/docker/images/pull', { image }),
+  removeImage: (id: string, force = false) => post<{ output: string }>('/api/docker/images/remove', { id, force }),
+  networks: () => get<Row[]>('/api/docker/networks'),
+  volumes: () => get<Row[]>('/api/docker/volumes'),
+  compose: () => get<Row[]>('/api/docker/compose'),
+  composeAction: (name: string, action: string, content?: string) =>
+    post<{ output?: string; saved?: boolean; removed?: boolean }>(`/api/docker/compose/${encodeURIComponent(name)}/action`, {
+      action,
+      ...(content !== undefined ? { content } : {}),
+    }),
+}
+
+// ------------------------- security / WAF -------------------------
+
+export const securityApi = {
+  overview: () => get<Row>('/api/security/overview'),
+  scan: () => post<{ time: number; items: Row[]; high: number; medium: number }>('/api/security/scan'),
+  firewall: () => get<Row>('/api/security/firewall'),
+  addRule: (body: Row) => post<Row>('/api/security/firewall/rule', body),
+  deleteRule: (num: number | string) => post<Row>('/api/security/firewall/delete', { num }),
+  toggleFirewall: (enable: boolean) => post<Row>('/api/security/firewall/toggle', { enable }),
+  defaultPolicy: (policy: string) => post<Row>('/api/security/firewall/default', { policy }),
+  ssh: () => get<Row>('/api/security/ssh'),
+  saveSsh: (body: Row) => post<{ output: string; reloaded: boolean }>('/api/security/ssh', body),
+  sshLogins: () => get<{ logins: string[]; failed: string[] }>('/api/security/ssh-logins'),
+  fail2ban: () => get<Row>('/api/security/fail2ban'),
+  fail2banAction: (jail: string, ip: string, action: 'ban' | 'unban') =>
+    post<{ output: string }>('/api/security/fail2ban/action', { jail, ip, action }),
+}
+
+export const wafApi = {
+  get: () => get<Row>('/api/waf'),
+  save: (body: Row) => post<{ saved: boolean }>('/api/waf/settings', body),
+  addIp: (ip: string, mode: 'block' | 'allow', remark = '') => post<Row>('/api/waf/ips', { ip, mode, remark }),
+  removeIp: (id: number | string) => del<Row>(`/api/waf/ips/${id}`),
+  logs: (lines = 200) => get<Row[]>('/api/waf/logs', { lines }),
+  clearLogs: () => post<Row>('/api/waf/logs/clear'),
+}
+
+// ------------------------- monitor / logs / backup -------------------------
+
+export const monitorApi = {
+  history: (query: Row = {}) => get<Row[]>('/api/monitor/history', query),
+  processes: () => get<{ items: Row[] }>('/api/monitor/processes'),
+  kill: (pid: number, signal = 15) => post<Row>('/api/monitor/kill', { pid, signal }),
+  network: () => get<Row>('/api/monitor/network'),
+}
+
+export const logApi = {
+  list: () => get<Array<{ name: string; files: Array<{ name: string; path: string; size: number; mtime: number }> }>>('/api/logs'),
+  tail: (path: string, lines = 300, grep = '') => get<{ path: string; size: number; lines: string[] }>('/api/logs/tail', { path, lines, grep }),
+  clear: (path: string) => post<Row>('/api/logs/clear', { path }),
+  dmesg: () => get<Row>('/api/logs/dmesg'),
+}
+
+export const backupApi = {
+  list: () => get<Row[]>('/api/backup'),
+  create: () => post<{ name: string; size: number }>('/api/backup'),
+  downloadUrl: (name: string) => apiUrl('/api/backup/download', { name }),
+  remove: (name: string) => post<Row>('/api/backup/delete', { name }),
+  restore: (name: string) => post<{ restart: boolean }>('/api/backup/restore', { name }),
+}
+
+// ------------------------- software / services -------------------------
+
+export const softwareApi = {
+  list: () => get<Row>('/api/software'),
+  versions: (type: string) => get<Row>('/api/software/versions', { type }),
+  install: (body: Row) => post<Row>('/api/software/install', body),
+  action: (id: string, action: string) => post<{ output: string; ok: boolean }>('/api/software/action', { id, action }),
+  uninstall: (body: Row) => post<Row>('/api/software/uninstall', body),
+  setWebServer: (id: string) => post<{ webserver: string }>('/api/software/webserver', { id }),
+}
+
+export const serviceApi = {
+  list: () => get<Row[]>('/api/services'),
+  action: (unit: string, action: string) => post<{ output: string; ok: boolean }>('/api/services/action', { unit, action }),
+  logs: (unit: string) => get<{ output: string }>('/api/services/logs', { unit }),
+}
+
+// ------------------------- accounts / settings -------------------------
+
+export const accountApi = {
+  users: () => get<Row[]>('/api/users'),
+  createUser: (username: string, password: string, role: string) => post<Row>('/api/users', { username, password, role }),
+  updateUser: (id: number | string, body: Row) => post<Row>(`/api/users/${id}`, body),
+  deleteUser: (id: number | string) => del<Row>(`/api/users/${id}`),
+  resetPassword: (id: number | string, password: string) => post<Row>(`/api/users/${id}/password`, { password }),
+  changePassword: (oldPw: string, newPw: string) => post<Row>('/api/auth/password', { old: oldPw, new: newPw }),
+  sessions: () => get<Row[]>('/api/sessions'),
+  revokeSession: (id: number | string) => del<Row>(`/api/sessions/${id}`),
+  revokeOthers: () => post<Row>('/api/sessions/revoke-others'),
+  loginEvents: (limit = 200) => get<Row[]>('/api/sessions/login-events', { limit }),
+  unban: (ip: string) => post<Row>('/api/access/unban', { ip }),
+  entry: () => get<{ entry: string; changed: number }>('/api/access/entry'),
+  setEntry: (body: { entry?: string; reset?: boolean }) => post<{ entry: string }>('/api/access/entry', body),
+}
+
+export const settingsApi = {
+  get: () => get<Row>('/api/settings'),
+  save: (body: Row) => post<Row>('/api/settings', body),
+}

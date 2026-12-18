@@ -10,8 +10,51 @@ export interface MenuItem {
 // 菜单仅包含已经具备真实后端能力的页面，新增模块在对应阶段接入。
 export const menuItems: MenuItem[] = [
   { key: 'dashboard', label: '首页', path: '/', icon: 'dashboard', keywords: 'home overview 概览 监控' },
+  {
+    key: 'sites',
+    label: '网站',
+    icon: 'site',
+    keywords: 'site website 网站 建站',
+    children: [
+      { key: 'site-list', label: '全部网站', path: '/sites', keywords: '静态 反向代理 域名绑定' },
+      { key: 'webserver', label: 'Web 服务器', path: '/sites/webserver', keywords: 'nginx openresty 主配置 重载' },
+    ],
+  },
+  {
+    key: 'domains',
+    label: '域名',
+    icon: 'globe',
+    keywords: 'domain dns 域名 解析',
+    children: [
+      { key: 'zones', label: '域名列表', path: '/domains/zones', keywords: 'zone 托管域名' },
+      { key: 'accounts', label: 'DNS 账号', path: '/domains/accounts', keywords: 'account token 密钥 cloudflare 阿里云 腾讯云 华为云' },
+      { key: 'records', label: 'DNS 解析', path: '/domains/records', keywords: 'record A CNAME TXT 解析记录' },
+      { key: 'ddns', label: 'DDNS', path: '/domains/ddns', keywords: 'dynamic ip 动态解析' },
+      { key: 'health', label: '解析监控', path: '/domains/health', keywords: 'health check 健康检查' },
+      { key: 'failover', label: '故障切换', path: '/domains/failover', keywords: 'failover 主备 切换' },
+    ],
+  },
+  {
+    key: 'ssl',
+    label: 'SSL 证书',
+    icon: 'cert',
+    keywords: 'ssl tls certificate 证书 https',
+    children: [{ key: 'certificates', label: '证书列表', path: '/ssl/certificates', keywords: 'acme letsencrypt 续期 部署' }],
+  },
+  { key: 'files', label: '文件', path: '/files', icon: 'files', keywords: 'file 文件管理 上传 下载 编辑 压缩' },
+  { key: 'docker', label: 'Docker', path: '/docker', icon: 'docker', keywords: 'container 容器 镜像 compose 卷 网络' },
+  { key: 'monitor', label: '监控', path: '/monitor', icon: 'monitor', keywords: 'cpu 内存 网络 磁盘 进程 历史' },
+  { key: 'security', label: '安全', path: '/security', icon: 'security', keywords: 'firewall 防火墙 ssh fail2ban 扫描' },
+  { key: 'waf', label: 'WAF', path: '/waf', icon: 'waf', keywords: 'waf 防护 拦截 cc 规则' },
+  { key: 'logs', label: '日志', path: '/logs', icon: 'logs', keywords: 'log 日志 访问 错误 审计' },
   { key: 'terminal', label: '终端', path: '/terminal', icon: 'terminal', keywords: 'shell ssh 命令行' },
+  { key: 'cron', label: '计划任务', path: '/cron', icon: 'cron', keywords: 'cron 定时 计划任务 脚本' },
+  { key: 'backup', label: '备份恢复', path: '/backup', icon: 'backup', keywords: 'backup 备份 恢复 下载' },
+  { key: 'software', label: '软件商店', path: '/software', icon: 'software', keywords: 'software 安装 升级 nginx openresty redis node docker' },
+  { key: 'services', label: '系统服务', path: '/services', icon: 'services', keywords: 'systemd 服务 启动 停止 自启' },
+  { key: 'accounts', label: '账号管理', path: '/accounts', icon: 'accounts', keywords: 'user 账号 会话 登录 密码' },
   { key: 'tasks', label: '后台任务', path: '/tasks', icon: 'tasks', keywords: 'task 队列 进度' },
+  { key: 'settings', label: '设置', path: '/settings', icon: 'settings', keywords: 'setting 设置 端口 https 入口 邮件' },
 ]
 
 export interface SearchEntry {

@@ -6,10 +6,11 @@
 
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
-- 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）
-- 当前阶段：**P6（后端）完成，下一步 P2 前端重构 / P7 Nginx、OpenResty 与网站管理**
+- 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）、`checkpoint/before-p2-continue`（P2 脚手架与资源内嵌 WIP）
+- 当前阶段：**P2 前端重构完成（Vue 3 全模块页面已内嵌并可访问），下一步 P7 Nginx、OpenResty 与网站管理**
 - 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
 - P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环、已安装 Web 服务器下的真实站点部署，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。
+- P2 已知限制：新增页面只完成了类型检查、构建、内嵌与资源可访问性验证，**浏览器端到端回归（登录、建站、证书、文件、终端、Docker、软件安装、备份恢复、设置、深色模式、移动端布局）尚未执行**；安全/WAF/软件商店等写入类接口此前仅按处理器源码对接，未做端到端写入测试。
 
 
 ## 2. 环境与构建
@@ -72,8 +73,11 @@ ctest --test-dir build/linux --output-on-failure
 | 项目 | 结果 | 验证方式 |
 |---|---|---|
 | Linux Release 构建 | 通过 | hs（Ubuntu 24.04，g++ 13.3，cmake 3.28） |
-| 面板单元测试 | 通过 | `ctest --test-dir build/linux`，61 项中 59 通过 / 2 跳过（含 7 项 `PanelSsl.*`、1 项任务并发限流） |
-| 面板接口冒烟测试 | 通过 60/60 | `bash tests/panel_smoke.sh ./build/linux/wushang-agent` |
+| 面板单元测试 | 通过 | cnb：`./build/linux/unit`，69 项中 67 通过 / 2 跳过（`Access.OfflinePinnedDatabases`、`Access.LiveLookup` 需联网/固定库） |
+| 面板接口冒烟测试 | 通过 92/92 | cnb：`bash tests/panel_smoke.sh ./build/linux/wushang-agent` |
+| 前端类型检查与构建 | 通过 | 本地 `cd panel-web; npm run build`（vue-tsc 严格模式 + vite，exit 0） |
+| 前端资源内嵌 | 通过 | cnb 构建输出 `Embedded 212 panel web assets`，单二进制可运行 |
+| 新页面资源可访问 | 通过 | cnb 实机：`/<entry>/` 返回新版 `index.html`；`MonitorView` / `WafView` / `LogsView` / `SoftwareView` / `ServicesView` / `BackupView` / `AccountsView` / `SettingsView` / `FilesView` / `DockerView` / `CronView` / `SecurityView` 的 js/css 分包均返回 200 |
 | 默认启动面板 | 通过 | 直接运行即监听，无 `panel` 子命令（退出码 2） |
 | 随机安全入口 | 通过 | 入口前缀下页面/资源/API/WebSocket 可用，错误入口返回无特征 404 |
 | 登录、限速、封禁、解封 | 通过 | 冒烟测试 4 + 1 项 |
@@ -81,7 +85,7 @@ ctest --test-dir build/linux --output-on-failure
 | 只读账号后端强制 | 通过 | 冒烟测试 4 项（含 WebSocket 拒绝） |
 | CLI（`info` / `reset-entry` / `reset-network` / `doctor` 等） | 通过 | 冒烟测试 CLI 段，含锁定后 `reset-network` 恢复 |
 | 自签名 HTTPS | 通过 | `selfcert::generate`，ECDSA P-256 + 主机名/IP SAN |
-| 旧前端入口兼容 | 通过 | `https://127.0.0.1:18998/<entry>/` 返回相对资源引用，`app.js` / `style.css` 均 200 |
+| 前端安全入口前缀 | 通过 | `https://127.0.0.1:18998/<entry>/` 返回新版 `index.html`（相对资源引用），API 与 WebSocket 统一走 `apiUrl()` / `wsUrl()` 前缀；旧版原生 `app.js` / `style.css` 已在 P2 删除 |
 | DNS 凭据加密 | 通过 | 单元测试覆盖 `crypto::seal`；账号接口只返回脱敏值 |
 | 持久化任务 | 通过 | 单元测试覆盖落库、互斥锁、失败释放锁、重启恢复（已注册/未注册）、重试限制 |
 | 四家 DNS 域名分页与签名 | 通过（模拟 API） | 单元测试：Cloudflare 3 页 / 阿里云 250 域名 / 腾讯云 TC3 签名 250 域名 / 华为云 SDK-HMAC 503 域名；权限不足识别 |
@@ -186,25 +190,35 @@ ctest --test-dir build/linux --output-on-failure
 - 测试：`tests/panel.cpp` 新增 `PanelDnsRecords.*`（2 项）与 `PanelDnsAutomation.*`（6 项）；`tests/panel_smoke.sh` 新增 20 项 DNS 记录/DDNS/故障切换接口校验（总计 80 项）。`docs/dns-automation.md` 记录接口、字段默认值与单机离线限制。
 - 修复 Debian 13 / g++14 下 `api_terminal.cpp` 缺少 `<algorithm>` 的编译错误（`std::clamp`）。
 
+## 3.7.1 P2 前端实现要点（2026-12-18）
+
+- `panel-web` 全面改为 Vue 3 + TypeScript + Vite + Naive UI + Pinia + vue-router（hash 路由）+ ECharts + xterm.js + Monaco；旧 `app.js` / `style.css` / 原生页面已删除。
+- 结构：`src/api/client.ts`（统一 `request`/`get`/`post`/`del`/`upload`，自动附加安全入口前缀与 `X-Wushang` 头，`parseResponse` 统一解析 `{ok,data}`）、`src/api/modules.ts`（15 组类型化 API 封装 + 领域类型）、`src/composables/useAsync.ts`、`src/stores/*`、`src/router/{menu,index}.ts`、`src/layouts/MainLayout.vue`、`src/components/{TrendChart,CodeEditor,CommandPalette,TaskDrawer,TaskCard}.vue`、`src/views/**`。
+- 页面清单（均已接入路由与菜单）：登录、首页、终端、后台任务；网站（全部网站、Web 服务器）；域名（域名列表、DNS 账号、DNS 解析、DDNS、解析监控、故障切换）；SSL 证书（证书列表）；文件、Docker、监控、安全、WAF、日志、计划任务、备份恢复、软件商店、系统服务、账号管理、设置。
+- 资源内嵌：`cmake/embed_web.cmake` 在构建时把 `panel-web/dist` 全部文件（js/css/字体/图标/Monaco worker，共 212 个）生成 `panel_web_embed.cpp`，`src/panel/app/web_assets.hpp` 提供按需加载与缓存头；生产环境无需 Node.js，无任何外部 CDN。
+- 图表通过 `TrendChart.vue` 动态 `import('echarts')` 按需加载；终端与编辑器同样按路由分包（xterm、Monaco 独立 chunk）。
+- 后端对接依据：按 `src/panel/api_*.cpp` 处理器核对请求/响应字段；设置接口值均为字符串（布尔用 `"1"`/`"0"`），前端在 `SettingsView.vue` 内做类型转换。
+- 本轮修复：`tests/panel.cpp` 的 `PanelCrypto.UnsealRejectsTamperedCiphertext` 偶发失败（篡改 base64 末尾只改填充位），改为翻转中段符号。
+- 同步脚本（不进仓库）：本地 `sync.ps1`（打包源码 + 单独 scp `panel-web/dist` 到 cnb 并编译）。
+
 ## 3.8 仍未完成
 
 - 已知问题 #13 / #14：见 `PLAN.md` 第三节（#1–#7、#12 在 P1/P3/P4 修复，#8–#11 在 P5 修复）。
 - 四家 DNS 真实凭据与授权测试域名仍未提供：真实域名自动发现、真实 DNS-01 验证、真实成功签发、主域名/泛域名同名 TXT 共存、续期闭环、站点部署后实际 HTTPS 指纹均未实机验证（当前只验证到 staging CA 的失败路径与固定版本安装）。
 - 真实服务商下的解析记录写入、DDNS 更新、故障切换切换均只用模拟 API 与本地探测验证；失败通知目前只写入 `logs/notifications.log`，SMTP / Webhook 告警渠道在 P13 实现后接入。
-- 域名同步、证书、DDNS、故障切换、证书中心的前端界面待 P2 实现。
+- 域名同步、证书、DDNS、故障切换、证书中心的前端界面已在 P2 完成（见 3.7.1），但**浏览器端到端回归尚未执行**。
 - 已安装 Web 服务器环境下的真实站点部署验收未完成（当前验证的是无 Web 服务器时的安全失败、锁定跳过与覆盖规则）。
 - systemd timer 兜底（`dnsRenewalInstall`）与 `renew.request` 触发路径未在 hs 上实机验证。
-- 证书中心前端界面待 P2 实现。
+- 安全（防火墙/SSH/Fail2Ban）、WAF、软件商店、Docker 等页面的写入类操作仅按处理器源码对接，未做端到端写入测试；cnb 上未安装 ufw / fail2ban / OpenResty，相关页面应显示未安装提示。
 - `.cnb.yml` 的 install-deps 已补 `libargon2-dev`；其余 CI/安装脚本工作属于 P16。
 - `packaging/install.sh`、`update.sh` 的面板模式改造仍在并行进行中。
-- 旧前端 `panel-web` 仅做了安全入口前缀兼容，其余仍为原生 JS 单文件，待 P2 重构。
 
 
 
 ## 4. 现状盘点（静态审查结论，P1 后更新）
 
 - 后端 `src/panel` 仍有多个大单文件（`api_sites.cpp` 53 KB、`api_software.cpp` 35 KB、`api_dns.cpp` 34 KB），后续按计划第十四章逐步拆分。
-- 前端 `panel-web` 仍为单文件 `app.js`（约 139 KB）+ `index.html` + `style.css`，待 P2 全面重构；当前仅做了安全入口前缀兼容。
+- 前端 `panel-web` 已完成 Vue 3 + TypeScript 重构并内嵌二进制；`src/api/modules.ts` 是前端唯一的后端接口映射，后端新增/变更接口时需同步更新该文件与对应视图。
 - 数据库已有版本化迁移（v9）；DNS 凭据已加密存储；域名同步结果落库 `dns_zones`；证书版本、部署绑定与续期记录落库。
 - 任务系统已持久化并支持重启恢复。
 - 面板已可直接运行启动；安装脚本的独立初始化改造仍在进行（P16）。
@@ -234,11 +248,11 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 6. 下一个阶段
 
-P6 后端已完成。下一步 **P2 前端重构** 与 **P7 Nginx、OpenResty 及网站管理**；P5/P6 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署、真实记录写入/DDNS/故障切换）等待外部条件。
+P2 前端重构已完成（全部模块页面内嵌并可访问）。下一步 **P7 Nginx、OpenResty 及网站管理**；P2 的浏览器端到端回归与 P5/P6 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署、真实记录写入/DDNS/故障切换）等待外部条件。
 
-1. P2：Vue 3 + Vite + Naive UI 重构，产物内嵌二进制；DNS 账号、DNS 解析、DDNS、故障切换、证书中心等界面随前端一并落地。
-2. P7：Nginx/OpenResty 版本安装、切换、配置管理；网站管理完善。
-3. 后续：P8 多语言项目、P9 文件与终端、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
+1. P2 补充验收：用自动化浏览器覆盖登录/退出、首页导航、建站、DNS 账号添加、证书签发与部署、文件上传编辑下载、终端、Docker、软件安装、备份恢复、系统设置、深色模式与移动端布局（计划 17.4）。
+2. P7：Nginx/OpenResty 版本安装、切换、配置管理；网站管理完善（高级设置、反向代理能力、批量操作）。
+3. 后续：P8 多语言项目、P9 文件与终端增强、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
 4. 补充验收：取得授权测试账号与域名后，完成真实签发/续期/同名 TXT 共存/真实站点 HTTPS，以及真实服务商下的解析记录写入、DDNS 与故障切换。
 
 ## 6.1 协作提醒
