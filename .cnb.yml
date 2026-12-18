@@ -1,24 +1,38 @@
 .linux-build: &linux-build
   name: linux-panel-build
+  # 构建环境使用自定义镜像（.ide/Dockerfile），已预装 cmake/ninja/gcc/protobuf/libwebsockets 等依赖
   docker:
-    image: ubuntu:24.04
+    image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env:latest
   stages:
-    - name: install-deps
+    - name: build-panel-web
       script: |
         set -e
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq build-essential cmake ninja-build pkg-config protobuf-compiler \
-          libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
-          libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
-          libargon2-dev \
-          zip unzip tar curl wget ca-certificates
+        cd panel-web
+        npm ci --registry=https://mirrors.cloud.tencent.com/npm/
+        npm run build
     - name: build-test
       script: |
         set -e
         JOBS=4 sh build.sh
         ls -la dist/
         sha256sum dist/wushang-agent-linux-amd64.tar.gz
+
+# 云原生开发环境：使用已推送到 CNB 制品库的自定义镜像
+# 镜像由 .ide/Dockerfile 构建，预装 cmake/ninja/gcc/protobuf/libwebsockets 等构建依赖
+.wushang-dev: &wushang-dev
+  name: wushang-dev-env
+  docker:
+    image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env:latest
+  services:
+    - vscode
+    - docker
+  stages:
+    - name: check-toolchain
+      script: |
+        cmake --version | head -1
+        ninja --version
+        protoc --version
+        node -v
 
 feat/server-panel:
   push:
@@ -27,3 +41,9 @@ feat/server-panel:
 main:
   push:
     - *linux-build
+  vscode:
+    - *wushang-dev
+
+$:
+  vscode:
+    - *wushang-dev

@@ -3,3 +3,5 @@
 *.service text eol=lf
 *.init text eol=lf
 *.cmd text eol=crlf
+*.yml text eol=lf
+*.yaml text eol=lf
