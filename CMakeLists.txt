@@ -93,9 +93,10 @@ else()
   if(OPENWRT)
     target_compile_definitions(core PUBLIC OPENWRT)
     target_sources(core PRIVATE src/platform/openwrt/services.cpp)
-    # toolchain 文件里 link_directories() 不会传播到真正的构建目录，这里显式补上 SDK 暂存库目录，
-    # 否则下面的 -lubus/-lubox/-lblobmsg_json/-ljson-c 以及 standard libraries 里的 -lz 都找不到。
-    target_link_directories(core PUBLIC "$ENV{TARGET_STAGING}/usr/lib")
+    # toolchain 文件里 link_directories() 不会传播到真正的构建目录，而 target_link_directories()
+    # 会被 CMake 当成"隐式链接目录"过滤掉（链接命令里不会出现 -L）。这里用 link options 原样
+    # 传递 -L，否则下面的 -lubus/-lubox/-lblobmsg_json/-ljson-c 以及 standard libraries 里的 -lz 都找不到。
+    target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib")
     target_link_libraries(core PUBLIC ubus ubox blobmsg_json json-c)
   else()
     pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
