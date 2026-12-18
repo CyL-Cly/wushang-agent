@@ -33,6 +33,7 @@ RUN apt-get update -qq \
       zstd cpio file rsync unzip zip \
       wget curl git ca-certificates \
       python3 swig \
+      gawk gettext libtool autoconf automake bison flex patch xz-utils \
       libncurses-dev libssl-dev zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
 
@@ -133,6 +134,7 @@ RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/target 
       -Dprotobuf_BUILD_PROTOC_BINARIES=OFF \
       -Dprotobuf_WITH_ZLIB=OFF \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DCMAKE_INSTALL_LIBDIR=lib \
       -DCMAKE_INSTALL_PREFIX="$TARGET_STAGING/usr" \
  && cmake --build /tmp/pb/target -j"$(nproc)" \
  && cmake --install /tmp/pb/target
@@ -160,6 +162,7 @@ RUN cmake -S /tmp/lws -B /tmp/lws-build -G Ninja \
       -DLWS_WITHOUT_TEST_SERVER=ON \
       -DLWS_WITHOUT_TEST_CLIENT=ON \
       -DLWS_WITH_MINIMAL_EXAMPLES=OFF \
+      -DCMAKE_INSTALL_LIBDIR=lib \
       -DCMAKE_INSTALL_PREFIX="$TARGET_STAGING/usr" \
  && cmake --build /tmp/lws-build -j"$(nproc)" \
  && cmake --install /tmp/lws-build
