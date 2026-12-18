@@ -10,11 +10,35 @@ interface TaskState {
   timer: number | null
 }
 
-const FINISHED = new Set(['completed', 'failed', 'cancelled'])
+// Only these states are really still in progress. Everything else
+// (success / failed / cancelled / interrupted, see src/panel/tasks/tasks.cpp
+// kStateNames) is terminal and must not keep the task-center badge lit.
+const ACTIVE = new Set(['pending', 'running', 'retry_wait', 'paused'])
+
+// Legacy numeric status kept by the server for old rows: 0 running, 1 success,
+// 2 failed, 3 cancelled.
+const LEGACY_STATUS: Record<string, string> = {
+  '0': 'running',
+  '1': 'success',
+  '2': 'failed',
+  '3': 'cancelled',
+}
+
+// Normalised state name of a task, falling back to the legacy numeric status.
+export function taskStateKey(t: TaskItem): string {
+  const state = String(t.state || '')
+  if (state) return state
+  const status = String(t.status ?? '')
+  return LEGACY_STATUS[status] || 'interrupted'
+}
 
 export function isTaskActive(t: TaskItem): boolean {
-  if (t.state) return !FINISHED.has(String(t.state))
-  return !FINISHED.has(String(t.status || ''))
+  return ACTIVE.has(taskStateKey(t))
+}
+
+export function isTaskSuccess(t: TaskItem): boolean {
+  const s = taskStateKey(t)
+  return s === 'success' || s === 'completed'
 }
 
 export function taskStateLabel(t: TaskItem): string {
@@ -24,16 +48,17 @@ export function taskStateLabel(t: TaskItem): string {
     running: '运行中',
     retry_wait: '等待重试',
     paused: '已暂停',
+    success: '已完成',
     completed: '已完成',
     failed: '已失败',
     cancelled: '已取消',
     interrupted: '已中断',
   }
-  return map[String(t.state || '')] || String(t.state || t.status || '未知')
+  return map[taskStateKey(t)] || '未知'
 }
 
 export function taskStateType(t: TaskItem): 'default' | 'info' | 'warning' | 'success' | 'error' {
-  switch (String(t.state || '')) {
+  switch (taskStateKey(t)) {
     case 'running':
       return 'info'
     case 'pending':
@@ -41,6 +66,7 @@ export function taskStateType(t: TaskItem): 'default' | 'info' | 'warning' | 'su
       return 'warning'
     case 'paused':
       return 'default'
+    case 'success':
     case 'completed':
       return 'success'
     case 'failed':

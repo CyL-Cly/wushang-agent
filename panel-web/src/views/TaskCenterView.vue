@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NEmpty, NIcon, NInput, NSpin, NTabs, NTabPane } from 'naive-ui'
 import { RefreshCw, Search } from 'lucide-vue-next'
 import TaskCard from '../components/TaskCard.vue'
-import { isTaskActive, useTaskStore } from '../stores/tasks'
+import { isTaskActive, isTaskSuccess, taskStateKey, useTaskStore } from '../stores/tasks'
 
 const store = useTaskStore()
 const tab = ref<'all' | 'active' | 'success' | 'failed'>('all')
@@ -12,11 +12,10 @@ const keyword = ref('')
 const sorted = computed(() => [...store.items].sort((a, b) => Number(b.created || 0) - Number(a.created || 0)))
 
 function inTab(t: (typeof store.items)[number], k: typeof tab.value): boolean {
-  const state = String(t.state || '')
   if (k === 'all') return true
   if (k === 'active') return isTaskActive(t)
-  if (k === 'success') return state === 'completed'
-  return ['failed', 'cancelled', 'interrupted'].includes(state)
+  if (k === 'success') return isTaskSuccess(t)
+  return ['failed', 'cancelled', 'interrupted'].includes(taskStateKey(t))
 }
 
 const counts = computed(() => ({

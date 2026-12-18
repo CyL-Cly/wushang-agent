@@ -424,7 +424,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .shell {
   display: flex;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   background: var(--ws-bg);
 }
@@ -433,6 +434,10 @@ onBeforeUnmount(() => {
   flex: none;
   display: flex;
   flex-direction: column;
+  height: 100%;
+  max-height: 100vh;
+  max-height: 100dvh;
+  align-self: stretch;
   background: var(--ws-sidebar-bg);
   color: var(--ws-sidebar-text);
   transition: width 0.18s ease;
@@ -449,6 +454,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
   border-bottom: 1px solid rgba(148, 163, 184, 0.15);
   min-height: 58px;
+  flex: none;
 }
 .sider.collapsed .sider-brand {
   justify-content: center;
@@ -482,8 +488,11 @@ onBeforeUnmount(() => {
   color: #94a3b8;
 }
 .sider-menu {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 6px 0;
 }
 .sider-foot {
@@ -492,6 +501,7 @@ onBeforeUnmount(() => {
   color: #64748b;
   border-top: 1px solid rgba(148, 163, 184, 0.15);
   white-space: nowrap;
+  flex: none;
 }
 .sider-foot.center {
   text-align: center;

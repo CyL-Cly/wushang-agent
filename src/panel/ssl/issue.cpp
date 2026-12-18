@@ -154,6 +154,16 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   s += "set -e\n";
   s += "ACME_HOME=" + util::shellEscapeArg(home) + "\n";
   s += "PINNED=" + util::shellEscapeArg(version) + "\n";
+  // Every task of an account shares one ACME_HOME. Concurrent runs used to race on
+  // the acme.sh install (shared tarball and extraction directory) and on the ACME
+  // account registration, which left half installed files behind and made the
+  // version check and "Cannot find account id url" fail. Serialise the whole
+  // script so at most one issuance touches ACME_HOME at a time.
+  s += "mkdir -p \"$ACME_HOME\"\n";
+  s += "if command -v flock >/dev/null 2>&1; then\n";
+  s += "  exec 9>" + util::shellEscapeArg(home + "/.issue.lock") + "\n";
+  s += "  flock 9\n";
+  s += "fi\n";
   // Install the pinned release when missing or when the installed version differs.
   s += "if [ ! -x \"$ACME_HOME/acme.sh\" ] || ! \"$ACME_HOME/acme.sh\" --version 2>/dev/null | grep -q \"$PINNED\"; then\n";
   s += "  echo \"安装 acme.sh $PINNED ...\"\n";

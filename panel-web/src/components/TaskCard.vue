@@ -4,7 +4,7 @@ import { NButton, NIcon, NProgress, NSpin, NTag, useMessage } from 'naive-ui'
 import { ChevronDown, ChevronRight, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
 import { errorMessage, formatTime } from '../api/client'
-import { isTaskActive, taskStateLabel, taskStateType } from '../stores/tasks'
+import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType } from '../stores/tasks'
 
 const props = defineProps<{ task: TaskItem; defaultOpen?: boolean }>()
 const emit = defineEmits<{ (e: 'changed'): void }>()
@@ -15,11 +15,12 @@ const detail = ref<TaskDetail | null>(null)
 const loadingDetail = ref(false)
 const busy = ref('')
 
-const state = computed(() => String(props.task.state || ''))
+const state = computed(() => taskStateKey(props.task))
 const label = computed(() => taskStateLabel(props.task))
 const tagType = computed(() => taskStateType(props.task))
 const progress = computed(() => Math.max(0, Math.min(100, Number(props.task.progress || 0))))
 const active = computed(() => isTaskActive(props.task))
+const succeeded = computed(() => isTaskSuccess(props.task))
 const logText = computed(() => detail.value?.log || '')
 const resultText = computed(() => detail.value?.result || '')
 const children = computed(() => detail.value?.children || [])
@@ -78,7 +79,7 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
           <span v-if="task.created">创建 {{ formatTime(task.created) }}</span>
           <span v-if="task.attempts">尝试 {{ task.attempts }}<template v-if="task.max_attempts">/{{ task.max_attempts }}</template></span>
         </div>
-        <n-progress v-if="active || progress > 0" type="line" :percentage="progress" :height="6" :show-indicator="active" :status="state === 'failed' ? 'error' : state === 'completed' ? 'success' : 'default'" :processing="false" />
+        <n-progress v-if="active || progress > 0" type="line" :percentage="progress" :height="6" :show-indicator="active" :status="state === 'failed' || state === 'interrupted' ? 'error' : succeeded ? 'success' : 'default'" :processing="false" />
       </div>
       <div class="task-actions" @click.stop>
         <n-button v-if="canPause" size="tiny" secondary :loading="busy === 'pause'" @click="act('pause')">
