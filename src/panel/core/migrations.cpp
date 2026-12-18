@@ -1,4 +1,5 @@
 #include "migrations.hpp"
+#include "sites/model.hpp"
 #include "store.hpp"
 #include "util.hpp"
 #include <stdexcept>
@@ -273,6 +274,42 @@ CREATE TABLE IF NOT EXISTS health_checks(
   error TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_health_checks_rule ON health_checks(rule_id, t);
 )SQL"},
+
+    {12, "site-model",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS site_domains(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id INTEGER NOT NULL DEFAULT 0,
+  host TEXT NOT NULL DEFAULT '',
+  port INTEGER NOT NULL DEFAULT 0,
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(site_id, host, port));
+CREATE INDEX IF NOT EXISTS idx_site_domains_site ON site_domains(site_id);
+CREATE INDEX IF NOT EXISTS idx_site_domains_host ON site_domains(host);
+CREATE TABLE IF NOT EXISTS proxy_rules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id INTEGER NOT NULL DEFAULT 0,
+  path TEXT NOT NULL DEFAULT '/',
+  match_type TEXT NOT NULL DEFAULT 'prefix',
+  target TEXT NOT NULL DEFAULT '/',
+  opts TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  sort INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_proxy_rules_site ON proxy_rules(site_id, sort, id);
+CREATE TABLE IF NOT EXISTS site_versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id INTEGER NOT NULL DEFAULT 0,
+  ts INTEGER NOT NULL DEFAULT 0,
+  action TEXT NOT NULL DEFAULT '',
+  snapshot TEXT NOT NULL DEFAULT '',
+  conf TEXT NOT NULL DEFAULT '',
+  user TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_site_versions_site ON site_versions(site_id, id);
+)SQL"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -374,6 +411,13 @@ void runMigrations() {
         addColumnIfMissing("certificate_bindings", "status", "TEXT NOT NULL DEFAULT ''");
         db().exec("CREATE INDEX IF NOT EXISTS idx_cert_versions_domain ON certificate_versions(domain, version_name)");
         db().exec("CREATE INDEX IF NOT EXISTS idx_cert_bindings_domain ON certificate_bindings(domain, target_id)");
+      } else if (m.version == 12) {
+        // Site model split: structured settings + default/expiry columns, and
+        // child tables backfilled from the legacy JSON columns.
+        addColumnIfMissing("sites", "settings", "TEXT NOT NULL DEFAULT '{}'");
+        addColumnIfMissing("sites", "default_site", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("sites", "expires_at", "INTEGER NOT NULL DEFAULT 0");
+        sites::backfillSiteModel();
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

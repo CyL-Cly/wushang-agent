@@ -7,8 +7,8 @@
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
 - 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）、`checkpoint/before-p2-continue`（P2 脚手架与资源内嵌 WIP）
-- 当前 HEAD：`d2a79c2`（P7a，15 文件 +1975/−222），已推送 `origin/feat/server-panel`；前序 `5df6877`（P2 前端全模块页面）。远端：`origin=https://github.com/CyL-Cly/wushang-agent.git`、`cnb=https://cnb.cool/runner_action/agent.git`；已配置 `http.https://github.com.proxy=http://127.0.0.1:8848`。推送结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD` 核验（当前 `0 0`）。
-- 当前阶段：**P7a 完成（Web 服务器版本管理、运行状态、配置历史与恢复已实机验证），P7 前端页面已升级；下一步 P7 剩余（网站类型、站点设置全集、反向代理高级能力）**
+- 当前 HEAD：本次提交（P7b 第 1 步：站点模型拆分与迁移 v12），已推送 `origin/feat/server-panel`；前序 `a61581e`（并行改动：远端控制授权等），P7a 为 `d2a79c2`，前序 `5df6877`（P2 前端全模块页面）。远端：`origin=https://github.com/CyL-Cly/wushang-agent.git`、`cnb=https://cnb.cool/runner_action/agent.git`；已配置 `http.https://github.com.proxy=http://127.0.0.1:8848`。推送结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD` 核验（当前 `0 0`）。
+- 当前阶段：**P7b 第 1 步完成（站点模型拆分与迁移 v12，单元/冒烟/cnb 实机验证通过）；下一步 P7b 第 2 步：站点设置全集（后端先行，把已建模的 settings 渲染进 Nginx 配置）**
 - 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
 - P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。**（真实站点证书部署已在 P7a 期间用手动上传证书补验，见 3.9）**
 - P2 已知限制：新增页面只完成了类型检查、构建、内嵌与资源可访问性验证，**浏览器端到端回归（登录、建站、证书、文件、终端、Docker、软件安装、备份恢复、设置、深色模式、移动端布局）尚未执行**；安全/WAF/软件商店等写入类接口此前仅按处理器源码对接，未做端到端写入测试。
@@ -75,8 +75,8 @@ ctest --test-dir build/linux --output-on-failure
 | 项目 | 结果 | 验证方式 |
 |---|---|---|
 | Linux Release 构建 | 通过 | hs（Ubuntu 24.04，g++ 13.3，cmake 3.28） |
-| 面板单元测试 | 通过 | cnb：`./build/linux/unit`，72 项（干净主机 70 通过 / 2 跳过；cnb 已装 OpenResty 时 69 通过 / 3 跳过） |
-| 面板接口冒烟测试 | 通过 107/107 | cnb：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（含 P7 新增 15 项 Web 服务器接口校验） |
+| 面板单元测试 | 新增通过，另有 1 项既有失败 | cnb：`./build/linux/unit`，79 项（75 通过 / 3 跳过 / 1 失败）；新增 `PanelSites.*` 6 项全过；失败项为 `Manager.ServiceNamesDoNotNeedIndividualAuthorization`（`tests/core.cpp:112`，`language-server@1.service`），属 P7a 后的并行改动遗留，与站点拆分无关，未处理 |
+| 面板接口冒烟测试 | 通过 116/116 | cnb：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（P7 15 项 Web 服务器 + P7b 第 1 步 9 项站点设置/代理规则/历史版本校验） |
 | 前端类型检查与构建 | 通过 | 本地 `cd panel-web; npm run build`（vue-tsc 严格模式 + vite，exit 0） |
 | 前端资源内嵌 | 通过 | cnb 构建输出 `Embedded 214 panel web assets`，单二进制可运行 |
 | 新页面资源可访问 | 通过 | cnb 实机：`/<entry>/` 返回新版 `index.html`；`MonitorView` / `WafView` / `LogsView` / `SoftwareView` / `ServicesView` / `BackupView` / `AccountsView` / `SettingsView` / `FilesView` / `DockerView` / `CronView` / `SecurityView` 的 js/css 分包均返回 200 |
@@ -109,6 +109,9 @@ ctest --test-dir build/linux --output-on-failure
 | 主配置历史与恢复 | 通过（实机） | 两次保存 → 历史 2 条 `save`；读取 revision 成功；`POST /api/webserver/config/restore`（数字 ts）恢复成功并追加 `restore` 记录；`nginx -t` 通过 |
 | 站点配置历史与恢复 | 通过（实机） | 建站即写入 `create` 历史；`POST /api/sites/:id/config/restore` 成功并追加 `restore`；站点恢复后仍返回 200 |
 | 真实站点与证书部署 | 通过（实机） | cnb 已装 OpenResty：创建静态站点后 `Host: p7test.local` 返回 200；手动上传自签名证书（主域名 + 泛域名）后自动部署，HTTPS 返回 200，`openssl s_client` 指纹与证书中心一致 |
+| 站点模型拆分与迁移 v12 | 通过 | 单元测试 `PanelSites.*` 6 项：域名规范化与解析、设置默认值/严格校验/合并、代理规则读写与旧 `rewrite` 双向兼容、v12 回填幂等、站点增删改与版本快照、渲染输出兼容 `location ^~` 及 exact/regex/绝对目标规则 |
+| 迁移 v12 实机 | 通过（实机） | cnb 现网面板（`/var/lib/wushang/panel`，8888）换新二进制重启：`schema_migrations` 最高版本 12 `site-model`，`sites` 新增 `settings` / `default_site` / `expires_at`，`site_domains` / `proxy_rules` / `site_versions` 建表成功 |
+| 站点设置/代理规则/历史版本接口 | 通过（实机） | cnb 实机：创建代理站点生成 `location ^~ /api` 与 WebSocket 头，`nginx -t` 通过；`POST /api/sites/1/settings` 写入 gzip、index_files、static_cache、http2、default_site、expires_at 并返回 `expired:true`；`POST /api/sites/1/proxy-rules` 写入 exact/regex/websocket 规则后渲染出 `location =` / `location ~`、绝对目标与 `proxy_read_timeout 30s`；`GET versions` 返回 3 条快照，`POST versions/restore {"vid":1}` 恢复后规则/设置/conf 一并回退并追加 `restore` 快照；删除站点后 conf 文件与三张子表清零，`curl -H 'Host: p7test.local' http://127.0.0.1/` 返回 200 |
 | 编译依赖兼容性 | 已修复 | Debian 13 无 `libpcre3-dev` 候选导致安装任务失败；改为必需 `libpcre2-dev`、`libpcre3-dev` 仅尽力安装 |
 | 版本切换路径正确性 | 已修复 | 改为 `--prefix=<活动前缀>` + `make install DESTDIR=<staging>`，避免编译期路径指向已删除的 staging 目录；OpenResty rpath 同时包含活动与 staging 路径 |
 | systemd 不可用环境 | 已修复 | 以 `/run/systemd/system` 判断是否使用 systemctl；容器内直接以二进制启停，不写 unit、不误判激活失败 |
@@ -224,6 +227,23 @@ ctest --test-dir build/linux --output-on-failure
 - 前端：`panel-web/src/api/modules.ts` 新增 `webserverApi` 与类型；`WebServerView.vue` 重写为服务器切换（OpenResty/Nginx）+ 运行状态 + 版本管理（列表/切换/删除/回滚/指定版本与模块安装）+ 编译参数与模块 + 主配置编辑与语法检查 + 主配置历史；`SitesView.vue` 站点抽屉「配置文件」页签新增配置历史查看与恢复。
 - 测试：`tests/panel.cpp` 新增 `PanelWebServer.*`（3 项：版本与模块、布局与解析、安装脚本）；`tests/panel_smoke.sh` 新增 15 项 Web 服务器接口校验（合计 107 项）。`PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 增加 `GTEST_SKIP`（主机已装 Web 服务器时跳过）。
 
+## 3.9.1 P7b 第 1 步：站点模型拆分与迁移 v12（2026-12-18）
+
+- 新增 `src/panel/sites/`（6 个模块，加入 `core` 目标）：
+  - `web.{hpp,cpp}`：`WebServer` 及 `makeWebServer` / `detectWebServer` / `webPid` / `webVersion` / `ensureWebConfigs` / `testWeb` / `testWebOk` / `reloadWeb` / `siteFile` / `certPath` / `keyPath`（仅 `/run/systemd/system` 存在时走 systemctl）。
+  - `model.{hpp,cpp}`：`Site` / `SiteDomain`；域名解析与小写规范化；`siteFromRow`（`site_domains` 优先、旧 `domains` JSON 兜底；`proxy_rules` 为空时由旧 `rewrite` 派生）、`listSites` / `loadSite`、`siteJson`（保留全部旧字段，新增 `proxy_rules`、`domain_details`、`settings`、`default_site`、`expires_at`、`expired`）、`fillFromBody`、`insertSite` / `updateSite` / `deleteSite`、`syncSiteDomains`、`siteSnapshot`、`recordSiteVersion` / `recordSiteHistory`、`listSiteVersions` / `readSiteVersion`、`backfillSiteModel`。
+  - `settings.{hpp,cpp}`：站点设置 JSON 的统一默认值 / 校验 / 合并。当前键：`index_files`、`run_dir`、`dir_listing`、`deny_paths`、`error_pages`、`static_cache`、`gzip`、`brotli`、`redirects`、`pseudo_static`、`hotlink`、`ip_rules`、`rate_limit`、`bandwidth_limit`、`response_headers`、`http2`、`http3`、`access_log`、`error_log`、`expire_action`。Basic Auth 暂未纳入（第 2 步与 htpasswd/哈希一起做，避免明文存储）。
+  - `proxy.{hpp,cpp}`：`ProxyRule` 与 `proxy_rules` 读写；支持 `prefix | exact | regex`，目标为绝对 `http(s)://` 或相对 `proxy_target` 的 `/` 路径；`opts` 支持 `websocket` / `send_host` / `timeout` / `buffering` / `headers`。旧 `rewrite {from,to}` 与 `proxy_rules` 双向兼容（仅启用的 prefix、相对目标、无 opts 的规则会回显到 `rewrite`）。
+  - `render.{hpp,cpp}`：`renderConf` / `applySite`（写文件 → `nginx -t` → 失败回滚 → 重载）。渲染已消费 `proxy_rules` 与 `settings.index_files` / `http2`，默认输出与旧实现一致；其余设置项目前只存储，渲染在第 2 步接入。
+  - `waf.{hpp,cpp}`：原 `api_sites.cpp` 的 WAF Lua 与 6 条 `/api/waf*` 路由整体迁出（内部 `buildWafConfigFile` 与公开 `writeWafConfig` 区分命名）。
+- `api_sites.cpp`（57.6 KB → 32.1 KB / 825 行）退化为路由与兼容层：保留原 21 条站点/Web/WAF 路由、`api.hpp` 的证书部署兼容函数（`stageSiteCertFiles`、`applySiteCertFiles`、`backupSiteCert`、`restoreSiteCert`、`testWebServerConfig`、`reloadWebServer`、`afterWebServerInstalled`、`applyWebServerSwitch`）；新增 7 条：`GET/POST /api/sites/:id/settings`、`GET/POST /api/sites/:id/proxy-rules`、`GET /api/sites/:id/versions`、`GET /api/sites/:id/versions/:vid`、`POST /api/sites/:id/versions/restore`。
+- 兼容策略：`POST /api/sites` 与 `POST /api/sites/:id` 接受 `settings`、`default_site`、`expires_at`、`proxy_rules`；旧 `rewrite` 仍可用并同步为 prefix 规则；`sites.domains` / `sites.rewrite` / `sites.proxy_opts` 列继续作为兼容镜像维护（DNS / SSL 模块仍读它们）。
+- 迁移 v12 `site-model`：建 `site_domains(id, site_id, host, port, is_primary, created, UNIQUE(site_id,host,port))`、`proxy_rules(id, site_id, path, match_type, target, opts, enabled, sort, created, updated)`、`site_versions(id, site_id, ts, action, snapshot, conf, user, created)`；`sites` 经 `addColumnIfMissing` 加 `settings TEXT NOT NULL DEFAULT '{}'`、`default_site INTEGER DEFAULT 0`、`expires_at INTEGER DEFAULT 0`；`sites::backfillSiteModel()` 回填既有 `domains`（小写规范化）与 `rewrite` 并各写一条 `migrate` 快照，幂等。
+- 版本快照：建站（`create`）、更新（`update`）、保存设置（`settings`）、保存代理规则（`proxy`）、恢复（`restore`）各写一条 `site_versions`，每站保留最新 50 条；原文件历史（`/api/sites/:id/config/history|revision|restore`）保持不变，两者并存。
+- 已知限制：`proxy_rules` 校验拒绝路径/目标中的 `{ } ;`（正则量词 `{2}` 暂不可用）；`default_site` 与 `settings` 除 `index_files` / `http2` 外均只存储未参与渲染；`access_log` / `error_log` 开关尚未接入渲染。
+- 测试：`tests/panel.cpp` 新增 `PanelSites.*` 6 项；`tests/panel_smoke.sh` 新增 9 项（合计 116/116）。
+- cnb 实机：`/usr/local/bin/wushang-agent` 已替换为本次构建（旧二进制 `/root/wushang-agent.before-p7b`、旧库 `/root/panel.db.before-p7b`）；live 面板以 `/var/lib/wushang/panel`、端口 8888 运行，验证期间用 `printf 'pw\npw\n' | wushang-agent reset-password --data-dir /var/lib/wushang/panel` 重置过密码，临时站点 `p7bmodel` 已删除；OpenResty 站点目录现存 `covered.conf`、`p7test.conf`、`p7test2.conf`。
+
 ## 3.10 仍未完成
 
 - 已知问题 #13 / #14：见 `PLAN.md` 第三节（#1–#7、#12 在 P1/P3/P4 修复，#8–#11 在 P5 修复）。
@@ -243,6 +263,8 @@ ctest --test-dir build/linux --output-on-failure
 ## 3.11 P7 剩余：站点能力基线与待建清单（2026-12-18）
 
 > 代码基线以 `src/panel/api_sites.cpp`（57.6 KB）、`src/panel/api_webserver.cpp`、`src/panel/webserver/manager.*` 的实际内容为准。本节是 P7b 的起点盘点，目的是不重复开发已有能力。（注：3.8 为历史空缺编号。）
+>
+> **更新（2026-12-18）**：P7b 第 1 步已完成，站点模型/渲染/代理规则/设置项/WAF 已迁入 `src/panel/sites/`（`api_sites.cpp` 32.1 KB），迁移 v12 已落地（`schemaVersion()=12`），详见 3.9.1；以下基线保留作历史盘点。
 
 ### 现有数据模型
 
@@ -316,9 +338,9 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 4. 现状盘点（静态审查结论，P1 后更新）
 
-- 后端 `src/panel` 仍有多个大单文件（`api_sites.cpp` 57.6 KB、`api_dns.cpp` 55.7 KB、`api_software.cpp` 27.5 KB、`api_core.cpp` 25.4 KB、`api_dns_auto.cpp` 24.5 KB、`api_files.cpp` 24 KB），后续按计划第十四章逐步拆分（P7b 起优先拆站点模块，见 3.11）。
+- 后端 `src/panel` 仍有多个大单文件（`api_dns.cpp` 55.7 KB、`api_sites.cpp` 32.1 KB（P7b 第 1 步已从 57.6 KB 拆出 `src/panel/sites/`）、`api_software.cpp` 27.5 KB、`api_core.cpp` 25.4 KB、`api_dns_auto.cpp` 24.5 KB、`api_files.cpp` 24 KB），后续按计划第十四章逐步拆分。
 - 前端 `panel-web` 已完成 Vue 3 + TypeScript 重构并内嵌二进制；`src/api/modules.ts` 是前端唯一的后端接口映射，后端新增/变更接口时需同步更新该文件与对应视图。
-- 数据库已有版本化迁移（`schemaVersion()` = 11）；DNS 凭据已加密存储；域名同步结果落库 `dns_zones`；证书版本、部署绑定与续期记录落库。
+- 数据库已有版本化迁移（`schemaVersion()` = 12）；DNS 凭据已加密存储；域名同步结果落库 `dns_zones`；证书版本、部署绑定与续期记录落库；站点多域名/代理规则/版本快照落库 `site_domains` / `proxy_rules` / `site_versions`。
 - 任务系统已持久化并支持重启恢复。
 - 面板已可直接运行启动；`packaging/install.sh` 已有面板模式分支，但安装 / 升级 / 卸载的完整验收属于 P16（见 3.13）。
 
@@ -347,11 +369,11 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 6. 下一个阶段
 
-P7a（Web 服务器版本管理、运行状态、配置历史与恢复）与对应的前端升级已完成、实机验证并推送（`d2a79c2`）。下一步 **P7b：站点类型扩展 + 站点设置全集 + 反向代理高级能力**（基线与待建清单见 3.11）；P2 浏览器端到端回归与 P5/P6 的真实凭据验收等待外部条件。
+P7a（Web 服务器版本管理、运行状态、配置历史与恢复）与对应的前端升级已完成并推送（`d2a79c2`）。**P7b 第 1 步（站点模型拆分与迁移 v12）已完成并实机验证**（见 3.9.1）。下一步：**P7b 第 2 步：站点设置全集（后端先行）**——在 `sites/settings.cpp` 现有模型上把默认站点、首页、错误页、静态缓存、Gzip/Brotli、重定向、伪静态、目录限制、Basic Auth、防盗链、IP 黑白名单、限速与带宽、自定义响应头、HTTPS 强制跳转、HTTP/2 与 HTTP/3（先检测再输出）、到期停用接入 `sites/render.cpp`，每项补单测与冒烟并在 cnb 实机验证；`basic_auth` 需以 `{SHA}`/htpasswd 哈希存储。P2 浏览器端到端回归与 P5/P6 的真实凭据验收等待外部条件。
 
 ### P7b 执行顺序（每步单独编译、测试、更新文档、提交）
 
-1. 站点模型拆分与迁移 v12：新增 `src/panel/sites/`（模型 / 渲染 / 代理规则 / 设置项），`api_sites.cpp` 退化为路由与兼容层；补 `site_domains`、`proxy_rules`、`site_versions` 逻辑表，`sites` 新增列一律用 `addColumnIfMissing`，保持 `/api/sites*` 现有字段兼容。
+1. ~~站点模型拆分与迁移 v12：新增 `src/panel/sites/`（模型 / 渲染 / 代理规则 / 设置项），`api_sites.cpp` 退化为路由与兼容层；补 `site_domains`、`proxy_rules`、`site_versions` 逻辑表，`sites` 新增列一律用 `addColumnIfMissing`，保持 `/api/sites*` 现有字段兼容。~~ **已完成（本次提交，见 3.9.1）**
 2. 站点设置全集（后端先行）：默认站点、默认首页、错误页、静态缓存、Gzip / Brotli、重定向、伪静态、目录访问限制、Basic Auth、防盗链、IP 黑白名单、限速与带宽、自定义响应头、HTTPS 强制跳转、HTTP/2 与 HTTP/3（先检测能力再输出）、到期时间与到期停用；每项补单测与冒烟用例，并在 cnb 用 `curl -H 'Host: <域名>'` 实机验证。
 3. 反向代理高级能力：多路径多目标（`proxy_rules`）、WebSocket / SSE、请求头与响应头、Host 与真实 IP、上游 HTTPS 证书校验与 SNI、超时与请求体大小、缓存、响应内容替换、upstream 负载均衡（权重 / 连接限制 / 失败重试）、代理日志、配置预览与回滚（复用 `nginx -t` 与历史机制）。
 4. 站点类型扩展：与 P8 共用项目模型，先落地 Node.js 关联与「其他项目（自定义二进制）」，再逐步接入 Python / Java / Go / .NET（Node 现状见 3.12）。
@@ -394,7 +416,7 @@ P8 多语言项目 → P9 文件与终端增强 → P10 Docker / 软件商店 / 
 | DNS | `src/panel/dns/{provider,credentials,sync,catalog,records,automation}.{hpp,cpp}`、`api_dns.cpp`、`api_dns_auto.cpp` |
 | SSL | `src/panel/ssl/{cert,issue}.{hpp,cpp}` |
 | Web 服务器 | `src/panel/webserver/manager.{hpp,cpp}`、`api_webserver.cpp` |
-| 站点 / WAF | `src/panel/api_sites.cpp` |
+| 站点 / WAF | `src/panel/sites/{web,settings,proxy,model,render,waf}.{hpp,cpp}`（站点模型、渲染、代理规则、设置项、WAF）；`src/panel/api_sites.cpp`（路由与证书部署兼容层） |
 | 软件 / Node / 服务 / 任务路由 | `src/panel/api_software.cpp` |
 | 文件 / 计划任务 | `src/panel/api_files.cpp` |
 | 安全 | `src/panel/api_security.cpp` |
@@ -405,7 +427,7 @@ P8 多语言项目 → P9 文件与终端增强 → P10 Docker / 软件商店 / 
 | 测试 | `tests/panel.cpp`（单测）、`tests/panel_smoke.sh`（接口冒烟） |
 | 文档 | `PLAN.md`、`HANDOFF.md`、`docs/` |
 
-路由规模：`r.add("` 共 199 条，分布为 `api_dns` 38、`api_core` 28、`api_files` 25、`api_sites` 21、`api_software` 20、`api_docker` 15、`api_webserver` 15、`api_dns_auto` 14、`api_security` 12、`auth` 11。
+路由规模：`r.add("` 共 206 条，分布为 `api_dns` 38、`api_sites` 28、`api_core` 28、`api_files` 25、`api_software` 20、`api_docker` 15、`api_webserver` 15、`api_dns_auto` 14、`api_security` 12、`auth` 11。
 
 ### 8.2 编译与测试
 
@@ -415,16 +437,19 @@ P8 多语言项目 → P9 文件与终端增强 → P10 Docker / 软件商店 / 
 - 单元测试：`./build/linux/unit`；冒烟：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（默认端口 18999，独立临时 data-dir）。
 - 前端：`cd panel-web; npm run build`（vue-tsc 严格模式 + vite）；`dist` 必须同步到 cnb 才会重新内嵌（构建输出 `Embedded N panel web assets`）。
 - 本地同步脚本（不进仓库）：agent 工作区 `sync.ps1`（打包源码 + 单独 scp `panel-web/dist`，支持 `-SkipBuild` / `-SkipDist`）；若该脚本丢失，按第 2 节的 tar + scp 命令重建。
-- cnb 现状：已装 OpenResty（1.31.9.1 活动 + 1.27.1.2 快照）、测试站点 `p7test` / `p7test2`，因此 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 会跳过；需要干净环境可直接重置机器（用户已授权）。
+- cnb 现状：已装 OpenResty（1.31.9.1 活动 + 1.27.1.2 快照）、测试站点 `p7test` / `p7test2`，live 面板（`/var/lib/wushang/panel`，8888）已换 P7b 第 1 步二进制运行；OpenResty 站点目录 `/www/server/openresty/nginx/conf/wushang/sites/` 现存 `covered.conf`、`p7test.conf`、`p7test2.conf`；WAF 目录 `/www/server/openresty/nginx/conf/wushang/waf/`，日志 `/www/wwwlogs`；另有早期遗留进程 `probe-panel`、`asset-panel` 勿误杀（停 live 面板用 `ps -C wushang-agent -o pid=,args=` 过滤，勿用 `pkill -f` 匹配命令行）。因此 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 会跳过；需要干净环境可直接重置机器（用户已授权）。
 
 ### 8.3 Git 流程
 
 - 分支 `feat/server-panel`；远端 `origin`（GitHub）与 `cnb`；代理配置见第 1 节。
 - 提交前：`git status --porcelain=v1 --untracked-files=all` 确认只含本次文件（工作区曾有并行改动，只 `git add` 自己负责的文件）。
 - 推送：`git push origin feat/server-panel`；PowerShell 5.1 会把 git 的 stderr 当成错误，判定结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD`（`0 0` 表示已同步）。
-- 当前 HEAD：`d2a79c2`（P7a），前序 `5df6877`（P2 前端）；检查点标签见第 1 节。
+- 当前 HEAD：本次提交（P7b 第 1 步），前序 `a61581e`（并行改动）、`d2a79c2`（P7a）、`5df6877`（P2 前端）；检查点标签见第 1 节。
 
 ### 8.4 常见坑
+
+- `Json::at(0)` 会匹配 `at(const char*)` 并传入空指针，运行时报 `basic_string: construction from null`；取数组元素用 `.arr()[i]`。
+- 渲染或模型改动需保持 `/api/sites*` 旧字段（`domains`、`rewrite`、`proxy_opts`、`ssl`、`rewrite_rules` 等）兼容，DNS/SSL 模块仍直接读 `sites.domains` / `sites.rewrite` 列。
 
 - 本地 Windows 为 PowerShell 5.1：不可用 `&&` / `||`，单引号是字面量，Bash 工具不可用；多行内容用单引号 here-string。
 - 测试端口固定 18999 / 18998，不得占用默认 8888。

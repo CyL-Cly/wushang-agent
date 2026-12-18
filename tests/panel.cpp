@@ -9,6 +9,11 @@
 #include "dns/records.hpp"
 #include "dns/sync.hpp"
 #include "migrations.hpp"
+#include "sites/model.hpp"
+#include "sites/proxy.hpp"
+#include "sites/render.hpp"
+#include "sites/settings.hpp"
+#include "sites/web.hpp"
 #include "ssl/cert.hpp"
 #include "ssl/issue.hpp"
 #include "store.hpp"
@@ -1638,4 +1643,330 @@ TEST(PanelWebServer, InstallScriptTargetsStaging) {
 
   auto unit = serviceUnitContent("openresty");
   EXPECT_NE(unit.find("ExecStart=/www/server/openresty/nginx/sbin/nginx"), std::string::npos);
+}
+
+// ------------------------- P7b: site model (src/panel/sites) -------------------------
+
+TEST(PanelSites, DomainNormalizationAndParsing) {
+  using namespace panel::sites;
+  EXPECT_EQ(normalizeDomain(" Example.COM "), "example.com");
+  EXPECT_EQ(normalizeDomain("example.com:8080"), "example.com:8080");
+  EXPECT_EQ(normalizeDomain("*.Example.com"), "*.example.com");
+  EXPECT_THROW(normalizeDomain("http://a.com"), ApiError);
+  EXPECT_THROW(normalizeDomain("a b.com"), ApiError);
+  EXPECT_THROW(normalizeDomain("a.com:99999"), ApiError);
+  EXPECT_THROW(normalizeDomain("a..b.com"), ApiError);
+  EXPECT_THROW(normalizeDomain("a*.com"), ApiError);
+
+  Json body = Json::object();
+  body["domains"] = "A.com\nb.com:8080, a.com";
+  auto list = parseDomains(body);
+  ASSERT_EQ(list.size(), 2u);
+  EXPECT_EQ(list.arr()[0].str(), "a.com");
+  EXPECT_EQ(list.arr()[1].str(), "b.com:8080");
+  EXPECT_THROW(parseDomains(Json::object()), ApiError);
+  std::string host, port;
+  splitDomain("b.com:8080", host, port);
+  EXPECT_EQ(host, "b.com");
+  EXPECT_EQ(port, "8080");
+}
+
+TEST(PanelSites, SettingsDefaultsValidationAndMerge) {
+  using namespace panel::sites;
+  auto def = defaultSettings();
+  EXPECT_EQ(def.at("index_files").size(), 2u);
+  EXPECT_FALSE(def.at("gzip").at("enabled").asBool());
+  EXPECT_EQ(def.at("gzip").at("level").asInt(), 5);
+  EXPECT_TRUE(def.at("http2").asBool());
+  EXPECT_EQ(def.at("expire_action").str(), "stop");
+
+  // Partial patches keep the defaults of untouched nested keys.
+  auto merged = mergeSettings(def, Json::parse(R"({
+    "gzip": {"enabled": true, "level": 7},
+    "index_files": ["home.html", "index.html"],
+    "http2": false,
+    "static_cache": {"enabled": true, "expires": "12h"},
+    "redirects": [{"from": "/old", "to": "/new", "code": 302}],
+    "response_headers": [{"k": "X-Frame-Options", "v": "SAMEORIGIN"}],
+    "rate_limit": {"enabled": true, "rate": 30},
+    "bandwidth_limit": {"enabled": true, "speed": "2m"},
+    "hotlink": {"enabled": true, "allow": ["example.com"]},
+    "ip_rules": {"deny": ["1.2.3.4", "10.0.0.0/8"]},
+    "expire_action": "none"
+  })"));
+  EXPECT_TRUE(merged.at("gzip").at("enabled").asBool());
+  EXPECT_EQ(merged.at("gzip").at("level").asInt(), 7);
+  EXPECT_EQ(merged.at("gzip").at("min_length").asInt(), 1024);
+  EXPECT_FALSE(merged.at("http2").asBool());
+  EXPECT_EQ(merged.at("static_cache").at("expires").str(), "12h");
+  EXPECT_EQ(merged.at("redirects").arr()[0].at("code").asInt(), 302);
+  EXPECT_EQ(merged.at("rate_limit").at("burst").asInt(), 20);
+  EXPECT_EQ(merged.at("hotlink").at("allow").arr()[0].str(), "example.com");
+  EXPECT_EQ(merged.at("ip_rules").at("deny").size(), 2u);
+  EXPECT_EQ(merged.at("expire_action").str(), "none");
+
+  // Invalid values are rejected with 400 (ApiError default status).
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"bogus":1})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"gzip":{"level":99}})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"index_files":["a b.html"]})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"run_dir":"../etc"})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"static_cache":{"expires":"forever"}})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"redirects":[{"from":"x","to":"/y"}]})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"response_headers":[{"k":"X-A","v":"bad;value"}]})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"bandwidth_limit":{"speed":"fast"}})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"error_pages":[{"code":200,"path":"/x"}]})")), ApiError);
+  // Stored documents are normalised leniently so unknown legacy keys are ignored.
+  auto lenient = normalizeSettings(Json::parse(R"({"future_key":true,"gzip":{"enabled":true}})"), false);
+  EXPECT_FALSE(lenient.contains("future_key"));
+  EXPECT_TRUE(lenient.at("gzip").at("enabled").asBool());
+}
+
+TEST(PanelSites, ProxyRulesAndLegacyRewrite) {
+  using namespace panel::sites;
+  auto rules = parseProxyRules(Json::parse(R"([
+    {"path": "/api", "target": "/api"},
+    {"path": "/ws", "target": "/ws", "opts": {"websocket": true, "timeout": 120}},
+    {"path": "/static", "match_type": "exact", "target": "http://127.0.0.1:8080/assets"},
+    {"path": "^/img/.*", "match_type": "regex", "target": "/img", "enabled": false}
+  ])"));
+  ASSERT_EQ(rules.size(), 4u);
+  EXPECT_EQ(rules[0].matchType, "prefix");
+  EXPECT_EQ(rules[1].opts.at("websocket").asBool(), true);
+  EXPECT_EQ(rules[1].opts.at("timeout").asInt(), 120);
+  EXPECT_EQ(rules[2].matchType, "exact");
+  EXPECT_EQ(rules[2].target, "http://127.0.0.1:8080/assets");
+  EXPECT_FALSE(rules[3].enabled);
+
+  // Only enabled prefix rules with a relative target and no options fit {from,to}.
+  auto legacy = legacyRewriteFromRules(rules);
+  ASSERT_EQ(legacy.size(), 1u);
+  EXPECT_EQ(legacy.arr()[0].at("from").str(), "/api");
+  EXPECT_EQ(legacy.arr()[0].at("to").str(), "/api");
+
+  auto fromLegacy = legacyRewriteToRules(Json::parse(R"([{"from": "/old", "to": "/new"}])"));
+  ASSERT_EQ(fromLegacy.size(), 1u);
+  EXPECT_EQ(fromLegacy[0].path, "/old");
+  EXPECT_EQ(fromLegacy[0].target, "/new");
+  EXPECT_EQ(legacyRewriteFromRules(fromLegacy).size(), 1u);
+
+  EXPECT_THROW(parseProxyRules(Json::parse(R"([{"path": "api", "target": "/x"}])")), ApiError);
+  EXPECT_THROW(parseProxyRules(Json::parse(R"([{"path": "/api", "target": "/x;rm"}])")), ApiError);
+  EXPECT_THROW(parseProxyRules(Json::parse(R"([{"path": "/api", "target": "ftp://x/y"}])")), ApiError);
+  EXPECT_THROW(parseProxyRules(Json::parse(R"([{"path": "/api", "match_type": "glob", "target": "/x"}])")), ApiError);
+  EXPECT_THROW(parseProxyRules(Json::parse(R"([{"path": "/api", "target": "/x", "opts": {"bogus": 1}}])")), ApiError);
+  EXPECT_THROW(parseProxyRules(Json::parse(R"({"path": "/api"})")), ApiError);
+}
+
+TEST(PanelSites, MigrationBackfillsLegacyRows) {
+  ensureDb();
+  using namespace panel::sites;
+  EXPECT_GE(schemaVersion(), 12);
+  int64_t sid = db().insert(
+      "INSERT INTO sites(name,type,domains,root,proxy_target,proxy_opts,rewrite,ssl,ssl_mode,force_https,"
+      "rewrite_rules,waf,remark,enabled,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      {"legacy-backfill-" + std::to_string(util::nowMs()), "proxy",
+       R"(["Old.Example.com","old.example.com:8080"])", "/www/wwwroot/legacy", "http://127.0.0.1:3000", "{}",
+       R"([{"from":"/api","to":"/api"},{"from":"/static","to":"/static"}])", "0", "", "0", "", "0", "", "1",
+       "1700000000"});
+  std::string sidStr = std::to_string(sid);
+  db().insert("DELETE FROM site_domains WHERE site_id=?", {sidStr});
+  db().insert("DELETE FROM proxy_rules WHERE site_id=?", {sidStr});
+  db().insert("DELETE FROM site_versions WHERE site_id=?", {sidStr});
+  EXPECT_GE(backfillSiteModel(), 1);
+
+  auto domains = db().query("SELECT * FROM site_domains WHERE site_id=? ORDER BY id", {sidStr});
+  ASSERT_EQ(domains.size(), 2u);
+  EXPECT_EQ(domains[0].get("host"), "old.example.com");
+  EXPECT_EQ(domains[0].getInt("port"), 0);
+  EXPECT_EQ(domains[0].getInt("is_primary"), 1);
+  EXPECT_EQ(domains[1].get("host"), "old.example.com");
+  EXPECT_EQ(domains[1].getInt("port"), 8080);
+  EXPECT_EQ(domains[1].getInt("is_primary"), 0);
+
+  auto rules = loadProxyRules(sid);
+  ASSERT_EQ(rules.size(), 2u);
+  EXPECT_EQ(rules[0].path, "/api");
+  EXPECT_EQ(rules[0].target, "/api");
+  EXPECT_EQ(rules[1].path, "/static");
+  EXPECT_EQ(rules[1].sort, 1);
+
+  auto s = loadSite(sidStr);
+  EXPECT_EQ(s.type, "proxy");
+  EXPECT_EQ(s.settings.at("index_files").size(), 2u);
+  EXPECT_EQ(s.domains.size(), 2u);
+  auto versions = listSiteVersions(sid);
+  ASSERT_GE(versions.size(), 1u);
+  EXPECT_EQ(versions.arr()[0].at("action").str(), "migrate");
+
+  // Idempotent: a second run does not duplicate rows.
+  backfillSiteModel();
+  EXPECT_EQ(db().query("SELECT id FROM site_domains WHERE site_id=?", {sidStr}).size(), 2u);
+  EXPECT_EQ(db().query("SELECT id FROM proxy_rules WHERE site_id=?", {sidStr}).size(), 2u);
+  EXPECT_EQ(db().query("SELECT id FROM site_versions WHERE site_id=?", {sidStr}).size(), 1u);
+
+  deleteSite(sid);
+  EXPECT_TRUE(db().query("SELECT id FROM sites WHERE id=?", {sidStr}).empty());
+  EXPECT_TRUE(db().query("SELECT id FROM site_domains WHERE site_id=?", {sidStr}).empty());
+  EXPECT_TRUE(db().query("SELECT id FROM proxy_rules WHERE site_id=?", {sidStr}).empty());
+  EXPECT_TRUE(db().query("SELECT id FROM site_versions WHERE site_id=?", {sidStr}).empty());
+}
+
+TEST(PanelSites, SiteLifecycleKeepsChildTablesInSync) {
+  ensureDb();
+  using namespace panel::sites;
+  std::string suffix = std::to_string(util::nowMs());
+  Site s;
+  s.name = "unit-site-" + suffix;
+  s.type = "static";
+  s.enabled = 1;
+  s.created = util::nowSec();
+  s.settings = defaultSettings();
+  fillFromBody(s, Json::parse(R"({"domains":["unit.example.com","unit.example.com:8443"],
+    "root":"/www/wwwroot/unit-site","proxy_target":"http://127.0.0.1:3000"})"));
+  ASSERT_GT(insertSite(s), 0);
+  std::string sid = std::to_string(s.id);
+
+  auto loaded = loadSite(sid);
+  EXPECT_EQ(loaded.domains.size(), 2u);
+  EXPECT_EQ(db().query("SELECT id FROM site_domains WHERE site_id=?", {sid}).size(), 2u);
+  auto j = siteJson(loaded);
+  EXPECT_TRUE(j.at("settings").at("gzip").isObject());
+  EXPECT_FALSE(j.at("default_site").asBool());
+  EXPECT_EQ(j.at("expires_at").asInt(), 0);
+  EXPECT_EQ(j.at("domain_details").size(), 2u);
+
+  // Settings + proxy rules + default + expiry through one update.
+  fillFromBody(loaded, Json::parse(R"({"type":"proxy","settings":{"gzip":{"enabled":true}},
+    "default_site":true,"expires_at":"1700000000",
+    "proxy_rules":[{"path":"/api","target":"/api"},
+                   {"path":"/ws","target":"/ws","opts":{"websocket":true}}]})"));
+  updateSite(loaded);
+  auto again = loadSite(sid);
+  EXPECT_TRUE(again.settings.at("gzip").at("enabled").asBool());
+  ASSERT_EQ(again.proxyRules.size(), 2u);
+  EXPECT_EQ(again.rewrite.size(), 1u); // legacy mirror holds only the plain rule
+  EXPECT_EQ(loadProxyRules(s.id).size(), 2u);
+  EXPECT_EQ(again.defaultSite, 1);
+  EXPECT_EQ(again.expiresAt, 1700000000LL);
+  EXPECT_TRUE(siteJson(again).at("expired").asBool());
+
+  // Only one default site at a time.
+  Site other;
+  other.name = "unit-other-" + suffix;
+  other.type = "static";
+  other.enabled = 1;
+  other.created = util::nowSec();
+  other.settings = defaultSettings();
+  fillFromBody(other, Json::parse(R"({"domains":["other.example.com"],"root":"/www/wwwroot/unit-other","default_site":true})"));
+  insertSite(other);
+  EXPECT_EQ(loadSite(sid).defaultSite, 0);
+  EXPECT_EQ(loadSite(std::to_string(other.id)).defaultSite, 1);
+
+  // Snapshots: written, listed and readable.
+  recordSiteVersion(again, "server { listen 80; }", "settings", "tester");
+  auto versions = listSiteVersions(s.id);
+  ASSERT_GE(versions.size(), 1u);
+  int64_t vid = versions.arr()[0].at("id").asInt();
+  std::string snapshot;
+  Json meta;
+  ASSERT_TRUE(readSiteVersion(s.id, vid, snapshot, &meta));
+  EXPECT_EQ(meta.at("action").str(), "settings");
+  Json snap = Json::parse(snapshot);
+  EXPECT_EQ(snap.at("type").str(), "proxy");
+  EXPECT_EQ(snap.at("proxy_rules").size(), 2u);
+  EXPECT_TRUE(snap.at("settings").at("gzip").at("enabled").asBool());
+  EXPECT_FALSE(readSiteVersion(other.id, vid, snapshot));
+
+  // Restoring a snapshot through fillFromBody brings the model back.
+  Site restored = again;
+  restored.enabled = 1;
+  fillFromBody(restored, Json::parse(R"({"settings":{"gzip":{"enabled":false}},"proxy_rules":[],"default_site":false})"));
+  updateSite(restored);
+  EXPECT_TRUE(loadSite(sid).proxyRules.empty());
+  fillFromBody(restored, snap);
+  updateSite(restored);
+  auto back = loadSite(sid);
+  EXPECT_EQ(back.proxyRules.size(), 2u);
+  EXPECT_TRUE(back.settings.at("gzip").at("enabled").asBool());
+
+  deleteSite(other.id);
+  deleteSite(s.id);
+  EXPECT_TRUE(db().query("SELECT id FROM sites WHERE id=?", {sid}).empty());
+  EXPECT_TRUE(db().query("SELECT id FROM proxy_rules WHERE site_id=?", {sid}).empty());
+}
+
+TEST(PanelSites, RenderKeepsLegacyOutputAndSupportsNewRules) {
+  using namespace panel::sites;
+  auto nginx = makeWebServer("nginx");
+  Site s;
+  s.name = "render-unit";
+  s.type = "proxy";
+  s.domains = Json::parse(R"(["a.example.com","www.a.example.com:8080"])");
+  s.proxyTarget = "http://127.0.0.1:3000/";
+  s.proxyOpts = Json::parse(R"({"websocket":true,"send_host":"$http_host","timeout":120,"buffering":false})");
+  s.rewrite = Json::parse(R"([{"from":"/api","to":"/api"},{"from":"/static","to":"/static"}])");
+  s.proxyRules = legacyRewriteToRules(s.rewrite);
+  s.settings = defaultSettings();
+  s.enabled = 1;
+  auto conf = renderConf(s, nginx);
+  EXPECT_NE(conf.find("server_name a.example.com www.a.example.com;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 8080;"), std::string::npos);
+  EXPECT_NE(conf.find("location ^~ /api {"), std::string::npos);
+  EXPECT_NE(conf.find("proxy_pass http://127.0.0.1:3000/api;"), std::string::npos);
+  EXPECT_NE(conf.find("location ^~ /static {"), std::string::npos);
+  EXPECT_NE(conf.find("proxy_buffering off;"), std::string::npos);
+  EXPECT_NE(conf.find("proxy_read_timeout 120s;"), std::string::npos);
+  EXPECT_NE(conf.find("proxy_set_header Upgrade $http_upgrade;"), std::string::npos);
+  EXPECT_EQ(conf.find("http2 on;"), std::string::npos);
+  EXPECT_EQ(conf.find("access_by_lua_file"), std::string::npos);
+  EXPECT_EQ(conf.find("root "), std::string::npos);
+  // The legacy rewrite locations keep their original order before location /.
+  EXPECT_LT(conf.find("location ^~ /api {"), conf.find("location ^~ /static {"));
+  EXPECT_LT(conf.find("location ^~ /static {"), conf.find("\n    location / {\n"));
+
+  Site st;
+  st.name = "render-static";
+  st.type = "static";
+  st.root = "/www/wwwroot/render-static";
+  st.domains = Json::parse(R"(["static.example.com"])");
+  st.settings = mergeSettings(defaultSettings(), Json::parse(R"({"index_files":["home.html"],"http2":false})"));
+  st.ssl = 1;
+  st.forceHttps = 1;
+  st.waf = 1;
+  st.enabled = 1;
+  auto c2 = renderConf(st, makeWebServer("openresty"));
+  EXPECT_NE(c2.find("index home.html;"), std::string::npos);
+  EXPECT_NE(c2.find("return 301 https://$host$request_uri;"), std::string::npos);
+  EXPECT_EQ(c2.find("http2 on;"), std::string::npos);
+  EXPECT_NE(c2.find("access_by_lua_file"), std::string::npos);
+  EXPECT_NE(c2.find("ssl_certificate " + certPath("render-static") + ";"), std::string::npos);
+  EXPECT_NE(c2.find("try_files $uri $uri/ =404;"), std::string::npos);
+
+  // Exact/regex rules, absolute targets and per-rule option overrides.
+  Site r = s;
+  r.proxyRules = parseProxyRules(Json::parse(R"([
+    {"path":"/exact","match_type":"exact","target":"http://10.0.0.5:9000/x","opts":{"buffering":true}},
+    {"path":"^/re/(.*)$","match_type":"regex","target":"/internal/$1","opts":{"timeout":30,"buffering":true,"send_host":"backend.local"}}
+  ])"));
+  auto c3 = renderConf(r, nginx);
+  EXPECT_NE(c3.find("location = /exact {"), std::string::npos);
+  EXPECT_NE(c3.find("proxy_pass http://10.0.0.5:9000/x;"), std::string::npos);
+  EXPECT_NE(c3.find("location ~ ^/re/(.*)$ {"), std::string::npos);
+  EXPECT_NE(c3.find("proxy_pass http://127.0.0.1:3000/internal/$1;"), std::string::npos);
+  EXPECT_NE(c3.find("proxy_read_timeout 30s;"), std::string::npos);
+  EXPECT_NE(c3.find("proxy_set_header Host backend.local;"), std::string::npos);
+
+  // A disabled rule is skipped and injection attempts are refused at render time.
+  Site bad = s;
+  ProxyRule off;
+  off.path = "/off";
+  off.target = "/off";
+  off.enabled = false;
+  bad.proxyRules = {off};
+  EXPECT_EQ(renderConf(bad, nginx).find("location ^~ /off"), std::string::npos);
+  ProxyRule evil;
+  evil.path = "/x";
+  evil.target = "/x;include /etc/passwd";
+  bad.proxyRules = {evil};
+  EXPECT_THROW(renderConf(bad, nginx), ApiError);
 }
