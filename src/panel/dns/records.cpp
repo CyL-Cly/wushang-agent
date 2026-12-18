@@ -116,6 +116,29 @@ bool loadZone(const std::string &zoneRowId, ZoneRef &out, std::string &err) {
   return true;
 }
 
+bool findZoneForHost(const std::string &fqdn, ZoneRef &out, std::string &err) {
+  std::string host = lowerStr(util::trim(fqdn));
+  while (!host.empty() && host.back() == '.') host.pop_back();
+  if (host.empty()) {
+    err = "缺少域名";
+    return false;
+  }
+  std::string bestId, bestDomain;
+  for (auto &r : db().query("SELECT id,domain FROM dns_zones WHERE lost=0 AND authoritative=1")) {
+    std::string d = lowerStr(r.get("domain"));
+    bool match = host == d || util::endsWith(host, "." + d);
+    if (match && d.size() > bestDomain.size()) {
+      bestDomain = d;
+      bestId = r.get("id");
+    }
+  }
+  if (bestId.empty()) {
+    err = "域名 " + host + " 未托管在已同步的 DNS 账号中";
+    return false;
+  }
+  return loadZone(bestId, out, err);
+}
+
 bool supportedRecordType(const std::string &type) {
   static const std::set<std::string> kTypes = {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"};
   return kTypes.count(upperStr(util::trim(type))) > 0;

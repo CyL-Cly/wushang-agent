@@ -1,10 +1,13 @@
 // DNS accounts, zone synchronisation and the certificate centre.
 #include "api.hpp"
+#include "api_dns_auto.hpp"
 #include "auth/auth.hpp"
 #include "core/audit.hpp"
+#include "dns/automation.hpp"
 #include "dns/catalog.hpp"
 #include "dns/credentials.hpp"
 #include "dns/provider.hpp"
+#include "dns/records.hpp"
 #include "dns/sync.hpp"
 #include "ssl/cert.hpp"
 #include "ssl/issue.hpp"
@@ -1367,6 +1370,7 @@ void resetInterruptedCerts() {
 void startDnsSchedulers() {
   dns::startSyncScheduler();
   ssl::startRenewalScheduler();
+  dns::startAutomationScheduler();
 }
 
 void registerDnsRoutes() {
@@ -1383,6 +1387,18 @@ void registerDnsRoutes() {
   r.add("GET", "/api/dns/domains", dnsDomains);
   r.add("GET", "/api/dns/zones", dnsZones);
   r.add("POST", "/api/dns/zones/:id", dnsZoneUpdate);
+  // DNS records (static paths must be registered before the :id routes).
+  r.add("GET", "/api/dns/records", dnsRecords);
+  r.add("POST", "/api/dns/records", dnsRecordAdd);
+  r.add("POST", "/api/dns/records/sync", dnsRecordsSync);
+  r.add("POST", "/api/dns/records/batch", dnsRecordsBatch);
+  r.add("POST", "/api/dns/records/import", dnsRecordsImport);
+  r.add("GET", "/api/dns/records/export", dnsRecordsExport);
+  r.add("GET", "/api/dns/records/history", dnsRecordsHistory);
+  r.add("POST", "/api/dns/records/check", dnsRecordsCheck);
+  r.add("POST", "/api/dns/records/replace-ip", dnsRecordsReplaceIp);
+  r.add("POST", "/api/dns/records/:id", dnsRecordUpdate);
+  r.add("DELETE", "/api/dns/records/:id", dnsRecordDel);
   r.add("GET", "/api/dns/certs", dnsCerts);
   r.add("POST", "/api/dns/certs/issue", dnsCertsIssue);
   r.add("POST", "/api/dns/certs/renew", dnsCertsRenew);
@@ -1401,6 +1417,7 @@ void registerDnsRoutes() {
   r.add("POST", "/api/certificates/:id/rollback", dnsCertRollback);
   r.add("GET", "/api/certificates/:id/download", dnsCertDownload);
   r.add("POST", "/api/certificates/:id/panel", dnsCertPanel);
+  registerDnsAutomationRoutes();
 }
 
 } // namespace panel

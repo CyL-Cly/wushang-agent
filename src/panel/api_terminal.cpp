@@ -1,6 +1,7 @@
 #include "api.hpp"
 #include "audit.hpp"
 #include "auth.hpp"
+#include <algorithm>
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>

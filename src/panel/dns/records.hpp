@@ -26,6 +26,9 @@ struct ZoneRef {
 // Loads a zone row; returns false and fills `err` when it does not exist.
 bool loadZone(const std::string &zoneRowId, ZoneRef &out, std::string &err);
 
+// Finds the authoritative zone that hosts `fqdn` (longest suffix match).
+bool findZoneForHost(const std::string &fqdn, ZoneRef &out, std::string &err);
+
 // True for the record types the panel manages.
 bool supportedRecordType(const std::string &type);
 

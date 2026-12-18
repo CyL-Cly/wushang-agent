@@ -184,6 +184,95 @@ CREATE TABLE IF NOT EXISTS dns_record_history(
   t INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_dns_record_history_zone ON dns_record_history(zone_id, t);
 )SQL"},
+
+    {11, "dns-automation",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS ddns_rules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  zone_id INTEGER NOT NULL DEFAULT 0,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  record_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT 'A',
+  source TEXT NOT NULL DEFAULT 'public4',
+  iface TEXT NOT NULL DEFAULT '',
+  interval INTEGER NOT NULL DEFAULT 300,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_ip TEXT NOT NULL DEFAULT '',
+  last_run INTEGER NOT NULL DEFAULT 0,
+  last_change INTEGER NOT NULL DEFAULT 0,
+  last_result TEXT NOT NULL DEFAULT '',
+  last_ok INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(zone_id, name, type));
+CREATE INDEX IF NOT EXISTS idx_ddns_rules_zone ON ddns_rules(zone_id);
+CREATE TABLE IF NOT EXISTS ddns_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_id INTEGER NOT NULL DEFAULT 0,
+  t INTEGER NOT NULL DEFAULT 0,
+  old_ip TEXT NOT NULL DEFAULT '',
+  new_ip TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 0,
+  verified INTEGER NOT NULL DEFAULT -1,
+  message TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_ddns_history_rule ON ddns_history(rule_id, t);
+CREATE TABLE IF NOT EXISTS failover_rules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  zone_id INTEGER NOT NULL DEFAULT 0,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  record_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT 'A',
+  primary_ip TEXT NOT NULL DEFAULT '',
+  backups TEXT NOT NULL DEFAULT '[]',
+  proto TEXT NOT NULL DEFAULT 'http',
+  port INTEGER NOT NULL DEFAULT 80,
+  path TEXT NOT NULL DEFAULT '/',
+  check_host TEXT NOT NULL DEFAULT '',
+  expect_status TEXT NOT NULL DEFAULT '',
+  expect_body TEXT NOT NULL DEFAULT '',
+  interval INTEGER NOT NULL DEFAULT 60,
+  timeout INTEGER NOT NULL DEFAULT 5,
+  fail_threshold INTEGER NOT NULL DEFAULT 3,
+  recover_threshold INTEGER NOT NULL DEFAULT 5,
+  cooldown INTEGER NOT NULL DEFAULT 600,
+  auto_failback INTEGER NOT NULL DEFAULT 1,
+  mode TEXT NOT NULL DEFAULT 'auto',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  active_ip TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'unknown',
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  ok_count INTEGER NOT NULL DEFAULT 0,
+  last_check INTEGER NOT NULL DEFAULT 0,
+  last_latency INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_switch INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(zone_id, name, type));
+CREATE INDEX IF NOT EXISTS idx_failover_rules_zone ON failover_rules(zone_id);
+CREATE TABLE IF NOT EXISTS failover_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_id INTEGER NOT NULL DEFAULT 0,
+  t INTEGER NOT NULL DEFAULT 0,
+  event TEXT NOT NULL DEFAULT '',
+  from_ip TEXT NOT NULL DEFAULT '',
+  to_ip TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_failover_history_rule ON failover_history(rule_id, t);
+CREATE TABLE IF NOT EXISTS health_checks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_id INTEGER NOT NULL DEFAULT 0,
+  t INTEGER NOT NULL DEFAULT 0,
+  target_ip TEXT NOT NULL DEFAULT '',
+  ok INTEGER NOT NULL DEFAULT 0,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  status_code INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_health_checks_rule ON health_checks(rule_id, t);
+)SQL"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
