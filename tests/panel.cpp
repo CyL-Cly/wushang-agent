@@ -104,10 +104,14 @@ TEST(PanelCrypto, UnsealRejectsTamperedCiphertext) {
   ASSERT_TRUE(crypto::ensureMasterKey(err)) << err;
   std::string blob;
   ASSERT_TRUE(crypto::seal("payload", blob));
-  std::string tampered = blob;
-  tampered[tampered.size() - 2] = tampered[tampered.size() - 2] == 'A' ? 'B' : 'A';
-  std::string out;
-  EXPECT_FALSE(crypto::unseal(tampered, out));
+  // 篡改 base64 中段的符号：末尾符号只承载填充位，改动后可能解码出完全相同的
+  // 字节，导致该用例偶发失败，因此固定在中间位置翻转。
+  for (size_t pos : {blob.size() / 2, blob.size() / 2 + 3}) {
+    std::string tampered = blob;
+    tampered[pos] = tampered[pos] == 'A' ? 'B' : 'A';
+    std::string out;
+    EXPECT_FALSE(crypto::unseal(tampered, out)) << "pos=" << pos;
+  }
 }
 
 TEST(PanelCrypto, Argon2idHashVerifiesAndRejects) {

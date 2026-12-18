@@ -9,25 +9,20 @@
 #include "selfcert.hpp"
 #include "setup.hpp"
 #include "store.hpp"
+#include "web_assets.hpp"
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
-
-namespace panel::web {
-extern const unsigned char kIndexHtml[];
-extern const unsigned long kIndexHtmlSize;
-extern const unsigned char kAppJs[];
-extern const unsigned long kAppJsSize;
-extern const unsigned char kStyleCss[];
-extern const unsigned long kStyleCssSize;
-} // namespace panel::web
 
 namespace panel {
 namespace {
@@ -62,37 +57,85 @@ Response genericNotFound() {
   return r;
 }
 
+bool gzipCompress(const std::string &in, std::string &out) {
+  z_stream zs{};
+  if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+  zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
+  zs.avail_in = uInt(in.size());
+  out.resize(in.size() / 2 + 256);
+  int rc = Z_OK;
+  while (rc == Z_OK) {
+    if (zs.total_out >= out.size()) out.resize(out.size() * 2);
+    zs.next_out = reinterpret_cast<Bytef *>(&out[zs.total_out]);
+    zs.avail_out = uInt(out.size() - zs.total_out);
+    rc = deflate(&zs, Z_FINISH);
+  }
+  size_t total = size_t(zs.total_out);
+  deflateEnd(&zs);
+  if (rc != Z_STREAM_END) return false;
+  out.resize(total);
+  return true;
+}
+
+std::mutex g_gzMu;
+std::unordered_map<const unsigned char *, std::string> g_gzCache;
+
+// Returns the gzip-compressed body of an embedded text asset (cached after the
+// first request), or nullptr when compression is not worthwhile.
+const std::string *gzippedAsset(const panel::web::WebAsset &asset, const std::string &raw) {
+  std::lock_guard<std::mutex> lock(g_gzMu);
+  auto it = g_gzCache.find(asset.data);
+  if (it != g_gzCache.end()) return &it->second;
+  std::string packed;
+  if (!gzipCompress(raw, packed) || packed.size() >= raw.size()) return nullptr;
+  auto ins = g_gzCache.emplace(asset.data, std::move(packed));
+  return &ins.first->second;
+}
+
+constexpr const char *kStaticCsp =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'";
+
 Response serveStatic(const Request &req) {
-  const unsigned char *data = nullptr;
-  unsigned long size = 0;
-  std::string type;
-  if (req.path == "/" || req.path == "/index.html") {
-    data = web::kIndexHtml;
-    size = web::kIndexHtmlSize;
-    type = "text/html; charset=utf-8";
-  } else if (req.path == "/app.js") {
-    data = web::kAppJs;
-    size = web::kAppJsSize;
-    type = "application/javascript; charset=utf-8";
-  } else if (req.path == "/style.css") {
-    data = web::kStyleCss;
-    size = web::kStyleCssSize;
-    type = "text/css; charset=utf-8";
-  } else if (req.path == "/favicon.ico") {
-    Response r;
-    r.status = 204;
-    r.content_type = "image/x-icon";
-    return r;
-  } else {
+  std::string path = req.path == "/" ? "/index.html" : req.path;
+  if (path.find("..") != std::string::npos || path.find('\\') != std::string::npos || path.find('%') != std::string::npos)
+    return genericNotFound();
+  const panel::web::WebAsset *asset = nullptr;
+  for (int i = 0; i < panel::web::kAssetCount; i++) {
+    if (path == panel::web::kAssets[i].path) {
+      asset = &panel::web::kAssets[i];
+      break;
+    }
+  }
+  if (!asset) {
+    if (path == "/favicon.ico") {
+      Response r;
+      r.status = 204;
+      r.content_type = "image/x-icon";
+      r.headers["Cache-Control"] = "public, max-age=86400";
+      return r;
+    }
     return genericNotFound();
   }
   Response r;
   r.status = 200;
-  r.content_type = type;
-  r.body.assign(reinterpret_cast<const char *>(data), size_t(size));
+  r.content_type = asset->content_type;
+  r.body.assign(reinterpret_cast<const char *>(asset->data), size_t(asset->size));
+  // Vite 产物文件名带内容哈希：/assets/* 可长期强缓存，入口页每次协商以便升级后立即生效。
+  r.headers["Cache-Control"] = util::startsWith(path, "/assets/") ? "public, max-age=31536000, immutable" : "no-cache";
+  r.headers["X-Content-Type-Options"] = "nosniff";
   r.headers["X-Frame-Options"] = "DENY";
   r.headers["Referrer-Policy"] = "no-referrer";
-  r.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'";
+  r.headers["Content-Security-Policy"] = kStaticCsp;
+  r.headers["Vary"] = "Accept-Encoding";
+  std::string ae = util::lower(req.header("accept-encoding"));
+  if (asset->compressible && asset->size > 512 && ae.find("gzip") != std::string::npos) {
+    if (const std::string *gz = gzippedAsset(*asset, r.body)) {
+      r.body = *gz;
+      r.headers["Content-Encoding"] = "gzip";
+    }
+  }
   return r;
 }
 

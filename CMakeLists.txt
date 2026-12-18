@@ -108,10 +108,16 @@ endif()
 if(NOT WIN32 AND NOT OPENWRT)
   set(PANEL_WEB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/panel-web)
   set(PANEL_WEB_EMBED ${CMAKE_CURRENT_BINARY_DIR}/panel_web_embed.cpp)
+  # 前端产物由 panel-web 的 Vite 构建生成（npm ci && npm run build）。
+  if(NOT EXISTS ${PANEL_WEB_DIR}/dist/index.html)
+    message(FATAL_ERROR "未找到 panel-web/dist/index.html：请先在 panel-web 目录执行 npm ci && npm run build")
+  endif()
+  file(GLOB_RECURSE PANEL_WEB_DIST_FILES CONFIGURE_DEPENDS "${PANEL_WEB_DIR}/dist/*")
   add_custom_command(
     OUTPUT ${PANEL_WEB_EMBED}
     COMMAND ${CMAKE_COMMAND} -DSRC_DIR=${PANEL_WEB_DIR} -DOUT=${PANEL_WEB_EMBED} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
-    DEPENDS ${PANEL_WEB_DIR}/index.html ${PANEL_WEB_DIR}/app.js ${PANEL_WEB_DIR}/style.css ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+    DEPENDS ${PANEL_WEB_DIST_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/panel/app/web_assets.hpp
     COMMENT "Embedding panel web assets")
   target_sources(core PRIVATE
     src/panel/json.hpp src/panel/util.cpp src/panel/store.cpp src/panel/http.cpp src/panel/api_common.cpp
@@ -149,6 +155,9 @@ if(NOT WIN32 AND NOT OPENWRT)
   if(PANEL_UTIL_LIBRARY)
     target_link_libraries(core PUBLIC ${PANEL_UTIL_LIBRARY})
   endif()
+  # 嵌入前端的静态资源支持按请求协商 gzip 压缩。
+  find_package(ZLIB REQUIRED)
+  target_link_libraries(core PUBLIC ZLIB::ZLIB)
 endif()
 add_executable(wushang-agent src/app/main.cpp)
 target_link_libraries(wushang-agent PRIVATE core)

@@ -1,0 +1,122 @@
+:root {
+  --ws-bg: #f3f5f9;
+  --ws-bg-card: #ffffff;
+  --ws-bg-soft: #f7f8fa;
+  --ws-border: #e5e7eb;
+  --ws-text: #1f2937;
+  --ws-text-2: #6b7280;
+  --ws-sidebar-bg: #0f172a;
+  --ws-sidebar-text: #cbd5e1;
+  --ws-sidebar-active: #2563eb;
+  --ws-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --ws-up: #16a34a;
+  --ws-down: #2563eb;
+}
+
+html[data-theme='dark'] {
+  --ws-bg: #101014;
+  --ws-bg-card: #18181c;
+  --ws-bg-soft: #1f1f24;
+  --ws-border: #2d2d35;
+  --ws-text: #e5e7eb;
+  --ws-text-2: #9ca3af;
+  --ws-sidebar-bg: #0b1220;
+  --ws-sidebar-text: #94a3b8;
+  --ws-sidebar-active: #3b82f6;
+  --ws-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --ws-up: #22c55e;
+  --ws-down: #60a5fa;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Helvetica Neue', Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ws-text);
+  background: var(--ws-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ws-page {
+  padding: 16px;
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+.ws-page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.ws-page-title {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.ws-card {
+  background: var(--ws-bg-card);
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+  box-shadow: var(--ws-shadow);
+}
+
+.ws-muted {
+  color: var(--ws-text-2);
+}
+
+.ws-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+}
+
+.ws-entry-url {
+  word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+}
+
+.ws-grid {
+  display: grid;
+  gap: 16px;
+}
+
+.ws-fade-enter-active,
+.ws-fade-leave-active {
+  transition: opacity 0.15s ease;
+}
+.ws-fade-enter-from,
+.ws-fade-leave-to {
+  opacity: 0;
+}

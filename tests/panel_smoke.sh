@@ -44,7 +44,27 @@ check "错误入口返回 404" "$(code "$BASE/")" "404"
 HDRS="$(curl -sk -m 10 -D - -o /dev/null "$BASE/")"
 if echo "$HDRS" | grep -qi 'wushang'; then bad "404 响应泄漏面板特征"; else ok "404 响应无面板特征"; fi
 check "正确入口返回首页" "$(code "$BASE/$ENTRY/")" "200"
-check "正确入口静态资源" "$(code "$BASE/$ENTRY/app.js")" "200"
+INDEX_HTML="$(curl -sk -m 10 "$BASE/$ENTRY/")"
+JS_ASSET="$(printf '%s' "$INDEX_HTML" | grep -oE 'assets/[A-Za-z0-9_.-]+\.js' | head -n1)"
+CSS_ASSET="$(printf '%s' "$INDEX_HTML" | grep -oE 'assets/[A-Za-z0-9_.-]+\.css' | head -n1)"
+if printf '%s' "$INDEX_HTML" | grep -q 'id="app"'; then ok "首页为 Vue 应用入口"; else bad "首页不是 Vue 应用入口"; fi
+if printf '%s' "$INDEX_HTML" | grep -q 'src="\./assets/'; then ok "静态资源使用相对路径适配入口前缀"; else bad "静态资源未使用相对路径"; fi
+[ -n "$JS_ASSET" ] && check "内嵌 JS 资源可访问" "$(code "$BASE/$ENTRY/$JS_ASSET")" "200" || bad "首页未引用 JS 资源"
+[ -n "$CSS_ASSET" ] && check "内嵌 CSS 资源可访问" "$(code "$BASE/$ENTRY/$CSS_ASSET")" "200" || bad "首页未引用 CSS 资源"
+if [ -n "$JS_ASSET" ]; then
+  JS_HDRS="$(curl -sk -m 10 -H 'Accept-Encoding: gzip' -D - -o "$DIR/js.gz" "$BASE/$ENTRY/$JS_ASSET")"
+  if printf '%s' "$JS_HDRS" | grep -qi '^content-encoding: gzip'; then ok "文本资源支持 gzip 压缩"; else bad "文本资源未启用 gzip"; fi
+  if gzip -t "$DIR/js.gz" 2>/dev/null; then ok "gzip 响应体完整"; else bad "gzip 响应体损坏"; fi
+  if printf '%s' "$JS_HDRS" | grep -qi '^cache-control: public, max-age=31536000, immutable'; then ok "哈希资源长期缓存"; else bad "哈希资源缺少长期缓存头"; fi
+  JS_PLAIN_HDRS="$(curl -sk -m 10 -H 'Accept-Encoding: identity' -D - -o /dev/null "$BASE/$ENTRY/$JS_ASSET")"
+  if printf '%s' "$JS_PLAIN_HDRS" | grep -qi '^content-type: application/javascript'; then ok "JS 资源类型正确"; else bad "JS 资源 Content-Type 错误"; fi
+fi
+HOME_HDRS="$(curl -sk -m 10 -D - -o /dev/null "$BASE/$ENTRY/")"
+if printf '%s' "$HOME_HDRS" | grep -qi "^content-security-policy: default-src 'self'"; then ok "首页返回严格 CSP"; else bad "首页缺少 CSP"; fi
+if printf '%s' "$HOME_HDRS" | grep -qi '^cache-control: no-cache'; then ok "入口页不使用强缓存"; else bad "入口页缓存策略错误"; fi
+check "旧版 app.js 已移除" "$(code "$BASE/$ENTRY/app.js")" "404"
+check "不存在的前端资源返回 404" "$(code "$BASE/$ENTRY/assets/not-exist.js")" "404"
+check "路径穿越被拒绝" "$(code --path-as-is "$BASE/$ENTRY/../assets/x.js")" "404"
 check "错误入口下的 API" "$(code "$BASE/api/overview")" "404"
 check "未登录访问 API" "$(code "$BASE/$ENTRY/api/overview")" "401"
 
