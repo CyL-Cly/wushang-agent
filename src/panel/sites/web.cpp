@@ -1,9 +1,21 @@
 #include "sites/web.hpp"
+#include "webserver/manager.hpp"
 #include <chrono>
 #include <thread>
 #include <unistd.h>
 
 namespace panel::sites {
+
+namespace {
+
+// Only the first line ("nginx version: openresty/1.27.1.2") carries the version;
+// the configure arguments below it contain slashes that would confuse parsing.
+std::string firstLine(const std::string &s) {
+  auto eol = s.find('\n');
+  return eol == std::string::npos ? s : s.substr(0, eol);
+}
+
+} // namespace
 
 WebServer makeWebServer(const std::string &id) {
   WebServer ws;
@@ -37,6 +49,47 @@ WebServer detectWebServer() {
   auto ws = makeWebServer("openresty");
   if (ws.installed) return ws;
   return makeWebServer("nginx");
+}
+
+WebCaps capsFromOutput(const std::string &vOut) {
+  WebCaps c;
+  auto args = webserver::parseConfigureArgs(vOut);
+  auto has = [&](const std::string &needle) {
+    for (const auto &a : args)
+      if (a == needle || util::startsWith(a, needle + "=")) return true;
+    return false;
+  };
+  c.gzip = !has("--without-http_gzip_module");
+  c.authBasic = !has("--without-http_auth_basic_module");
+  c.access = !has("--without-http_access_module");
+  c.referer = !has("--without-http_referer_module");
+  c.limitReq = !has("--without-http_limit_req_module");
+  c.http3 = has("--with-http_v3_module");
+  for (const auto &a : args)
+    if (util::lower(a).find("brotli") != std::string::npos) c.brotli = true;
+
+  std::string version = webserver::parseVersionBanner(firstLine(vOut));
+  // Unknown version: assume a current build so `http2 on;` stays the default.
+  if (!version.empty()) {
+    c.http2Directive = webserver::compareVersions(version, "1.25.1") >= 0;
+    if (c.http3) c.http3 = webserver::compareVersions(version, "1.25.0") >= 0;
+  }
+  return c;
+}
+
+WebCaps detectWebCaps(const WebServer &ws) {
+  WebCaps c;
+  if (!ws.installed) return c;
+  auto r = util::execArgs({ws.bin, "-V"}, 10);
+  return capsFromOutput(r.out);
+}
+
+std::string htpasswdDir(const WebServer &ws) {
+  return ws.prefix + (ws.isOpenResty ? "/nginx" : "") + "/conf/wushang/htpasswd";
+}
+
+std::string htpasswdFile(const WebServer &ws, const std::string &site) {
+  return htpasswdDir(ws) + "/" + site + ".htpasswd";
 }
 
 int64_t webPid(const WebServer &ws) {

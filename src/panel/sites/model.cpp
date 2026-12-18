@@ -178,7 +178,8 @@ Json siteJson(const Site &s) {
   j["default_site"] = s.defaultSite == 1;
   j["expires_at"] = s.expiresAt;
   j["expired"] = s.expiresAt > 0 && s.expiresAt <= util::nowSec();
-  j["settings"] = s.settings;
+  // Basic Auth hashes never leave the panel; snapshots keep the raw document.
+  j["settings"] = publicSettings(s.settings);
   j["created"] = s.created;
   std::string log = std::string(kWebLogs) + "/" + s.name + ".log";
   j["access_log"] = log;
