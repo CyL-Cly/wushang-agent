@@ -1,21 +1,17 @@
-// DNS provider accounts, domain listing and wildcard + apex certificate automation (acme.sh DNS-01).
+// DNS accounts, zone synchronisation and the certificate centre.
 #include "api.hpp"
+#include "auth/auth.hpp"
 #include "core/audit.hpp"
-#include "core/crypto.hpp"
+#include "dns/catalog.hpp"
 #include "dns/credentials.hpp"
 #include "dns/provider.hpp"
 #include "dns/sync.hpp"
+#include "ssl/cert.hpp"
+#include "ssl/issue.hpp"
 #include <algorithm>
-#include <cctype>
-#include <cstdio>
-#include <ctime>
-#include <curl/curl.h>
 #include <filesystem>
 #include <map>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <set>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -23,59 +19,11 @@ namespace fs = std::filesystem;
 namespace panel {
 namespace {
 
-// ------------------------- provider catalog -------------------------
+using dns::Provider;
 
-struct Field {
-  std::string key, label, hint;
-  bool secret = false;
-  bool required = true;
-};
-
-struct Provider {
-  std::string type, name, plugin;
-  bool canList = false;
-  std::vector<Field> fields;
-};
-
-const std::vector<Provider> &providers() {
-  static const std::vector<Provider> v = {
-      {"cloudflare", "Cloudflare", "dns_cf", true,
-       {{"api_token", "API Token", "推荐：具备 Zone:DNS:Edit 权限的 API Token", true, false},
-        {"email", "邮箱（Global API Key 方式）", "使用 API Token 时可留空", false, false},
-        {"api_key", "Global API Key", "使用 API Token 时可留空", true, false}}},
-      {"dnspod", "DNSPod（腾讯云）", "dns_dp", true,
-       {{"login_token_id", "ID", "DNSPod 控制台「用户中心 - 安全设置 - API 令牌」中的 ID", false, true},
-        {"login_token", "Token", "与 ID 配对的 Token", true, true}}},
-      {"aliyun", "阿里云 DNS", "dns_ali", true,
-       {{"access_key_id", "AccessKey ID", "需具备 AliyunDNSFullAccess 权限", false, true},
-        {"access_key_secret", "AccessKey Secret", "", true, true}}},
-      {"tencentcloud", "腾讯云 DNS（DNSPod API 3.0）", "dns_tencent", true,
-       {{"secret_id", "SecretId", "腾讯云访问密钥", false, true},
-        {"secret_key", "SecretKey", "", true, true}}},
-      {"godaddy", "GoDaddy", "dns_gd", true,
-       {{"api_key", "API Key", "GoDaddy 开发者中心创建的 Key", false, true},
-        {"api_secret", "API Secret", "", true, true}}},
-      {"huaweicloud", "华为云 DNS", "dns_huaweicloud", true,
-       {{"access_key", "AccessKey（AK）", "用于自动查询域名与解析管理", false, false},
-        {"secret_key", "SecretAccessKey（SK）", "与 AK 配对使用", true, false},
-        {"username", "用户名", "acme.sh 插件使用，可留空", false, false},
-        {"password", "密码", "acme.sh 插件使用，可留空", true, false},
-        {"domain_name", "账号名（Domain Name）", "acme.sh 插件使用，可留空", false, false},
-        {"region", "区域", "如 cn-north-4", false, false}}},
-      {"generic", "其他 acme.sh DNS 插件", "", false,
-       {{"plugin", "插件名", "如 dns_linode、dns_aws、dns_azure、dns_gcloud、dns_ovh 等", false, true},
-        {"env", "环境变量", "每行一条 KEY=VALUE，插件所需凭据", true, true}}},
-  };
-  return v;
-}
-
-const Provider *findProvider(const std::string &type) {
-  for (auto &p : providers())
-    if (p.type == type) return &p;
-  return nullptr;
-}
-
-std::string credOf(const Json &cred, const char *key) { return util::trim(cred.at(key).str()); }
+constexpr const char *kSslCron = "/etc/cron.d/wushang-panel-ssl";
+constexpr const char *kSslTimer = "/etc/systemd/system/wushang-panel-ssl.timer";
+constexpr const char *kSslService = "/etc/systemd/system/wushang-panel-ssl.service";
 
 // Accepts both numeric and string identifiers in request bodies.
 std::string idOf(const Json &body, const char *key) {
@@ -84,114 +32,8 @@ std::string idOf(const Json &body, const char *key) {
   return util::trim(v.str());
 }
 
-// Environment variables handed to acme.sh for the provider's DNS plugin.
-std::map<std::string, std::string> envFor(const Provider &p, const Json &cred) {
-  std::map<std::string, std::string> env;
-  if (p.type == "cloudflare") {
-    if (!credOf(cred, "api_token").empty()) {
-      env["CF_Token"] = credOf(cred, "api_token");
-    } else {
-      env["CF_Key"] = credOf(cred, "api_key");
-      env["CF_Email"] = credOf(cred, "email");
-    }
-  } else if (p.type == "dnspod") {
-    env["DP_Id"] = credOf(cred, "login_token_id");
-    env["DP_Key"] = credOf(cred, "login_token");
-  } else if (p.type == "aliyun") {
-    env["Ali_Key"] = credOf(cred, "access_key_id");
-    env["Ali_Secret"] = credOf(cred, "access_key_secret");
-  } else if (p.type == "tencentcloud") {
-    env["Tencent_SecretId"] = credOf(cred, "secret_id");
-    env["Tencent_SecretKey"] = credOf(cred, "secret_key");
-  } else if (p.type == "godaddy") {
-    env["GD_Key"] = credOf(cred, "api_key");
-    env["GD_Secret"] = credOf(cred, "api_secret");
-  } else if (p.type == "huaweicloud") {
-    env["HUAWEICLOUD_Username"] = credOf(cred, "username");
-    env["HUAWEICLOUD_Password"] = credOf(cred, "password");
-    env["HUAWEICLOUD_DomainName"] = credOf(cred, "domain_name");
-    env["HUAWEICLOUD_Region"] = credOf(cred, "region");
-    if (!credOf(cred, "access_key").empty()) {
-      env["HUAWEICLOUD_AccessKey"] = credOf(cred, "access_key");
-      env["HUAWEICLOUD_SecretKey"] = credOf(cred, "secret_key");
-    }
-  } else if (p.type == "generic") {
-    for (auto &line : util::splitLines(credOf(cred, "env"))) {
-      std::string l = util::trim(line);
-      if (l.empty() || l[0] == '#') continue;
-      auto eq = l.find('=');
-      if (eq == std::string::npos || eq == 0) continue;
-      std::string k = util::trim(l.substr(0, eq));
-      std::string v = util::trim(l.substr(eq + 1));
-      if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\'')))
-        v = v.substr(1, v.size() - 2);
-      bool okKey = !k.empty();
-      for (char c : k)
-        if (!(isalnum((unsigned char)c) || c == '_')) okKey = false;
-      if (okKey) env[k] = v;
-    }
-  }
-  // Empty values would confuse the acme.sh plugins; drop them.
-  for (auto it = env.begin(); it != env.end();) {
-    if (it->second.empty()) {
-      it = env.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  return env;
-}
-
-std::string pluginFor(const Provider &p, const Json &cred) {
-  if (p.type == "generic") {
-    std::string pl = credOf(cred, "plugin");
-    for (char c : pl)
-      if (!(isalnum((unsigned char)c) || c == '_' || c == '-')) return "";
-    return pl;
-  }
-  return p.plugin;
-}
-
-// ------------------------- provider domain listing -------------------------
-
-// Lists every publicly hosted zone of an account through the unified provider
-// layer (full pagination, signature, rate limit and permission handling live in
-// src/panel/dns/provider.cpp).
-std::vector<Json> providerDomains(const Provider &p, const Json &cred, std::string &err) {
-  std::vector<Json> out;
-  if (!p.canList) {
-    err = "该服务商暂不支持自动查询域名，请在申请证书时手动填写域名";
-    return out;
-  }
-  auto provider = dns::makeProvider(p.type, cred);
-  if (!provider) {
-    err = "该服务商暂不支持自动查询域名";
-    return out;
-  }
-  std::vector<dns::Zone> zones;
-  dns::Result res = provider->listZones(zones);
-  if (!res.ok) {
-    err = res.error;
-    return out;
-  }
-  for (auto &z : zones) {
-    Json o = Json::object();
-    o["domain"] = z.domain;
-    o["status"] = z.status.empty() ? "active" : z.status;
-    o["zone_id"] = z.zoneId;
-    o["record_count"] = z.recordCount;
-    Json ns = Json::array();
-    for (auto &n : z.nameServers) ns.push(n);
-    o["name_servers"] = ns;
-    out.push_back(o);
-  }
-  return out;
-}
-
 // ------------------------- accounts -------------------------
 
-// Credentials are sealed with the panel master key (AES-256-GCM) and bound to
-// the account id; see src/panel/dns/credentials.cpp.
 Json accountCred(const Db::Row &r) { return dns::loadCredentials(r); }
 
 void storeCred(const std::string &id, const Json &cred) {
@@ -212,7 +54,7 @@ Json accountJson(const Db::Row &r) {
   j["status"] = r.get("status", "active");
   j["last_sync"] = r.getInt("last_sync");
   j["last_error"] = r.get("last_error");
-  const Provider *p = findProvider(r.get("type"));
+  const Provider *p = dns::findProvider(r.get("type"));
   j["provider_name"] = p ? p->name : r.get("type");
   j["can_list"] = p ? p->canList : false;
   Json cred = accountCred(r);
@@ -246,7 +88,7 @@ std::shared_ptr<Task> startSyncTask(const std::string &accountId, const std::str
   opt.user = user;
   return startTask(
       "同步域名（账号 " + accountId + "）", "dns-sync",
-      [accountId](Task &t) {
+      [accountId, user](Task &t) {
         dns::SyncSummary summary;
         std::string err;
         t.append("同步账号 " + accountId + " 的托管域名…");
@@ -255,6 +97,9 @@ std::shared_ptr<Task> startSyncTask(const std::string &accountId, const std::str
           return 1;
         }
         t.append(summary.message);
+        // Newly discovered domains get their own certificate task.
+        int created = ssl::planAutoIssue(accountId, user);
+        if (created > 0) t.append("已创建 " + std::to_string(created) + " 个证书任务");
         return 0;
       },
       opt);
@@ -263,7 +108,7 @@ std::shared_ptr<Task> startSyncTask(const std::string &accountId, const std::str
 Response dnsProviders(Request &req) {
   (void)req;
   Json arr = Json::array();
-  for (auto &p : providers()) {
+  for (auto &p : dns::providers()) {
     Json o = Json::object();
     o["type"] = p.type;
     o["name"] = p.name;
@@ -295,7 +140,7 @@ Response dnsAccounts(Request &req) {
 Response dnsAccountAdd(Request &req) {
   auto body = req.json();
   std::string type = util::trim(body.at("type").str());
-  const Provider *p = findProvider(type);
+  const Provider *p = dns::findProvider(type);
   check(p, "不支持的 DNS 服务商类型");
   std::string name = util::trim(body.at("name").str());
   if (name.empty()) name = p->name;
@@ -307,16 +152,16 @@ Response dnsAccountAdd(Request &req) {
     if (f.required && v.empty()) fail("请填写 " + f.label);
     if (!v.empty()) clean[f.key] = v;
   }
-  if (type == "cloudflare" && credOf(clean, "api_token").empty() &&
-      (credOf(clean, "api_key").empty() || credOf(clean, "email").empty()))
+  if (type == "cloudflare" && dns::credOf(clean, "api_token").empty() &&
+      (dns::credOf(clean, "api_key").empty() || dns::credOf(clean, "email").empty()))
     fail("请填写 API Token，或同时填写邮箱与 Global API Key");
   if (type == "generic") {
-    check(!pluginFor(*p, clean).empty(), "插件名无效（仅允许字母、数字、下划线与连字符）");
-    check(!envFor(*p, clean).empty(), "请至少填写一条环境变量（KEY=VALUE）");
+    check(!dns::pluginFor(*p, clean).empty(), "插件名无效（仅允许字母、数字、下划线与连字符）");
+    check(!dns::envFor(*p, clean).empty(), "请至少填写一条环境变量（KEY=VALUE）");
   }
   if (type == "huaweicloud") {
-    bool ak = !credOf(clean, "access_key").empty() && !credOf(clean, "secret_key").empty();
-    bool user = !credOf(clean, "username").empty() && !credOf(clean, "password").empty();
+    bool ak = !dns::credOf(clean, "access_key").empty() && !dns::credOf(clean, "secret_key").empty();
+    bool user = !dns::credOf(clean, "username").empty() && !dns::credOf(clean, "password").empty();
     check(ak || user, "请填写华为云 AK/SK（推荐），或用户名与密码");
   }
   std::string remark = util::trim(body.at("remark").str());
@@ -332,7 +177,7 @@ Response dnsAccountAdd(Request &req) {
 Response dnsAccountUpdate(Request &req) {
   std::string id = req.param("id");
   auto row = loadAccount(id);
-  const Provider *p = findProvider(row.get("type"));
+  const Provider *p = dns::findProvider(row.get("type"));
   check(p, "不支持的 DNS 服务商类型");
   auto body = req.json();
   Json current = accountCred(row);
@@ -368,6 +213,86 @@ Response dnsAccountSync(Request &req) {
   auto task = startSyncTask(id, req.user);
   check(task != nullptr, "该账号的同步任务正在执行");
   return Response::ok(taskToJson(*task));
+}
+
+Response dnsAccountDel(Request &req) {
+  std::string id = req.param("id");
+  loadAccount(id);
+  auto certs = db().query("SELECT COUNT(*) AS n FROM dns_certs WHERE account_id=?", {id});
+  int64_t n = certs.empty() ? 0 : certs[0].getInt("n");
+  bool force = req.queryParam("force") == "1";
+  check(n == 0 || force, "该账号下仍有 " + std::to_string(n) + " 张证书，请先删除或迁移后再移除账号");
+  db().insert("DELETE FROM dns_zones WHERE account_id=?", {id});
+  db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
+  auditLog("dns.account.delete", "dns_account:" + id, "ok", "", &req);
+  return Response::ok();
+}
+
+Response dnsAccountTest(Request &req) {
+  auto body = req.json();
+  std::string type;
+  Json cred;
+  std::string accId = idOf(body, "id");
+  if (!accId.empty()) {
+    auto row = loadAccount(accId);
+    type = row.get("type");
+    cred = accountCred(row);
+  } else {
+    type = util::trim(body.at("type").str());
+    cred = body.at("credentials");
+    if (!cred.isObject()) cred = Json::object();
+  }
+  const Provider *p = dns::findProvider(type);
+  check(p, "不支持的 DNS 服务商类型");
+  Json data = Json::object();
+  if (!p->canList) {
+    data["ok"] = true;
+    data["can_list"] = false;
+    data["count"] = 0;
+    data["message"] = "该服务商不支持自动查询域名，保存后可在申请证书时手动填写域名";
+    return Response::ok(data);
+  }
+  auto provider = dns::makeProvider(type, cred);
+  check(provider != nullptr, "该服务商暂不支持自动查询域名");
+  std::vector<dns::Zone> zones;
+  dns::Result res = provider->listZones(zones);
+  if (!res.ok) fail("连接失败：" + res.error);
+  Json names = Json::array();
+  for (auto &z : zones) names.push(z.domain);
+  data["ok"] = true;
+  data["can_list"] = true;
+  data["count"] = static_cast<int64_t>(zones.size());
+  data["domains"] = names;
+  return Response::ok(data);
+}
+
+Response dnsDomains(Request &req) {
+  std::string id = req.queryParam("account_id");
+  check(!id.empty(), "缺少 account_id");
+  auto row = loadAccount(id);
+  const Provider *p = dns::findProvider(row.get("type"));
+  check(p, "不支持的 DNS 服务商类型");
+  auto provider = dns::makeProvider(row.get("type"), accountCred(row));
+  check(provider != nullptr, "该服务商暂不支持自动查询域名");
+  std::vector<dns::Zone> zones;
+  dns::Result res = provider->listZones(zones);
+  if (!res.ok) fail(res.error);
+  Json arr = Json::array();
+  for (auto &z : zones) {
+    Json o = Json::object();
+    o["domain"] = z.domain;
+    o["status"] = z.status;
+    o["zone_id"] = z.zoneId;
+    o["record_count"] = z.recordCount;
+    auto cert = db().query("SELECT status,expires FROM dns_certs WHERE domain=?", {z.domain});
+    o["cert_status"] = cert.empty() ? "" : cert[0].get("status");
+    o["cert_expires"] = cert.empty() ? 0 : cert[0].getInt("expires");
+    arr.push(o);
+  }
+  Json data = Json::object();
+  data["account"] = accountJson(row);
+  data["domains"] = arr;
+  return Response::ok(data);
 }
 
 Response dnsZones(Request &req) {
@@ -421,93 +346,7 @@ Response dnsZoneUpdate(Request &req) {
   return Response::ok(o);
 }
 
-Response dnsAccountDel(Request &req) {
-  std::string id = req.param("id");
-  loadAccount(id);
-  auto certs = db().query("SELECT COUNT(*) AS n FROM dns_certs WHERE account_id=?", {id});
-  int64_t n = certs.empty() ? 0 : certs[0].getInt("n");
-  bool force = req.queryParam("force") == "1";
-  check(n == 0 || force, "该账号下仍有 " + std::to_string(n) + " 张证书，请先删除或迁移后再移除账号");
-  db().insert("DELETE FROM dns_zones WHERE account_id=?", {id});
-  db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
-  auditLog("dns.account.delete", "dns_account:" + id, "ok", "", &req);
-  return Response::ok();
-}
-
-Response dnsAccountTest(Request &req) {
-  auto body = req.json();
-  std::string type;
-  Json cred;
-  std::string accId = idOf(body, "id");
-  if (!accId.empty()) {
-    auto row = loadAccount(accId);
-    type = row.get("type");
-    cred = accountCred(row);
-  } else {
-    type = util::trim(body.at("type").str());
-    cred = body.at("credentials");
-    if (!cred.isObject()) cred = Json::object();
-  }
-  const Provider *p = findProvider(type);
-  check(p, "不支持的 DNS 服务商类型");
-  Json data = Json::object();
-  if (!p->canList) {
-    data["ok"] = true;
-    data["can_list"] = false;
-    data["count"] = 0;
-    data["message"] = "该服务商不支持自动查询域名，保存后可在申请证书时手动填写域名";
-    return Response::ok(data);
-  }
-  std::string err;
-  auto domains = providerDomains(*p, cred, err);
-  if (!err.empty()) fail("连接失败：" + err);
-  Json names = Json::array();
-  for (auto &d : domains) names.push(d.at("domain").str());
-  data["ok"] = true;
-  data["can_list"] = true;
-  data["count"] = static_cast<int64_t>(domains.size());
-  data["domains"] = names;
-  return Response::ok(data);
-}
-
-Response dnsDomains(Request &req) {
-  std::string id = req.queryParam("account_id");
-  check(!id.empty(), "缺少 account_id");
-  auto row = loadAccount(id);
-  const Provider *p = findProvider(row.get("type"));
-  check(p, "不支持的 DNS 服务商类型");
-  Json cred = accountCred(row);
-  std::string err;
-  auto domains = providerDomains(*p, cred, err);
-  if (!err.empty()) fail(err);
-  Json arr = Json::array();
-  for (auto &d : domains) {
-    Json o = d;
-    auto cert = db().query("SELECT status,expires FROM dns_certs WHERE domain=?", {d.at("domain").str()});
-    o["cert_status"] = cert.empty() ? "" : cert[0].get("status");
-    o["cert_expires"] = cert.empty() ? 0 : cert[0].getInt("expires");
-    arr.push(o);
-  }
-  Json data = Json::object();
-  data["account"] = accountJson(row);
-  data["domains"] = arr;
-  return Response::ok(data);
-}
-
 // ------------------------- certificates -------------------------
-
-std::string acmeHome() {
-  const char *h = getenv("HOME");
-  std::string home = (h && *h) ? h : "/root";
-  return home + "/.acme.sh";
-}
-std::string acmeBin() { return acmeHome() + "/acme.sh"; }
-std::string dnsCertDir(const std::string &domain) { return certsDir() + "/dns/" + domain; }
-constexpr const char *kSslCron = "/etc/cron.d/wushang-panel-ssl";
-
-std::string reloadCmd() {
-  return "systemctl reload openresty >/dev/null 2>&1; systemctl reload wushang-nginx >/dev/null 2>&1; true";
-}
 
 std::string normalizeDomain(const std::string &in) {
   std::string d = util::lower(util::trim(in));
@@ -525,196 +364,68 @@ bool validDomain(const std::string &d) {
   return true;
 }
 
-struct CertMeta {
-  int64_t expires = 0;
-  std::string notAfter, issuer, san;
-};
-
-CertMeta readCertMeta(const std::string &certFile) {
-  CertMeta m;
-  auto r = util::execArgs({"openssl", "x509", "-in", certFile, "-noout", "-enddate", "-issuer"}, 10);
-  if (r.code == 0) {
-    for (auto &line : util::splitLines(r.out)) {
-      std::string l = util::trim(line);
-      if (util::startsWith(l, "notAfter=")) {
-        m.notAfter = l.substr(9);
-        auto er = util::exec("date -d " + util::shellQuote(m.notAfter) + " +%s", 5);
-        try {
-          if (er.code == 0) m.expires = std::stoll(util::trim(er.out));
-        } catch (...) {
-        }
-      } else if (util::startsWith(l, "issuer=")) {
-        m.issuer = util::trim(l.substr(7));
+Json certJson(const Db::Row &r) {
+  std::string domain = r.get("domain");
+  Json o = Json::object();
+  o["id"] = r.getInt("id");
+  o["domain"] = domain;
+  o["covers"] = domain + " + *." + domain;
+  o["account_id"] = r.getInt("account_id");
+  auto ar = db().query("SELECT name,type FROM dns_accounts WHERE id=?", {r.get("account_id")});
+  o["account_name"] = ar.empty() ? "" : ar[0].get("name");
+  const Provider *p = ar.empty() ? nullptr : dns::findProvider(ar[0].get("type"));
+  o["provider"] = ar.empty() ? r.get("provider") : ar[0].get("type");
+  o["provider_name"] = p ? p->name : o["provider"].str();
+  o["status"] = r.get("status");
+  o["message"] = r.get("message");
+  o["staging"] = r.getInt("staging") == 1;
+  o["auto_renew"] = r.getInt("auto_renew") == 1;
+  o["last_renew"] = r.getInt("last_renew");
+  o["last_renew_result"] = r.get("last_renew_result");
+  o["next_renew"] = r.getInt("next_renew");
+  int64_t exp = r.getInt("expires");
+  ssl::CertInfo info = ssl::readCertInfo(ssl::currentCertPath(domain));
+  if (info.valid) {
+    exp = info.notAfter;
+    o["not_after"] = util::formatLocal(info.notAfter);
+    o["not_before"] = util::formatLocal(info.notBefore);
+    o["san"] = info.sans.empty() ? r.get("san") : [&] {
+      std::string s;
+      for (auto &x : info.sans) {
+        if (!s.empty()) s += ", ";
+        s += x;
       }
-    }
+      return s;
+    }();
+    o["issuer"] = info.issuer;
+    o["ca"] = ssl::caName(info.issuer);
+    o["fingerprint"] = info.fingerprint;
+    o["algorithm"] = info.algorithm;
+    o["version"] = ssl::activeVersion(domain);
+  } else {
+    o["san"] = r.get("san");
+    o["issuer"] = r.get("issuer");
+    o["ca"] = ssl::caName(r.get("issuer"));
+    o["fingerprint"] = r.get("fingerprint");
+    o["algorithm"] = r.get("algorithm");
+    if (exp > 0) o["not_after"] = util::formatLocal(exp);
   }
-  auto s = util::execArgs({"openssl", "x509", "-in", certFile, "-noout", "-ext", "subjectAltName"}, 10);
-  if (s.code == 0) {
-    for (auto &line : util::splitLines(s.out)) {
-      std::string l = util::trim(line);
-      if (l.find("DNS:") != std::string::npos) m.san = l;
-    }
-  }
-  return m;
-}
-
-std::string buildIssueScript(const Provider &p, const Json &cred, const std::string &domain,
-                             const std::string &email, bool staging, const std::string &dir) {
-  std::string emailArg = email.empty() ? "" : (" --email " + util::shellEscapeArg(email));
-  std::string s;
-  s += "set -e\n";
-  s += "ACME_HOME=" + util::shellEscapeArg(acmeHome()) + "\n";
-  s += "if [ ! -x \"$ACME_HOME/acme.sh\" ]; then\n";
-  s += "  echo '安装 acme.sh ...'\n";
-  s += "  mkdir -p /www/server/src/acme-src\n";
-  s += "  for u in https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master "
-       "https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz "
-       "https://gitee.com/neilpang/acme.sh/repository/archive/master.tar.gz; do\n";
-  s += "    if curl -fsSL --max-time 120 --connect-timeout 20 -o /www/server/src/acme-master.tar.gz \"$u\"; then break; fi\n";
-  s += "  done\n";
-  s += "  rm -rf /www/server/src/acme-src && mkdir -p /www/server/src/acme-src\n";
-  s += "  if [ -s /www/server/src/acme-master.tar.gz ]; then tar xzf /www/server/src/acme-master.tar.gz -C /www/server/src/acme-src || true; fi\n";
-  s += "  D=$(find /www/server/src/acme-src -maxdepth 3 -name acme.sh -type f 2>/dev/null | head -1)\n";
-  s += "  if [ -n \"$D\" ]; then (cd \"$(dirname \"$D\")\" && ./acme.sh --install --home \"$ACME_HOME\"" + emailArg +
-       " --nocron) || true; fi\n";
-  s += "  if [ ! -x \"$ACME_HOME/acme.sh\" ]; then curl -fsSL --max-time 60 https://get.acme.sh | sh -s -- --install --home \"$ACME_HOME\"" +
-       emailArg + " || true; fi\n";
-  s += "fi\n";
-  s += "[ -x \"$ACME_HOME/acme.sh\" ] || { echo 'acme.sh 安装失败'; exit 1; }\n";
-  s += "ACME=\"$ACME_HOME/acme.sh\"\n";
-  s += "export LE_WORKING_DIR=\"$ACME_HOME\"\n";
-  if (email.empty())
-    s += "sed -i '/^ACCOUNT_EMAIL=/d' \"$ACME_HOME/account.conf\" 2>/dev/null || true\n";
-  for (auto &[k, v] : envFor(p, cred)) s += "export " + k + "=" + util::shellEscapeArg(v) + "\n";
-  std::string plugin = pluginFor(p, cred);
-  s += "\"$ACME\" --issue --dns " + util::shellEscapeArg(plugin) + " -d " + util::shellEscapeArg(domain) +
-       " -d " + util::shellEscapeArg("*." + domain) + " --keylength ec-256 --force";
-  if (!email.empty()) s += " --accountemail " + util::shellEscapeArg(email);
-  s += staging ? " --server letsencrypt_test" : " --server letsencrypt";
-  s += " --home \"$ACME_HOME\"\n";
-  s += "\"$ACME\" --install-cert -d " + util::shellEscapeArg(domain) + " --key-file " +
-       util::shellEscapeArg(dir + "/privkey.pem") + " --fullchain-file " +
-       util::shellEscapeArg(dir + "/fullchain.pem") + " --reloadcmd " + util::shellEscapeArg(reloadCmd()) +
-       " --home \"$ACME_HOME\"\n";
-  return s;
-}
-
-void applyToMatchingSites(const std::string &domain, const std::string &certFile, const std::string &keyFile,
-                          Task &task) {
-  for (auto &row : db().query("SELECT id,name,domains FROM sites ORDER BY id")) {
-    Json doms = Json::parseOr(row.get("domains"), Json::array());
-    bool match = false;
-    for (auto &d : doms.arr()) {
-      std::string h = util::lower(util::trim(d.str()));
-      auto colon = h.find(':');
-      if (colon != std::string::npos) h = h.substr(0, colon);
-      if (h == domain || (h.size() > domain.size() && util::endsWith(h, "." + domain))) {
-        match = true;
-        break;
-      }
-    }
-    if (!match) continue;
-    std::string err;
-    if (applySiteCertFiles(row.get("id"), certFile, keyFile, err))
-      task.append("[面板] 已套用证书到站点 " + row.get("name"));
-    else
-      task.append("[面板] 套用证书到站点 " + row.get("name") + " 失败：" + err);
-  }
-}
-
-int issueCertsTask(Task &task, const std::vector<std::string> &domains, const std::string &accountId,
-                   const std::string &email, bool staging, bool applySites) {
-  auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {accountId});
-  if (rows.empty()) {
-    task.append("DNS 账号不存在");
-    return 1;
-  }
-  std::string type = rows[0].get("type");
-  const Provider *p = findProvider(type);
-  if (!p) {
-    task.append("未知的 DNS 服务商类型：" + type);
-    return 1;
-  }
-  Json cred = accountCred(rows[0]);
-  if (pluginFor(*p, cred).empty()) {
-    task.append("DNS 插件配置无效");
-    return 1;
-  }
-  int failed = 0;
-  for (const auto &domain : domains) {
-    if (task.cancel.load()) {
-      task.append("任务已取消");
-      return 1;
-    }
-    std::string dir = dnsCertDir(domain);
-    util::mkdirp(dir);
-    db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
-                "auto_renew,created) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
-                "account_id=excluded.account_id,provider=excluded.provider,status='issuing',message='',"
-                "cert_path=excluded.cert_path,key_path=excluded.key_path",
-                {domain, accountId, type, "issuing", "", dir + "/fullchain.pem", dir + "/privkey.pem", "0", "0", "1",
-                 std::to_string(util::nowSec())});
-    task.append("==== 申请证书：" + domain + " 与 *." + domain + "（" + p->name + "）====");
-    std::string scriptPath = dataDir() + "/issue-" + domain + ".sh";
-    std::string err;
-    if (!util::writeFileAtomic(scriptPath, buildIssueScript(*p, cred, domain, email, staging, dir), 0700, &err)) {
-      task.append("无法写入签发脚本：" + err);
-      db().insert("UPDATE dns_certs SET status='failed',message=? WHERE domain=?", {"无法写入签发脚本", domain});
-      failed++;
-      continue;
-    }
-    int rc = taskRun(task, "bash " + util::shellEscapeArg(scriptPath), 900);
-    ::unlink(scriptPath.c_str());
-    if (rc != 0 || !util::exists(dir + "/fullchain.pem") || !util::exists(dir + "/privkey.pem")) {
-      db().insert("UPDATE dns_certs SET status='failed',message=? WHERE domain=?",
-                  {"签发失败（退出码 " + std::to_string(rc) + "），详见任务日志", domain});
-      task.append("[面板] " + domain + " 签发失败");
-      failed++;
-      continue;
-    }
-    ::chmod((dir + "/privkey.pem").c_str(), 0600);
-    auto meta = readCertMeta(dir + "/fullchain.pem");
-    db().insert("UPDATE dns_certs SET status='issued',message='',issued=?,expires=? WHERE domain=?",
-                {std::to_string(util::nowSec()), std::to_string(meta.expires), domain});
-    task.append("[面板] " + domain + " 证书已签发，到期时间 " + meta.notAfter + "，SAN：" + meta.san);
-    if (applySites) applyToMatchingSites(domain, dir + "/fullchain.pem", dir + "/privkey.pem", task);
-  }
-  return failed == 0 ? 0 : 1;
+  o["expires"] = exp;
+  if (exp > 0) o["days_left"] = (exp - util::nowSec()) / 86400;
+  auto bound = db().query("SELECT COUNT(*) AS n FROM certificate_bindings WHERE domain=? AND status='deployed'",
+                          {domain});
+  o["deployed_sites"] = bound.empty() ? 0 : bound[0].getInt("n");
+  return o;
 }
 
 Response dnsCerts(Request &req) {
-  (void)req;
+  std::string status = util::trim(req.queryParam("status"));
+  std::string keyword = util::lower(util::trim(req.queryParam("q")));
   Json arr = Json::array();
   for (auto &r : db().query("SELECT * FROM dns_certs ORDER BY id DESC")) {
-    Json o = Json::object();
-    o["id"] = r.getInt("id");
-    o["domain"] = r.get("domain");
-    o["covers"] = r.get("domain") + " + *." + r.get("domain");
-    o["account_id"] = r.getInt("account_id");
-    auto ar = db().query("SELECT name FROM dns_accounts WHERE id=?", {r.get("account_id")});
-    o["account_name"] = ar.empty() ? "" : ar[0].get("name");
-    const Provider *p = findProvider(r.get("provider"));
-    o["provider"] = r.get("provider");
-    o["provider_name"] = p ? p->name : r.get("provider");
-    o["status"] = r.get("status");
-    o["message"] = r.get("message");
-    o["cert_path"] = r.get("cert_path");
-    o["key_path"] = r.get("key_path");
-    o["issued"] = r.getInt("issued");
-    o["auto_renew"] = r.getInt("auto_renew") == 1;
-    int64_t exp = r.getInt("expires");
-    if (util::exists(r.get("cert_path"))) {
-      auto m = readCertMeta(r.get("cert_path"));
-      if (m.expires > 0) exp = m.expires;
-      o["not_after"] = m.notAfter;
-      o["san"] = m.san;
-      o["issuer"] = m.issuer;
-    } else if (exp > 0) {
-      o["not_after"] = util::formatLocal(exp);
-    }
-    o["expires"] = exp;
-    if (exp > 0) o["days_left"] = (exp - util::nowSec()) / 86400;
-    arr.push(o);
+    if (!status.empty() && r.get("status") != status) continue;
+    if (!keyword.empty() && !util::contains(util::lower(r.get("domain")), keyword)) continue;
+    arr.push(certJson(r));
   }
   return Response::ok(arr);
 }
@@ -742,7 +453,7 @@ bool certBusy(const std::vector<std::string> &domains, std::string &conflict) {
     }
   }
   for (auto &t : listTasks()) {
-    if (t.at("kind").str() != "dns-ssl") continue;
+    if (t.at("kind").str() != "ssl-issue" && t.at("kind").str() != "dns-ssl") continue;
     std::string state = t.at("state").str();
     if (state != "pending" && state != "running" && state != "retry_wait" && state != "paused") continue;
     std::string payload = t.at("payload").str();
@@ -755,39 +466,24 @@ bool certBusy(const std::vector<std::string> &domains, std::string &conflict) {
   return false;
 }
 
-std::string certPayload(const std::vector<std::string> &domains, const std::string &accountId,
-                        const std::string &email, bool staging, bool applySites) {
-  Json p = Json::object();
-  Json arr = Json::array();
-  for (auto &d : domains) arr.push(d);
-  p["domains"] = arr;
-  p["account_id"] = accountId;
-  p["email"] = email;
-  p["staging"] = staging;
-  p["apply_sites"] = applySites;
-  return p.dump();
-}
-
-std::shared_ptr<Task> startCertTask(const std::string &name, const std::vector<std::string> &domains,
-                                    const std::string &accountId, const std::string &email, bool staging,
-                                    bool applySites, const Request &req) {
+std::shared_ptr<Task> startCertTask(const std::string &name, const ssl::IssueOptions &opt, const Request &req) {
   std::string conflict;
-  check(!certBusy(domains, conflict), "域名 " + conflict + " 已有签发任务正在执行");
-  std::vector<std::string> sorted = domains;
-  std::sort(sorted.begin(), sorted.end());
-  std::string key = "cert:";
-  for (auto &d : sorted) key += d + ",";
-  TaskOptions opt;
-  opt.lockKey = key;
-  opt.payload = certPayload(domains, accountId, email, staging, applySites);
-  opt.resumable = true;
-  opt.user = req.user;
-  auto task = startTask(name, "dns-ssl",
-                        [domains, accountId, email, staging, applySites](Task &t) {
-                          return issueCertsTask(t, domains, accountId, email, staging, applySites);
-                        },
-                        opt);
-  check(task != nullptr, "已有相同的签发任务正在执行");
+  check(!certBusy({opt.domain}, conflict), "域名 " + conflict + " 已有签发任务正在执行");
+  Json payload = Json::object();
+  payload["domain"] = opt.domain;
+  payload["account_id"] = opt.accountId;
+  payload["email"] = opt.email;
+  payload["key_type"] = opt.keyType;
+  payload["staging"] = opt.staging;
+  payload["force"] = opt.force;
+  payload["apply_sites"] = opt.applySites;
+  TaskOptions topt;
+  topt.lockKey = "cert:" + opt.domain;
+  topt.payload = payload.dump();
+  topt.resumable = true;
+  topt.user = req.user;
+  auto task = startTask(name, "ssl-issue", [opt](Task &t) { return ssl::issueDomain(t, opt); }, topt);
+  check(task != nullptr, "域名 " + opt.domain + " 已有签发任务正在执行");
   return task;
 }
 
@@ -807,39 +503,200 @@ Response dnsCertsIssue(Request &req) {
           "Let's Encrypt 不接受 example.com 邮箱，请填写真实邮箱或留空");
     setSetting("dns_acme_email", email);
   }
-  bool staging = body.at("staging").asBool();
-  bool applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
-  auto task = startCertTask("申请泛域名证书 ×" + std::to_string(domains.size()), domains, accountId, email, staging,
-                            applySites, req);
-  return Response::ok(taskToJson(*task));
+  ssl::IssueOptions base;
+  base.accountId = accountId;
+  base.email = email;
+  base.keyType = body.at("key_type").str("ec-256");
+  check(base.keyType == "ec-256" || base.keyType == "rsa2048" || base.keyType == "rsa4096", "不支持的密钥类型");
+  base.staging = body.at("staging").asBool();
+  // --force is never implied; it only happens when the operator asks for it.
+  base.force = body.contains("force") && body.at("force").asBool();
+  base.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
+  Json tasks = Json::array();
+  for (auto &domain : domains) {
+    ssl::IssueOptions opt = base;
+    opt.domain = domain;
+    // A valid certificate is only re-issued when the operator forces it.
+    ssl::CertInfo info = ssl::readCertInfo(ssl::currentCertPath(domain));
+    bool covered = info.valid && ssl::certCoversHost(info, domain) && ssl::certHasWildcard(info, domain);
+    if (covered && !base.force && !ssl::dueForRenewal(domain, info, util::nowSec())) {
+      Json skip = Json::object();
+      skip["domain"] = domain;
+      skip["skipped"] = true;
+      skip["reason"] = "已有有效证书，未重复申请";
+      tasks.push(skip);
+      continue;
+    }
+    auto task = startCertTask("申请泛域名证书 " + domain, opt, req);
+    tasks.push(taskToJson(*task));
+  }
+  Json data = Json::object();
+  data["tasks"] = tasks;
+  return Response::ok(data);
 }
 
 Response dnsCertsRenew(Request &req) {
   auto body = req.json();
-  std::string id = idOf(body, "id");
-  auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
-  check(!rows.empty(), "证书不存在", 404);
-  std::string domain = rows[0].get("domain");
-  std::string accountId = rows[0].get("account_id");
-  bool staging = body.at("staging").asBool();
-  bool applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
-  std::string email = getSetting("dns_acme_email", "");
-  auto task = startCertTask("续期证书 " + domain, {domain}, accountId, email, staging, applySites, req);
-  return Response::ok(taskToJson(*task));
+  // One certificate or a batch: every certificate gets its own task.
+  bool batch = body.contains("ids");
+  std::vector<std::string> ids;
+  if (batch) {
+    for (auto &v : body.at("ids").arr()) ids.push_back(v.isNumber() ? std::to_string(v.asInt()) : util::trim(v.str()));
+  } else {
+    ids.push_back(idOf(body, "id"));
+  }
+  check(!ids.empty(), "请选择要续期的证书");
+  std::string keyType = body.at("key_type").str("ec-256");
+  check(keyType == "ec-256" || keyType == "rsa2048" || keyType == "rsa4096", "不支持的密钥类型");
+  Json tasks = Json::array();
+  for (auto &id : ids) {
+    auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
+    if (rows.empty()) fail("证书不存在：" + id, 404);
+    if (rows[0].get("provider") == "manual") fail("手动上传的证书无法自动续期：" + rows[0].get("domain"));
+    ssl::IssueOptions opt;
+    opt.domain = rows[0].get("domain");
+    opt.accountId = rows[0].get("account_id");
+    check(!opt.accountId.empty() && opt.accountId != "0", "证书 " + opt.domain + " 没有关联的 DNS 账号");
+    opt.email = getSetting("dns_acme_email", "");
+    opt.keyType = keyType;
+    opt.staging = body.at("staging").asBool();
+    opt.force = body.contains("force") && body.at("force").asBool();
+    opt.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
+    tasks.push(taskToJson(*startCertTask("续期证书 " + opt.domain, opt, req)));
+  }
+  // A single certificate keeps the original single-task response shape.
+  if (!batch && tasks.arr().size() == 1) return Response::ok(tasks.arr()[0]);
+  return Response::ok(tasks);
 }
 
 Response dnsCertsApply(Request &req) {
   auto body = req.json();
+  if (body.contains("ids")) {
+    // Batch deployment: every certificate is deployed to the sites it fully covers.
+    Json results = Json::array();
+    for (auto &v : body.at("ids").arr()) {
+      std::string cid = v.isNumber() ? std::to_string(v.asInt()) : util::trim(v.str());
+      auto rows = db().query("SELECT domain FROM dns_certs WHERE id=?", {cid});
+      if (rows.empty()) fail("证书不存在：" + cid, 404);
+      std::string domain = rows[0].get("domain");
+      check(util::exists(ssl::currentCertPath(domain)), "证书文件不存在：" + domain);
+      auto res = ssl::deployToSites(domain, nullptr);
+      Json o = Json::object();
+      o["domain"] = domain;
+      o["matched"] = res.matched;
+      o["deployed"] = res.deployed;
+      o["skipped_locked"] = res.skippedLocked;
+      o["error"] = res.error;
+      results.push(o);
+    }
+    auditLog("ssl.deploy", "cert:batch", "ok", std::to_string(results.arr().size()) + " 张证书", &req);
+    return Response::ok(results);
+  }
   std::string id = idOf(body, "id");
   std::string siteId = idOf(body, "site_id");
-  check(!siteId.empty(), "请选择站点");
   auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
   check(!rows.empty(), "证书不存在", 404);
-  check(rows[0].get("status") == "issued", "证书尚未签发成功");
-  check(util::exists(rows[0].get("cert_path")), "证书文件不存在：" + rows[0].get("cert_path"));
+  std::string domain = rows[0].get("domain");
+  std::string certFile = ssl::currentCertPath(domain), keyFile = ssl::currentKeyPath(domain);
+  check(util::exists(certFile), "证书文件不存在：" + certFile);
+  ssl::CertInfo info = ssl::readCertInfo(certFile);
+  check(info.valid, "证书无法解析");
+  if (siteId.empty()) {
+    auto res = ssl::deployToSites(domain, nullptr);
+    Json data = Json::object();
+    data["matched"] = res.matched;
+    data["deployed"] = res.deployed;
+    data["skipped_locked"] = res.skippedLocked;
+    data["error"] = res.error;
+    return Response::ok(data);
+  }
+  // Manual deployment to one site still verifies that every bound domain is covered.
+  auto site = db().query("SELECT id,name,domains FROM sites WHERE id=?", {siteId});
+  check(!site.empty(), "站点不存在", 404);
+  std::vector<std::string> hosts;
+  // The parsed JSON must outlive the loop: iterating over a member of a
+  // temporary would leave the range dangling.
+  Json siteDomains = Json::parseOr(site[0].get("domains"), Json::array());
+  for (auto &d : siteDomains.arr()) {
+    std::string h = util::lower(util::trim(d.str()));
+    auto colon = h.rfind(':');
+    if (colon != std::string::npos && h.find(':') == colon) h = h.substr(0, colon);
+    if (!h.empty()) hosts.push_back(h);
+  }
+  check(ssl::certCoversAll(info, hosts), "证书未覆盖该站点的全部绑定域名");
+  // The message must be built after the call: argument evaluation order is
+  // unspecified, so reading `err` inside the same call can see it still empty.
   std::string err;
-  check(applySiteCertFiles(siteId, rows[0].get("cert_path"), rows[0].get("key_path"), err), "套用失败：" + err);
+  bool staged = stageSiteCertFiles(siteId, certFile, keyFile, err);
+  check(staged, "套用失败：" + err);
+  std::string out;
+  bool configOk = testWebServerConfig(out);
+  if (!configOk) fail("配置测试失败，已保留原证书：\n" + out);
+  bool reloaded = reloadWebServer(err);
+  check(reloaded, "重载失败：" + err);
+  db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"
+              "deployed_version,deployed_at,fingerprint,status) VALUES(?,?,?,?,0,?,?,?,?)",
+              {id, "site", siteId, domain, "0", std::to_string(util::nowSec()), info.fingerprint, "deployed"});
+  db().insert("UPDATE sites SET cert_id=? WHERE id=?", {id, siteId});
+  auditLog("ssl.deploy", "cert:" + domain, "ok", "site:" + siteId, &req);
   return Response::ok();
+}
+
+Response dnsCertVersions(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT domain FROM dns_certs WHERE id=?", {id});
+  check(!rows.empty(), "证书不存在", 404);
+  std::string domain = rows[0].get("domain");
+  Json arr = Json::array();
+  for (auto &v : ssl::listVersions(domain)) {
+    Json o = Json::object();
+    o["version"] = v;
+    o["active"] = v == ssl::activeVersion(domain);
+    auto rec = db().query("SELECT fingerprint,issued,expires,created FROM certificate_versions WHERE domain=? AND "
+                          "version_name=?",
+                          {domain, v});
+    if (!rec.empty()) {
+      o["fingerprint"] = rec[0].get("fingerprint");
+      o["issued"] = rec[0].getInt("issued");
+      o["expires"] = rec[0].getInt("expires");
+      o["created"] = rec[0].getInt("created");
+    }
+    arr.push(o);
+  }
+  return Response::ok(arr);
+}
+
+Response dnsCertRollback(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT domain FROM dns_certs WHERE id=?", {id});
+  check(!rows.empty(), "证书不存在", 404);
+  std::string domain = rows[0].get("domain");
+  auto body = req.json();
+  std::string version = util::trim(body.at("version").str());
+  check(!version.empty(), "请选择要回滚的版本");
+  std::string err;
+  bool switched = ssl::activateVersion(domain, version, err);
+  check(switched, "回滚失败：" + err);
+  ssl::CertInfo info = ssl::readCertInfo(ssl::currentCertPath(domain));
+  if (info.valid)
+    db().insert("UPDATE dns_certs SET expires=?,fingerprint=?,issuer=?,algorithm=? WHERE domain=?",
+                {std::to_string(info.notAfter), info.fingerprint, info.issuer, info.algorithm, domain});
+  ssl::deployToSites(domain, nullptr);
+  auditLog("ssl.rollback", "cert:" + domain, "ok", version, &req);
+  return Response::ok();
+}
+
+Response dnsCertUpdate(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
+  check(!rows.empty(), "证书不存在", 404);
+  auto body = req.json();
+  if (body.contains("auto_renew")) {
+    db().insert("UPDATE dns_certs SET auto_renew=? WHERE id=?", {body.at("auto_renew").asBool() ? "1" : "0", id});
+    auditLog("ssl.auto_renew", "cert:" + rows[0].get("domain"), "ok",
+             body.at("auto_renew").asBool() ? "开启" : "关闭", &req);
+  }
+  return Response::ok(certJson(db().query("SELECT * FROM dns_certs WHERE id=?", {id})[0]));
 }
 
 Response dnsCertDel(Request &req) {
@@ -847,47 +704,180 @@ Response dnsCertDel(Request &req) {
   auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
   check(!rows.empty(), "证书不存在", 404);
   std::string domain = rows[0].get("domain");
-  if (util::exists(acmeBin()))
-    util::exec(util::shellEscapeArg(acmeBin()) + " --remove -d " + util::shellEscapeArg(domain) + " --home " +
-                   util::shellEscapeArg(acmeHome()),
+  bool staging = rows[0].getInt("staging") == 1;
+  if (ssl::acmeInstalled(staging))
+    util::exec(util::shellEscapeArg(ssl::acmeBin(staging)) + " --remove -d " + util::shellEscapeArg(domain) +
+                   " --home " + util::shellEscapeArg(ssl::acmeHome(staging)),
                60);
-  std::string dir = dnsCertDir(domain);
+  std::string dir = ssl::domainDir(domain);
   std::string base = certsDir() + "/dns/";
   if (util::startsWith(dir, base) && dir.size() > base.size()) {
     std::error_code ec;
     fs::remove_all(dir, ec);
   }
+  db().insert("DELETE FROM certificate_versions WHERE domain=?", {domain});
+  db().insert("DELETE FROM certificate_bindings WHERE domain=?", {domain});
   db().insert("DELETE FROM dns_certs WHERE id=?", {id});
+  auditLog("ssl.delete", "cert:" + domain, "ok", "", &req);
   return Response::ok();
 }
 
-// ------------------------- auto renewal -------------------------
+// ------------------------- manual certificates -------------------------
 
-std::string sslCronContent() {
-  return "# Managed by wushang-panel: acme.sh 自动续期（泛域名 + 主域名证书）\n"
-         "0 3 * * * root " +
-         acmeBin() + " --cron --home " + acmeHome() + " >> " + logsDir() + "/acme-cron.log 2>&1\n";
+// Uploads an existing PEM certificate. The certificate must parse, match the
+// private key and cover the domain; it is stored as a new version so the
+// previous one can still be rolled back.
+Response dnsCertUpload(Request &req) {
+  auto body = req.json();
+  std::string domain = normalizeDomain(body.at("domain").str());
+  check(validDomain(domain), "域名格式无效");
+  std::string certPem = body.at("cert").str();
+  std::string keyPem = body.at("key").str();
+  check(certPem.find("-----BEGIN CERTIFICATE-----") != std::string::npos, "证书内容无效，请上传 PEM 格式证书");
+  check(keyPem.find("PRIVATE KEY-----") != std::string::npos, "私钥内容无效，请上传 PEM 格式私钥");
+  bool overwrite = body.contains("overwrite") && body.at("overwrite").asBool();
+  auto existing = db().query("SELECT account_id,provider FROM dns_certs WHERE domain=?", {domain});
+  if (!existing.empty() && existing[0].get("provider") != "manual" && !overwrite)
+    fail("该域名已由 ACME 自动管理，如需替换请确认覆盖");
+
+  std::string tmp = certsDir() + "/dns/.upload-" + std::to_string(util::nowSec()) + "-" + std::to_string(::getpid());
+  check(util::mkdirp(tmp), "无法创建临时目录");
+  struct Cleanup {
+    std::string dir;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } cleanup{tmp};
+  std::string err;
+  bool wroteCert = util::writeFileAtomic(tmp + "/fullchain.pem", certPem, 0644, &err);
+  check(wroteCert, "写入证书失败：" + err);
+  bool wroteKey = util::writeFileAtomic(tmp + "/privkey.pem", keyPem, 0600, &err);
+  check(wroteKey, "写入私钥失败：" + err);
+  ssl::CertInfo info = ssl::readCertInfo(tmp + "/fullchain.pem");
+  check(info.valid, "证书解析失败，请确认上传的是 PEM 格式证书");
+  check(ssl::keyMatchesCert(tmp + "/fullchain.pem", tmp + "/privkey.pem"), "证书与私钥不匹配");
+  check(ssl::certCoversHost(info, domain), "证书未覆盖域名 " + domain);
+  check(info.notAfter > util::nowSec(), "证书已过期");
+  std::string version;
+  bool installed = ssl::installVersion(domain, tmp + "/fullchain.pem", tmp + "/privkey.pem", version, err);
+  check(installed, "写入证书版本失败：" + err);
+
+  int64_t now = util::nowSec();
+  std::string san;
+  for (auto &s : info.sans) {
+    if (!san.empty()) san += ", ";
+    san += s;
+  }
+  db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
+              "auto_renew,created,staging) VALUES(?,0,'manual','issued','',?,?,?,?,0,?,0) ON CONFLICT(domain) DO UPDATE "
+              "SET provider='manual',status='issued',message='',cert_path=excluded.cert_path,"
+              "key_path=excluded.key_path,issued=excluded.issued,expires=excluded.expires,auto_renew=0,staging=0",
+              {domain, ssl::currentCertPath(domain), ssl::currentKeyPath(domain), std::to_string(info.notBefore),
+               std::to_string(info.notAfter), std::to_string(now)});
+  auto idRow = db().query("SELECT id FROM dns_certs WHERE domain=?", {domain});
+  std::string certId = idRow.empty() ? "0" : idRow[0].get("id");
+  std::string digits = version.size() > 1 && version[0] == 'v' ? version.substr(1) : version;
+  auto dash = digits.find('-');
+  if (dash != std::string::npos) digits = digits.substr(0, dash);
+  db().insert("INSERT OR REPLACE INTO certificate_versions(cert_id,version,cert_path,key_path,issued,expires,san,"
+              "issuer,fingerprint,created,domain,version_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+              {certId, digits, ssl::currentCertPath(domain), ssl::currentKeyPath(domain),
+               std::to_string(info.notBefore), std::to_string(info.notAfter), san, info.issuer, info.fingerprint,
+               std::to_string(now), domain, version});
+  // A manual certificate cannot be renewed by ACME, so it only gets expiry alerts.
+  db().insert("UPDATE dns_certs SET san=?,issuer=?,fingerprint=?,algorithm=?,next_renew=0,last_alert=0 WHERE domain=?",
+              {san, info.issuer, info.fingerprint, info.algorithm, domain});
+  db().insert("INSERT INTO renewal_history(cert_id,t,result,message) VALUES(?,?,?,?)",
+              {certId, std::to_string(now), "manual", "手动上传版本 " + version});
+  auditLog("ssl.upload", "cert:" + domain, "ok", "版本 " + version, &req);
+
+  Json data = Json::object();
+  if (body.contains("deploy") && body.at("deploy").asBool()) {
+    ssl::DeployResult res = ssl::deployToSites(domain, nullptr);
+    data["matched"] = res.matched;
+    data["deployed"] = res.deployed;
+    data["skipped_locked"] = res.skippedLocked;
+    data["error"] = res.error;
+  }
+  data["cert"] = certJson(db().query("SELECT * FROM dns_certs WHERE domain=?", {domain})[0]);
+  return Response::ok(data);
+}
+
+// Binding a certificate to the panel itself is an explicit administrator
+// choice; it is never done by automatic site matching.
+Response dnsCertPanel(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT domain FROM dns_certs WHERE id=?", {id});
+  check(!rows.empty(), "证书不存在", 404);
+  std::string domain = rows[0].get("domain");
+  std::string err;
+  bool bound = ssl::deployToPanel(domain, err);
+  check(bound, "绑定面板证书失败：" + err);
+  auditLog("ssl.panel", "cert:" + domain, "ok", "面板证书已更新", &req);
+  // The listener has to be rebound before it serves the new certificate.
+  rebindRequested() = true;
+  Json data = Json::object();
+  data["domain"] = domain;
+  data["rebound"] = true;
+  return Response::ok(data);
+}
+
+// Downloading a certificate or its private key is an administrator action.
+Response dnsCertDownload(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可下载证书与私钥", 403);
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT domain FROM dns_certs WHERE id=?", {id});
+  check(!rows.empty(), "证书不存在", 404);
+  std::string domain = rows[0].get("domain");
+  bool wantKey = req.queryParam("type") == "key";
+  std::string path = ssl::domainDir(domain) + "/current/" + (wantKey ? "privkey.pem" : "fullchain.pem");
+  check(util::exists(path), "证书文件不存在");
+  auditLog("ssl.download", "cert:" + domain, "ok", wantKey ? "私钥" : "证书", &req);
+  return Response::file(path, domain + (wantKey ? ".key.pem" : ".fullchain.pem"));
+}
+
+// ------------------------- renewal fallback -------------------------
+
+std::string sslServiceContent() {
+  return "[Unit]\nDescription=Wushang panel certificate renewal check\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c "
+         "'touch " +
+         dataDir() + "/renew.request'\n";
+}
+
+std::string sslTimerContent() {
+  return "[Unit]\nDescription=Wushang panel certificate renewal timer\n\n[Timer]\nOnCalendar=*-*-* 03:30:00\n"
+         "Persistent=true\n\n[Install]\nWantedBy=timers.target\n";
 }
 
 Response dnsRenewalGet(Request &req) {
   (void)req;
   Json d = Json::object();
-  d["acme_installed"] = util::exists(acmeBin());
-  d["acme_path"] = acmeBin();
+  d["acme_installed"] = ssl::acmeInstalled(false);
+  d["acme_path"] = ssl::acmeBin(false);
+  d["acme_version"] = ssl::pinnedAcmeVersion();
   d["cron_file"] = kSslCron;
   d["cron_installed"] = util::exists(kSslCron);
-  d["cron_content"] = util::readSmall(kSslCron);
+  d["timer_file"] = kSslTimer;
+  d["timer_installed"] = util::exists(kSslTimer);
   auto rows = db().query("SELECT COUNT(*) AS n FROM dns_certs WHERE auto_renew=1");
   d["auto_certs"] = rows.empty() ? 0 : rows[0].getInt("n");
   d["email"] = getSetting("dns_acme_email", "");
   return Response::ok(d);
 }
 
+// The panel scheduler is authoritative; the systemd timer only asks it to run
+// a check, so both paths share the same per-domain task locks.
 Response dnsRenewalInstall(Request &req) {
   (void)req;
   std::string err;
-  check(util::writeFileAtomic(kSslCron, sslCronContent(), 0644, &err), "写入 cron 失败：" + err);
-  util::execArgs({"systemctl", "reload-or-restart", "cron"}, 20);
+  bool wroteService = util::writeFileAtomic(kSslService, sslServiceContent(), 0644, &err);
+  check(wroteService, "写入服务单元失败：" + err);
+  bool wroteTimer = util::writeFileAtomic(kSslTimer, sslTimerContent(), 0644, &err);
+  check(wroteTimer, "写入定时器失败：" + err);
+  util::execArgs({"systemctl", "daemon-reload"}, 30);
+  auto r = util::execArgs({"systemctl", "enable", "--now", "wushang-panel-ssl.timer"}, 30);
+  check(r.code == 0, "启用定时器失败：" + r.out);
   return Response::ok();
 }
 
@@ -895,6 +885,8 @@ Response dnsRenewalInstall(Request &req) {
 
 // Lets the task system recover and retry certificate work after a restart.
 void registerDnsTaskKinds() {
+  ssl::registerSslTaskKind();
+  // Legacy kind kept so tasks created before the certificate centre still resume.
   registerTaskKind(
       "dns-ssl",
       [](Task &t, const std::string &payload) {
@@ -905,16 +897,55 @@ void registerDnsTaskKinds() {
           t.append("任务参数缺少域名");
           return 1;
         }
-        return issueCertsTask(t, domains, p.at("account_id").str(), p.at("email").str(), p.at("staging").asBool(),
-                              p.at("apply_sites").asBool());
+        int failed = 0;
+        for (auto &domain : domains) {
+          ssl::IssueOptions opt;
+          opt.domain = domain;
+          opt.accountId = p.at("account_id").str();
+          opt.email = p.at("email").str();
+          opt.staging = p.at("staging").asBool();
+          opt.force = p.at("force").asBool();
+          opt.applySites = p.at("apply_sites").asBool(true);
+          if (ssl::issueDomain(t, opt) != 0) failed++;
+        }
+        return failed == 0 ? 0 : 1;
       },
       true);
+}
+
+// After task recovery: a certificate row still marked "issuing" without an
+// active task belongs to a run that was interrupted, and must not stay stuck.
+void resetInterruptedCerts() {
+  for (auto &r : db().query("SELECT domain FROM dns_certs WHERE status='issuing'")) {
+    std::string domain = r.get("domain");
+    bool active = false;
+    for (auto &t : listTasks()) {
+      if (t.at("kind").str() != "ssl-issue" && t.at("kind").str() != "dns-ssl") continue;
+      std::string state = t.at("state").str();
+      if (state != "pending" && state != "running" && state != "retry_wait" && state != "paused") continue;
+      if (t.at("payload").str().find("\"" + domain + "\"") != std::string::npos) {
+        active = true;
+        break;
+      }
+    }
+    if (active) continue;
+    db().insert("UPDATE dns_certs SET status='failed',message='签发任务被中断，可重新发起' WHERE domain=?", {domain});
+    db().insert("UPDATE acme_orders SET status='interrupted',last_error='任务被中断',updated=? WHERE domain=? AND "
+                "status IN ('pending','issuing')",
+                {std::to_string(util::nowSec()), domain});
+  }
+}
+
+// Background schedulers start only once the panel is actually listening, so a
+// process that fails to bind never leaves half-finished work behind.
+void startDnsSchedulers() {
+  dns::startSyncScheduler();
+  ssl::startRenewalScheduler();
 }
 
 void registerDnsRoutes() {
   registerDnsTaskKinds();
   dns::registerSyncTaskKind();
-  dns::startSyncScheduler();
   auto &r = router();
   r.add("GET", "/api/dns/providers", dnsProviders);
   r.add("GET", "/api/dns/accounts", dnsAccounts);
@@ -933,6 +964,17 @@ void registerDnsRoutes() {
   r.add("DELETE", "/api/dns/certs/:id", dnsCertDel);
   r.add("GET", "/api/dns/renewal", dnsRenewalGet);
   r.add("POST", "/api/dns/renewal", dnsRenewalInstall);
+  // Certificate centre aliases.
+  r.add("GET", "/api/certificates", dnsCerts);
+  r.add("POST", "/api/certificates/issue", dnsCertsIssue);
+  r.add("POST", "/api/certificates/renew", dnsCertsRenew);
+  r.add("POST", "/api/certificates/upload", dnsCertUpload);
+  r.add("POST", "/api/certificates/:id", dnsCertUpdate);
+  r.add("POST", "/api/certificates/:id/deploy", dnsCertsApply);
+  r.add("GET", "/api/certificates/:id/versions", dnsCertVersions);
+  r.add("POST", "/api/certificates/:id/rollback", dnsCertRollback);
+  r.add("GET", "/api/certificates/:id/download", dnsCertDownload);
+  r.add("POST", "/api/certificates/:id/panel", dnsCertPanel);
 }
 
 } // namespace panel

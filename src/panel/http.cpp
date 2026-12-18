@@ -174,7 +174,7 @@ bool HttpServer::start(const std::string &bindAddr, int port, const std::string 
   }
   int fd = -1;
   for (auto *ai = res; ai; ai = ai->ai_next) {
-    fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
     if (fd < 0) continue;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -237,7 +237,7 @@ void HttpServer::acceptLoop() {
     if (r <= 0) continue;
     sockaddr_storage ss{};
     socklen_t slen = sizeof ss;
-    int cfd = ::accept(listenFd_, reinterpret_cast<sockaddr *>(&ss), &slen);
+    int cfd = ::accept4(listenFd_, reinterpret_cast<sockaddr *>(&ss), &slen, SOCK_CLOEXEC);
     if (cfd < 0) continue;
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

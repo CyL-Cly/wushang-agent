@@ -71,10 +71,29 @@ void registerDockerRoutes();
 void registerSecurityRoutes();
 void registerTerminalRoutes();
 void registerDnsRoutes();
+// Starts the DNS sync and certificate renewal schedulers; call only after the
+// panel is listening.
+void startDnsSchedulers();
+// Call after task recovery: releases certificates whose issuance was
+// interrupted by a restart or a crash.
+void resetInterruptedCerts();
 void afterWebServerInstalled(const std::string &which);
 // Copies an issued certificate (PEM files) onto a site and enables SSL for it.
 bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
                         std::string &err);
+// Writes the certificate onto a site without testing or reloading the web
+// server, so several sites can be switched and verified in one go.
+bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
+                        std::string &err);
+// Reads the certificate currently installed on a site (empty when none).
+bool backupSiteCert(const std::string &siteId, std::string &certPem, std::string &keyPem, bool &hadCert,
+                    std::string &err);
+// Puts a previously taken backup back and restores the SSL flag.
+bool restoreSiteCert(const std::string &siteId, const std::string &certPem, const std::string &keyPem, bool hadCert,
+                     std::string &err);
+// Web server configuration test / reload used by certificate deployment.
+bool testWebServerConfig(std::string &out);
+bool reloadWebServer(std::string &err);
 void handleTerminalWs(Conn &conn, const Request &req);
 
 } // namespace panel

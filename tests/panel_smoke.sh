@@ -48,6 +48,8 @@ check "正确入口静态资源" "$(code "$BASE/$ENTRY/app.js")" "200"
 check "错误入口下的 API" "$(code "$BASE/api/overview")" "404"
 check "未登录访问 API" "$(code "$BASE/$ENTRY/api/overview")" "401"
 
+check "无斜杠入口跳转" "$(code "$BASE/$ENTRY")" "302"
+check "错误入口不能读取资源" "$(code "$BASE/bad/app.js")" "404"
 echo "== 登录 =="
 LOGIN="$(body -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d "{\"username\":\"admin\",\"password\":\"$PASSWORD\"}" "$BASE/$ENTRY/api/auth/login")"
@@ -89,6 +91,86 @@ check "只读账号执行写操作" \
   "$(code -X POST -H "Authorization: Bearer $RTOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
      -d '{}' "$BASE/$ENTRY/api/settings")" "403"
 
+echo "== 证书中心 =="
+CERT_WORK="$DIR/cert-test"
+mkdir -p "$CERT_WORK"
+cat >"$CERT_WORK/openssl.cnf" <<'EOF'
+[req]
+distinguished_name=dn
+x509_extensions=v3
+prompt=no
+[dn]
+CN=cert-test.example.com
+[v3]
+subjectAltName=DNS:cert-test.example.com,DNS:*.cert-test.example.com
+EOF
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$CERT_WORK/privkey.pem" \
+  -out "$CERT_WORK/fullchain.pem" -days 30 -config "$CERT_WORK/openssl.cnf" >/dev/null 2>&1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$CERT_WORK/other.key.pem" \
+  -out "$CERT_WORK/other.pem" -days 30 -config "$CERT_WORK/openssl.cnf" >/dev/null 2>&1
+upload_body() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+print(json.dumps({"domain": sys.argv[1], "cert": open(sys.argv[2]).read(), "key": open(sys.argv[3]).read()}))
+PY
+}
+if [ -s "$CERT_WORK/fullchain.pem" ] && command -v python3 >/dev/null 2>&1; then
+  check "手动上传证书" \
+    "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+       -d "$(upload_body cert-test.example.com "$CERT_WORK/fullchain.pem" "$CERT_WORK/privkey.pem")" \
+       "$BASE/$ENTRY/api/certificates/upload")" "200"
+  check "私钥不匹配被拒绝" \
+    "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+       -d "$(upload_body cert-test.example.com "$CERT_WORK/fullchain.pem" "$CERT_WORK/other.key.pem")" \
+       "$BASE/$ENTRY/api/certificates/upload")" "400"
+  check "证书未覆盖域名被拒绝" \
+    "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+       -d "$(upload_body other.example.com "$CERT_WORK/fullchain.pem" "$CERT_WORK/privkey.pem")" \
+       "$BASE/$ENTRY/api/certificates/upload")" "400"
+  check "缺少 DNS 账号的签发被拒绝" \
+    "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+       -d '{"domains":["cert-test.example.com"]}' "$BASE/$ENTRY/api/certificates/issue")" "400"
+  CERTS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/certificates")"
+  printf '%s' "$CERTS" | grep -q 'cert-test.example.com' && ok "证书列表包含上传证书" || bad "证书列表缺少上传证书: $CERTS"
+  printf '%s' "$CERTS" | grep -q '"provider":"manual"' && ok "手动证书标记为 manual" || bad "手动证书来源标记异常"
+  CID="$(printf '%s' "$CERTS" | tr '{' '\n' | grep 'cert-test.example.com' | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -n1)"
+  if [ -n "$CID" ]; then
+    VERSIONS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/certificates/$CID/versions")"
+    printf '%s' "$VERSIONS" | grep -q '"active":true' && ok "版本列表标记当前版本" || bad "版本列表异常: $VERSIONS"
+    V1="$(printf '%s' "$VERSIONS" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -n1)"
+    check "回滚到已有版本" \
+      "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+         -d "{\"version\":\"$V1\"}" "$BASE/$ENTRY/api/certificates/$CID/rollback")" "200"
+    check "回滚到不存在的版本被拒绝" \
+      "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+         -d '{"version":"v-does-not-exist"}' "$BASE/$ENTRY/api/certificates/$CID/rollback")" "400"
+    check "切换自动续期开关" \
+      "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+         -d '{"auto_renew":false}' "$BASE/$ENTRY/api/certificates/$CID")" "200"
+    check "管理员下载证书" \
+      "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/certificates/$CID/download")" "200"
+    check "只读账号不能下载证书" \
+      "$(code -H "Authorization: Bearer $RTOKEN" "$BASE/$ENTRY/api/certificates/$CID/download")" "403"
+    check "只读账号不能下载私钥" \
+      "$(code -H "Authorization: Bearer $RTOKEN" "$BASE/$ENTRY/api/certificates/$CID/download?type=key")" "403"
+    check "不存在的证书返回 404" \
+      "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/certificates/999999/versions")" "404"
+    check "只读账号不能绑定面板证书" \
+      "$(code -X POST -H "Authorization: Bearer $RTOKEN" -H 'X-Wushang: 1' \
+         "$BASE/$ENTRY/api/certificates/$CID/panel")" "403"
+    check "绑定面板证书" \
+      "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' \
+         "$BASE/$ENTRY/api/certificates/$CID/panel")" "200"
+    sleep 2
+    check "绑定后面板继续提供服务" \
+      "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/certificates")" "200"
+  else
+    bad "未能解析证书编号: $CERTS"
+  fi
+else
+  echo "  [SKIP] 证书中心（缺少 openssl 或 python3）"
+fi
+
 echo "== 会话 =="
 check "列出会话" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")" "200"
 SESSIONS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")"
@@ -108,6 +190,16 @@ WS="$(curl -sk -m 10 -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 
   -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$BASE/$ENTRY/ws/terminal")"
 [ "$WS" = "401" ] && ok "未登录终端被拒绝 ($WS)" || bad "未登录终端应返回 401，实际 $WS"
 
+check "终端拒绝跨站来源" "$(code -H "Authorization: Bearer $TOKEN" -H 'Origin: https://other.invalid' \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$BASE/$ENTRY/ws/terminal")" "403"
+for op in install uninstall; do
+  check "工具目录限制 $op" "$(code -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' \
+    -H 'Content-Type: application/json' -d '{"id":"tool","package":"wushang-nonexistent-test-pkg"}' \
+    "$BASE/$ENTRY/api/software/$op")" "403"
+done
+check "禁止管理排除的服务" "$(code -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' \
+  -H 'Content-Type: application/json' -d '{"unit":"postgresql-test.service","action":"start"}' "$BASE/$ENTRY/api/services/action")" "403"
+
 echo "== 网络访问控制 =="
 # Settings writes must survive the restrictions under test, so they always carry
 # the forwarded client IP and the bound Host header.
@@ -117,6 +209,8 @@ set_setting() {
     -d "$1" "$BASE/$ENTRY/api/settings" >/dev/null
 }
 set_setting '{"panel_allowed_ips":"10.0.0.0/8","panel_trusted_proxies":"127.0.0.1"}'
+check "WebSocket 遵守授权 IP" "$(code -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$BASE/$ENTRY/ws/terminal")" "404"
 check "未授权 IP 被拒绝" "$(code "$BASE/$ENTRY/")" "404"
 check "可信反代转发真实 IP 后放行" "$(code -H 'X-Forwarded-For: 10.1.2.3' "$BASE/$ENTRY/")" "200"
 set_setting '{"panel_allowed_ips":"","panel_trusted_proxies":""}'

@@ -72,6 +72,9 @@ std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind
                                 const TaskOptions &opt = TaskOptions());
 // Kinds registered here can be recovered after a restart and retried by hand.
 void registerTaskKind(const std::string &kind, TaskRunner runner, bool resumable);
+// Limits how many tasks of one kind may run at the same time. Tasks waiting for
+// a slot stay in the pending state. A limit of 0 removes the limit.
+void setKindConcurrencyLimit(const std::string &kind, int limit);
 // Call once after the database is open: re-queues resumable work and marks the
 // rest as interrupted.
 void recoverTasks();

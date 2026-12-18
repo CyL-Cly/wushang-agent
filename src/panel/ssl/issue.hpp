@@ -1,0 +1,70 @@
+#pragma once
+// Certificate automation: acme.sh DNS-01 issuance, deployment to matching
+// sites and renewal scheduling.
+#include "cert.hpp"
+#include "tasks/tasks.hpp"
+#include <string>
+#include <vector>
+
+namespace panel::ssl {
+
+struct IssueOptions {
+  std::string domain;    // apex domain; the certificate covers domain + *.domain
+  std::string accountId; // DNS account used for the DNS-01 challenge
+  std::string email;
+  std::string keyType = "ec-256"; // ec-256 | rsa2048 | rsa4096
+  bool staging = false;
+  bool force = false;     // explicit re-issuance; never set by the automatic paths
+  bool applySites = true; // deploy to matching sites after a successful issuance
+};
+
+// acme.sh locations. Staging and production use separate homes so a test
+// certificate can never end up in the production store.
+std::string acmeHome(bool staging);
+std::string acmeBin(bool staging);
+// Version the panel pins; installed acme.sh must match it.
+std::string pinnedAcmeVersion();
+bool acmeInstalled(bool staging);
+
+// Renewal time acme.sh recorded for a certificate (the window recommended by
+// the CA), or 0 when it is unknown.
+int64_t acmeNextRenew(const std::string &domain, bool staging);
+
+// True when a certificate is due for renewal: the CA window when known,
+// otherwise the last third of its lifetime.
+bool dueForRenewal(const std::string &domain, const CertInfo &info, int64_t now);
+
+// Issues one certificate for one domain. Returns 0 on success.
+int issueDomain(Task &task, const IssueOptions &opt);
+
+struct DeployResult {
+  int matched = 0;
+  int deployed = 0;
+  int skippedLocked = 0;
+  std::string error;
+};
+
+// Deploys the active certificate of a domain to every site whose bound domains
+// are all covered by it. Locked sites are left untouched; a failing web server
+// configuration test or reload restores the previous certificates.
+DeployResult deployToSites(const std::string &domain, Task *task);
+
+// Installs the active certificate of a domain as the panel's own HTTPS
+// certificate. The panel certificate is chosen explicitly, never by automatic
+// site matching.
+bool deployToPanel(const std::string &domain, std::string &err);
+
+// Expiry alert threshold (14 / 7 / 3 / 1 days) that should fire now, or 0 when
+// no new alert is due. `lastAlert` is the threshold that already fired.
+int dueAlertThreshold(int64_t daysLeft, int64_t lastAlert);
+
+// Creates one task per domain that needs a certificate or a renewal.
+int planAutoIssue(const std::string &accountId, const std::string &user);
+
+// Daily renewal check plus expiry alerts (14 / 7 / 3 / 1 days).
+void startRenewalScheduler();
+
+// Registers the "ssl-issue" task kind so restarts can resume certificate work.
+void registerSslTaskKind();
+
+} // namespace panel::ssl

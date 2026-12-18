@@ -166,6 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, id);
 
     {7, "task-state", ""},
     {8, "dns-zone-sync", ""},
+    {9, "ssl-automation", ""},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -246,6 +247,27 @@ void runMigrations() {
         addColumnIfMissing("dns_zones", "name_servers", "TEXT NOT NULL DEFAULT ''");
         addColumnIfMissing("dns_zones", "record_count", "INTEGER NOT NULL DEFAULT 0");
         db().exec("CREATE INDEX IF NOT EXISTS idx_dns_zones_account ON dns_zones(account_id, lost)");
+      } else if (m.version == 9) {
+        // Certificate centre metadata, version history and site bindings. The
+        // tables themselves come from v5; only the columns the panel needs are
+        // added here, and indexes are created after the columns exist.
+        addColumnIfMissing("dns_certs", "san", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_certs", "issuer", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_certs", "fingerprint", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_certs", "algorithm", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_certs", "next_renew", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("dns_certs", "last_renew", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("dns_certs", "last_renew_result", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("dns_certs", "last_alert", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("dns_certs", "staging", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("sites", "cert_locked", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("sites", "cert_id", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing("certificate_versions", "domain", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("certificate_versions", "version_name", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("certificate_bindings", "fingerprint", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing("certificate_bindings", "status", "TEXT NOT NULL DEFAULT ''");
+        db().exec("CREATE INDEX IF NOT EXISTS idx_cert_versions_domain ON certificate_versions(domain, version_name)");
+        db().exec("CREATE INDEX IF NOT EXISTS idx_cert_bindings_domain ON certificate_bindings(domain, target_id)");
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

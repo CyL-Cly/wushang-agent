@@ -1038,6 +1038,19 @@ std::string normalizeDomain(const std::string &raw) {
   std::string d = lower(util::trim(raw));
   while (!d.empty() && d.back() == '.') d.pop_back();
   if (d.empty() || d.size() > 253) return "";
+  bool ascii = true;
+  for (unsigned char c : d)
+    if (c >= 0x80) {
+      ascii = false;
+      break;
+    }
+  if (!ascii) {
+    // Internationalised names are stored and compared in their punycode form
+    // so every provider and the certificate store agree on one spelling.
+    auto r = util::execArgs({"idn2", d}, 5);
+    d = lower(util::trim(r.out));
+    if (r.code != 0 || d.empty() || d.size() > 253) return "";
+  }
   for (char c : d)
     if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_')) return "";
   if (d.front() == '.' || d.back() == '.') return "";

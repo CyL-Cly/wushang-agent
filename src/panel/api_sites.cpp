@@ -1275,7 +1275,7 @@ Response wafLogsClear(Request &req) {
 
 } // namespace
 
-bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
+bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
                         std::string &err) {
   try {
     auto s = loadSite(siteId);
@@ -1285,7 +1285,7 @@ bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, 
       return false;
     }
     std::string cert, key;
-    if (!util::readFile(certFile, cert, 1 << 20) || !util::readFile(keyFile, key, 1 << 20)) {
+    if (!util::readFile(certFile, cert, 4 << 20) || !util::readFile(keyFile, key, 4 << 20)) {
       err = "无法读取证书文件";
       return false;
     }
@@ -1312,12 +1312,85 @@ bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, 
     s.ssl = 1;
     s.sslMode = "dns";
     db().insert("UPDATE sites SET ssl=1,ssl_mode='dns' WHERE id=?", {siteId});
-    applySite(s, ws);
+    applySite(s, ws, false); // configuration is tested and reloaded by the caller
     return true;
   } catch (const std::exception &e) {
     err = e.what();
     return false;
   }
+}
+
+bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
+                        std::string &err) {
+  if (!stageSiteCertFiles(siteId, certFile, keyFile, err)) return false;
+  try {
+    reloadWeb(detectWebServer());
+  } catch (const std::exception &e) {
+    err = e.what();
+    return false;
+  }
+  return true;
+}
+
+bool backupSiteCert(const std::string &siteId, std::string &certPem, std::string &keyPem, bool &hadCert,
+                    std::string &err) {
+  try {
+    auto s = loadSite(siteId);
+    hadCert = util::readFile(certPath(s.name), certPem, 4 << 20) && util::readFile(keyPath(s.name), keyPem, 4 << 20);
+    return true;
+  } catch (const std::exception &e) {
+    err = e.what();
+    return false;
+  }
+}
+
+bool restoreSiteCert(const std::string &siteId, const std::string &certPem, const std::string &keyPem, bool hadCert,
+                     std::string &err) {
+  try {
+    auto s = loadSite(siteId);
+    auto ws = detectWebServer();
+    if (hadCert) {
+      util::mkdirp(certsDir() + "/" + s.name);
+      util::writeFileAtomic(certPath(s.name), certPem, 0644);
+      util::writeFileAtomic(keyPath(s.name), keyPem, 0600);
+      s.ssl = 1;
+      db().insert("UPDATE sites SET ssl=1 WHERE id=?", {siteId});
+    } else {
+      ::unlink(certPath(s.name).c_str());
+      ::unlink(keyPath(s.name).c_str());
+      s.ssl = 0;
+      db().insert("UPDATE sites SET ssl=0,ssl_mode='' WHERE id=?", {siteId});
+    }
+    if (ws.installed) applySite(s, ws, false);
+    return true;
+  } catch (const std::exception &e) {
+    err = e.what();
+    return false;
+  }
+}
+
+bool testWebServerConfig(std::string &out) {
+  auto ws = detectWebServer();
+  if (!ws.installed) {
+    out = "未安装 Web 服务器";
+    return false;
+  }
+  return testWebOk(ws, out);
+}
+
+bool reloadWebServer(std::string &err) {
+  auto ws = detectWebServer();
+  if (!ws.installed) {
+    err = "未安装 Web 服务器";
+    return false;
+  }
+  try {
+    reloadWeb(ws);
+  } catch (const std::exception &e) {
+    err = e.what();
+    return false;
+  }
+  return true;
 }
 
 void afterWebServerInstalled(const std::string &which) {
