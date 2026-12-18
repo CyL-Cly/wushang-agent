@@ -122,6 +122,8 @@ if(NOT WIN32 AND NOT OPENWRT)
   target_sources(core PRIVATE
     src/panel/json.hpp src/panel/util.cpp src/panel/store.cpp src/panel/http.cpp src/panel/api_common.cpp
     src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp
+    src/panel/sites/web.cpp src/panel/sites/model.cpp src/panel/sites/proxy.cpp
+    src/panel/sites/settings.cpp src/panel/sites/render.cpp src/panel/sites/waf.cpp
     src/panel/api_software.cpp src/panel/api_webserver.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
     src/panel/api_dns.cpp
     src/panel/webserver/manager.cpp

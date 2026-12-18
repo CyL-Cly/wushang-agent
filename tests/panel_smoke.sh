@@ -272,6 +272,19 @@ check "未安装时配置检查被拒绝" "$(code -X POST -H "Authorization: Bea
 check "主配置历史列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/config/history?id=nginx")" "200"
 check "主配置历史版本不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/config/revision?id=nginx&ts=1")" "404"
 check "站点配置历史站点不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/config/history")" "404"
+check "站点列表接口" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites")" "200"
+check "站点设置接口站点不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/settings")" "404"
+check "写入不存在站点的设置" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"settings":{"gzip":{"enabled":true}}}' "$BASE/$ENTRY/api/sites/999999/settings")" "404"
+check "站点代理规则接口站点不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/proxy-rules")" "404"
+check "写入不存在站点的代理规则" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"rules":[]}' "$BASE/$ENTRY/api/sites/999999/proxy-rules")" "404"
+check "站点历史版本接口站点不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/versions")" "404"
+check "读取不存在的站点历史版本" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/versions/1")" "404"
+check "回滚不存在的站点历史版本" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"vid":1}' "$BASE/$ENTRY/api/sites/999999/versions/restore")" "404"
+check "创建站点缺少域名" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"name":"smoke-no-domain"}' "$BASE/$ENTRY/api/sites")" "400"
 
 echo "== 网络访问控制 =="
 # Settings writes must survive the restrictions under test, so they always carry
