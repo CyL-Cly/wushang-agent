@@ -108,14 +108,20 @@
         python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
           --expect "$(cat packaging/release-platforms.txt)" \
           --body "Wushang Agent v$version"
-  # 构建失败时也能拿到完整日志（匿名看不到阶段日志，日志走草稿 Release 资产）。
+  # 构建失败时也能拿到完整日志（匿名看不到阶段日志，日志推送到 ci/logs 分支）。
   endStages:
-    - name: upload build log
+    - name: publish build log
       script: |
+        set -e
         mkdir -p /tmp/cilog
         cp /tmp/openwrt-build.log /tmp/cilog/ 2>/dev/null || true
-        python3 packaging/cnb-release.py --tag ci-openwrt-build-log --dir /tmp/cilog \
-          --name "CI log: openwrt build" --body "openwrt package build log" --draft
+        cd /tmp/cilog
+        git init -q
+        git config user.email ci@cnb.cool
+        git config user.name cnb-ci
+        git add -A
+        git commit -q -m "ci: openwrt package build log ${CNB_BUILD_ID:-unknown}" || { echo "nothing to commit"; exit 0; }
+        git push --force "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO_SLUG}.git" HEAD:refs/heads/ci/logs 2>&1 | sed "s/${CNB_TOKEN}/***/g"
 
 # OpenWrt 交叉编译环境镜像（.ide/Dockerfile.openwrt）。
 # 触发方式：推送 ci/openwrt-image 分支，或 POST /-/build/start。
@@ -231,7 +237,7 @@ $:
   vscode:
     - *wushang-dev
   # 手动重跑发布（例如补传某一端产物）：POST /-/build/start
+  # 注意不要把 .openwrt-image 放在这里：镜像重建很贵，只通过推送 ci/openwrt-image 分支触发。
   api_trigger:
     - *release-linux
     - *release-openwrt
-    - *openwrt-image

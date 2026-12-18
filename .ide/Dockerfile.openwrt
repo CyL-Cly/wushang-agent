@@ -184,7 +184,8 @@ RUN mkdir -p /tmp/toml \
 # ---------------------------------------------------------------------------
 # 7. build.sh openwrt 所需环境变量
 # ---------------------------------------------------------------------------
-ENV OPENWRT_CC=$OPENWRT_TOOLCHAIN/bin/aarch64-openwrt-linux-gcc \
+ENV PATH="/opt/protoc-host/bin:${PATH}" \
+    OPENWRT_CC=$OPENWRT_TOOLCHAIN/bin/aarch64-openwrt-linux-gcc \
     OPENWRT_CXX=$OPENWRT_TOOLCHAIN/bin/aarch64-openwrt-linux-g++ \
     HOST_PROTOC=/opt/protoc-host/bin/protoc
 
