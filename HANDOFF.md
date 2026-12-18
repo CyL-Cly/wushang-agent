@@ -7,7 +7,7 @@
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
 - 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）、`checkpoint/before-p2-continue`（P2 脚手架与资源内嵌 WIP）
-- 当前 HEAD：本次提交（P7b 第 1 步：站点模型拆分与迁移 v12），已推送 `origin/feat/server-panel`；前序 `a61581e`（并行改动：远端控制授权等），P7a 为 `d2a79c2`，前序 `5df6877`（P2 前端全模块页面）。远端：`origin=https://github.com/CyL-Cly/wushang-agent.git`、`cnb=https://cnb.cool/runner_action/agent.git`；已配置 `http.https://github.com.proxy=http://127.0.0.1:8848`。推送结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD` 核验（当前 `0 0`）。
+- 当前 HEAD：`cecfc93`（P7b 第 1 步：站点模型拆分与迁移 v12，19 文件 +2484/−814；另有仅文档提交），已推送 `origin/feat/server-panel`；前序 `a61581e`（并行改动：远端控制授权等），P7a 为 `d2a79c2`，前序 `5df6877`（P2 前端全模块页面）。远端：`origin=https://github.com/CyL-Cly/wushang-agent.git`、`cnb=https://cnb.cool/runner_action/agent.git`；已配置 `http.https://github.com.proxy=http://127.0.0.1:8848`。推送结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD` 核验（当前 `0 0`）。
 - 当前阶段：**P7b 第 1 步完成（站点模型拆分与迁移 v12，单元/冒烟/cnb 实机验证通过）；下一步 P7b 第 2 步：站点设置全集（后端先行，把已建模的 settings 渲染进 Nginx 配置）**
 - 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
 - P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。**（真实站点证书部署已在 P7a 期间用手动上传证书补验，见 3.9）**
@@ -373,7 +373,7 @@ P7a（Web 服务器版本管理、运行状态、配置历史与恢复）与对�
 
 ### P7b 执行顺序（每步单独编译、测试、更新文档、提交）
 
-1. ~~站点模型拆分与迁移 v12：新增 `src/panel/sites/`（模型 / 渲染 / 代理规则 / 设置项），`api_sites.cpp` 退化为路由与兼容层；补 `site_domains`、`proxy_rules`、`site_versions` 逻辑表，`sites` 新增列一律用 `addColumnIfMissing`，保持 `/api/sites*` 现有字段兼容。~~ **已完成（本次提交，见 3.9.1）**
+1. ~~站点模型拆分与迁移 v12：新增 `src/panel/sites/`（模型 / 渲染 / 代理规则 / 设置项），`api_sites.cpp` 退化为路由与兼容层；补 `site_domains`、`proxy_rules`、`site_versions` 逻辑表，`sites` 新增列一律用 `addColumnIfMissing`，保持 `/api/sites*` 现有字段兼容。~~ **已完成（`cecfc93`，见 3.9.1）**
 2. 站点设置全集（后端先行）：默认站点、默认首页、错误页、静态缓存、Gzip / Brotli、重定向、伪静态、目录访问限制、Basic Auth、防盗链、IP 黑白名单、限速与带宽、自定义响应头、HTTPS 强制跳转、HTTP/2 与 HTTP/3（先检测能力再输出）、到期时间与到期停用；每项补单测与冒烟用例，并在 cnb 用 `curl -H 'Host: <域名>'` 实机验证。
 3. 反向代理高级能力：多路径多目标（`proxy_rules`）、WebSocket / SSE、请求头与响应头、Host 与真实 IP、上游 HTTPS 证书校验与 SNI、超时与请求体大小、缓存、响应内容替换、upstream 负载均衡（权重 / 连接限制 / 失败重试）、代理日志、配置预览与回滚（复用 `nginx -t` 与历史机制）。
 4. 站点类型扩展：与 P8 共用项目模型，先落地 Node.js 关联与「其他项目（自定义二进制）」，再逐步接入 Python / Java / Go / .NET（Node 现状见 3.12）。
@@ -444,7 +444,7 @@ P8 多语言项目 → P9 文件与终端增强 → P10 Docker / 软件商店 / 
 - 分支 `feat/server-panel`；远端 `origin`（GitHub）与 `cnb`；代理配置见第 1 节。
 - 提交前：`git status --porcelain=v1 --untracked-files=all` 确认只含本次文件（工作区曾有并行改动，只 `git add` 自己负责的文件）。
 - 推送：`git push origin feat/server-panel`；PowerShell 5.1 会把 git 的 stderr 当成错误，判定结果用 `git rev-list --left-right --count origin/feat/server-panel...HEAD`（`0 0` 表示已同步）。
-- 当前 HEAD：本次提交（P7b 第 1 步），前序 `a61581e`（并行改动）、`d2a79c2`（P7a）、`5df6877`（P2 前端）；检查点标签见第 1 节。
+- 当前 HEAD：P7b 第 1 步主线 `cecfc93`，前序 `a61581e`（并行改动）、`d2a79c2`（P7a）、`5df6877`（P2 前端）；检查点标签见第 1 节。
 
 ### 8.4 常见坑
 
