@@ -130,6 +130,8 @@
 - [x] 站点模型拆分与迁移 v12（`src/panel/sites/`：模型/渲染/代理规则/设置项/WAF；`site_domains`、`proxy_rules`、`site_versions` 表；`/api/sites/:id/settings|proxy-rules|versions`；旧 `/api/sites*` 字段兼容）
 - [ ] 网站类型：静态、反向代理、Node.js、Python、Java、Go、.NET、其他项目
 - [ ] 站点设置全集（多域名多端口、默认站点、目录、首页、错误页、缓存、Gzip/Brotli、重定向、伪静态、目录限制、Basic Auth、防盗链、IP 黑白名单、限速、自定义响应头、HTTPS 跳转、HTTP/2 与 HTTP/3、到期停用、日志、统计、备份、导入导出、DNS 联动、SSL 自动匹配、WAF 开关）
+  - [x] 后端渲染接入（`c8fda29`）：默认站点、运行目录、首页、目录浏览、禁止路径、错误页、静态缓存、Gzip/Brotli、重定向、伪静态、防盗链、IP 黑白名单、限速与带宽、自定义响应头、HTTP/2 与 HTTP/3（按 `nginx -V` 能力检测输出）、日志开关、到期停用、Basic Auth（`{SHA}`/htpasswd 哈希存储，接口脱敏）；单测 `PanelSites.*` 11 项、冒烟 128/128、cnb 实机 73 项行为断言全过
+  - [ ] 未做：HTTPS 强制跳转渲染、到期停用定时扫描（P14）、统计、备份、导入导出、DNS 联动、SSL 自动匹配、WAF 开关、站点设置前端页面
 - [ ] 反向代理高级能力（多路径多目标、WebSocket/SSE、请求头、Host 与真实 IP、上游证书校验与 SNI、超时、请求体、缓存、内容替换、负载均衡、权重、连接限制、失败重试、日志、预览与回滚）
 
 ### P8 多语言项目运行管理
