@@ -124,9 +124,9 @@
 
 ### P7 Nginx、OpenResty 及网站管理
 
-- [ ] 在线版本列表、指定安装、版本切换、升级、卸载、回滚
-- [ ] 启停、平滑重载、开机启动、编译参数、模块管理、运行状态
-- [ ] 主配置与站点配置分离、语法检查、配置历史与恢复
+- [x] 在线版本列表、指定安装、版本切换、升级、卸载、回滚（`src/panel/webserver/manager.*` + `src/panel/api_webserver.cpp`；staging 编译、DESTDIR 安装、激活失败自动回滚）
+- [x] 启停、平滑重载、开机启动、编译参数、模块管理、运行状态（`/api/webserver/status|modules|autostart`，`/api/webserver/action` 支持按 id 指定服务器）
+- [x] 主配置与站点配置分离、语法检查、配置历史与恢复（`/api/webserver/config/test|history|revision|restore`、`/api/sites/:id/config/history|revision|restore`，默认保留 20 个版本）
 - [ ] 网站类型：静态、反向代理、Node.js、Python、Java、Go、.NET、其他项目
 - [ ] 站点设置全集（多域名多端口、默认站点、目录、首页、错误页、缓存、Gzip/Brotli、重定向、伪静态、目录限制、Basic Auth、防盗链、IP 黑白名单、限速、自定义响应头、HTTPS 跳转、HTTP/2 与 HTTP/3、到期停用、日志、统计、备份、导入导出、DNS 联动、SSL 自动匹配、WAF 开关）
 - [ ] 反向代理高级能力（多路径多目标、WebSocket/SSE、请求头、Host 与真实 IP、上游证书校验与 SNI、超时、请求体、缓存、内容替换、负载均衡、权重、连接限制、失败重试、日志、预览与回滚）

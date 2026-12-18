@@ -288,6 +288,89 @@ export const siteApi = {
   saveWebConfig: (content: string) => post<{ output: string }>('/api/webserver/config', { content }),
 }
 
+// ------------------------- web server (OpenResty / Nginx) -------------------------
+
+export interface WebServerModule extends Row {
+  id: string
+  name: string
+  flag: string
+  desc: string
+}
+
+export interface WebServerModuleCatalog {
+  modules: WebServerModule[]
+  addons: string[]
+  defaults: string[]
+}
+
+export interface WebServerStoredVersion extends Row {
+  version: string
+  current: boolean
+}
+
+export interface WebServerVersions extends Row {
+  id: string
+  display: string
+  installed: boolean
+  current: string
+  previous: string
+  stored: WebServerStoredVersion[]
+  upstream: string[]
+  latest: string
+  error: string
+}
+
+export interface WebServerStatus extends Row {
+  id: string
+  display: string
+  installed: boolean
+  bin: string
+  config_path: string
+  unit: string
+  version: string
+  current: string
+  previous: string
+  pid: number
+  running: boolean
+  autostart: string
+  compile_args?: string[]
+  modules?: string[]
+  connections: number
+  connections_established: number
+}
+
+export interface ConfigRevision extends Row {
+  ts: number
+  size: number
+  note: string
+}
+
+export const webserverApi = {
+  // Currently active server (the one site configurations are written for).
+  active: () => get<Row>('/api/webserver'),
+  versions: (id: string) => get<WebServerVersions>('/api/webserver/versions', { id }),
+  status: (id: string) => get<WebServerStatus>('/api/webserver/status', { id }),
+  modules: () => get<WebServerModuleCatalog>('/api/webserver/modules'),
+  install: (body: Row) => post<Row>('/api/webserver/install', body),
+  switchVersion: (id: string, version: string) => post<Row>('/api/webserver/switch', { id, version }),
+  rollback: (id: string) => post<Row>('/api/webserver/rollback', { id }),
+  removeVersion: (id: string, version: string) => post<Row>('/api/webserver/version/remove', { id, version }),
+  autostart: (id: string, enable: boolean) => post<Row>('/api/webserver/autostart', { id, enable }),
+  action: (id: string, action: string) => post<{ output: string; running?: boolean }>('/api/webserver/action', { id, action }),
+  config: (id: string) => get<{ path: string; content: string }>('/api/webserver/config', { id }),
+  saveConfig: (id: string, content: string) => post<{ output: string }>('/api/webserver/config', { id, content }),
+  testConfig: (id: string, content?: string) =>
+    post<{ ok: boolean; output: string }>('/api/webserver/config/test', content === undefined ? { id } : { id, content }),
+  configHistory: (id: string) => get<{ id: string; items: ConfigRevision[] }>('/api/webserver/config/history', { id }),
+  configRevision: (id: string, ts: number) => get<{ ts: number; content: string }>('/api/webserver/config/revision', { id, ts }),
+  restoreConfig: (id: string, ts: number) => post<Row>('/api/webserver/config/restore', { id, ts }),
+  siteConfigHistory: (siteId: number | string) =>
+    get<{ site: string; items: ConfigRevision[] }>(`/api/sites/${siteId}/config/history`),
+  siteConfigRevision: (siteId: number | string, ts: number) =>
+    get<{ ts: number; content: string }>(`/api/sites/${siteId}/config/revision`, { ts }),
+  restoreSiteConfig: (siteId: number | string, ts: number) => post<Row>(`/api/sites/${siteId}/config/restore`, { ts }),
+}
+
 // ------------------------- files -------------------------
 
 export interface FileEntry extends Row {

@@ -22,7 +22,7 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw } from 'lucide-vue-next'
-import { certApi, siteApi, type Certificate, type Site } from '../../api/modules'
+import { certApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type Site } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useThemeStore } from '../../stores/theme'
@@ -54,6 +54,8 @@ const detail = reactive({
   loading: false,
   form: { domains: '', root: '', proxyTarget: '', remark: '', forceHttps: false, waf: false },
   config: { content: '', path: '', custom: false },
+  configHistory: [] as ConfigRevision[],
+  revision: { show: false, ts: 0, content: '' },
   logs: { access: [] as string[], error: [] as string[] },
   stats: null as Record<string, any> | null,
   ssl: null as Record<string, any> | null,
@@ -145,6 +147,11 @@ async function loadTab(tab: string) {
     if (tab === 'config') {
       const c = await siteApi.config(id)
       detail.config = c
+      try {
+        detail.configHistory = (await webserverApi.siteConfigHistory(id)).items
+      } catch {
+        detail.configHistory = []
+      }
     } else if (tab === 'logs') {
       const [a, e] = await Promise.all([siteApi.logs(id, 'access', 300), siteApi.logs(id, 'error', 300)])
       detail.logs = { access: a.lines, error: e.lines }
@@ -198,6 +205,28 @@ async function resetConfig() {
   try {
     await siteApi.saveConfig(detail.site.id, { reset: true })
     message.success('已恢复为面板自动生成的配置')
+    await loadTab('config')
+  } catch (e) {
+    message.error('恢复失败：' + errorMessage(e))
+  }
+}
+
+async function viewRevision(ts: number) {
+  if (!detail.site) return
+  try {
+    const r = await webserverApi.siteConfigRevision(detail.site.id, ts)
+    detail.revision = { show: true, ts: r.ts, content: r.content }
+  } catch (e) {
+    message.error('读取历史版本失败：' + errorMessage(e))
+  }
+}
+
+async function restoreRevision(ts: number) {
+  if (!detail.site) return
+  try {
+    await webserverApi.restoreSiteConfig(detail.site.id, ts)
+    message.success('已恢复该版本并重载服务')
+    detail.revision.show = false
     await loadTab('config')
   } catch (e) {
     message.error('恢复失败：' + errorMessage(e))
@@ -443,6 +472,29 @@ onMounted(async () => {
               <n-button type="primary" @click="saveConfig">保存并重载</n-button>
               <n-button secondary @click="resetConfig">恢复自动生成</n-button>
             </n-space>
+
+            <div class="section-title">配置历史</div>
+            <div v-if="detail.configHistory.length" class="history-list">
+              <div v-for="h in detail.configHistory" :key="`${h.ts}-${h.note}`" class="history-row">
+                <div>
+                  <span class="ws-mono">{{ formatTime(h.ts) }}</span>
+                  <n-tag size="small" :bordered="false" style="margin-left: 8px">{{ h.note }}</n-tag>
+                  <span class="ws-muted" style="margin-left: 8px">{{ h.size }} 字节</span>
+                </div>
+                <n-space>
+                  <n-button size="small" secondary @click="viewRevision(h.ts)">查看</n-button>
+                  <n-popconfirm @positive-click="restoreRevision(h.ts)">
+                    <template #trigger><n-button size="small" quaternary>恢复</n-button></template>
+                    用该版本覆盖当前站点配置？会先执行语法检查，失败时自动还原。
+                  </n-popconfirm>
+                </n-space>
+              </div>
+            </div>
+            <div v-else class="ws-muted meta-line">暂无历史版本，保存配置后自动生成。</div>
+            <div v-if="detail.revision.show" style="margin-top: 10px">
+              <div class="ws-muted meta-line">历史版本 {{ formatTime(detail.revision.ts) }}</div>
+              <pre class="log-box">{{ detail.revision.content }}</pre>
+            </div>
           </n-tab-pane>
 
           <n-tab-pane name="logs" tab="日志">
@@ -588,5 +640,26 @@ onMounted(async () => {
   border: 1px solid var(--ws-border);
   border-radius: 6px;
   padding: 10px 12px;
+}
+.section-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin: 16px 0 8px;
+}
+.history-list {
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.history-row:last-child {
+  border-bottom: none;
 }
 </style>
