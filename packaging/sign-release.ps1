@@ -1,11 +1,13 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')][string]$Version,
+    [ValidateSet('windows-amd64', 'linux-amd64', 'openwrt-25.12-arm64')][string[]]$Platforms = @('windows-amd64', 'linux-amd64', 'openwrt-25.12-arm64'),
+    [string]$KeyPath,
     [string]$OpenSSL = 'openssl'
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 $dir = (Resolve-Path "$repo\dist\v$Version").Path
-$key = "$repo\.signature\update-ed25519.pem"
+$key = if ($KeyPath) { (Resolve-Path $KeyPath).Path } else { "$repo\.signature\update-ed25519.pem" }
 $work = (New-Item -Type Directory -Path "$repo\build\sign-$([guid]::NewGuid())").FullName
 $ascii = [Text.Encoding]::ASCII
 & $OpenSSL pkey -in $key -pubout -out "$work\public.pem"
@@ -13,7 +15,7 @@ if ($LASTEXITCODE) { throw 'Cannot load release key' }
 $public = (Get-Content "$work\public.pem")[1]
 if (!(Select-String -LiteralPath "$repo\src\app\update.cpp" -SimpleMatch $public -Quiet)) { throw 'Signing key mismatch' }
 if (!(Select-String -LiteralPath "$repo\CMakeLists.txt" -SimpleMatch "VERSION $Version LANGUAGES" -Quiet)) { throw 'Wrong project version' }
-$checksums = foreach ($platform in 'windows-amd64','linux-amd64','openwrt-25.12-arm64') {
+$checksums = foreach ($platform in $Platforms) {
     $stem = "$dir\wushang-agent-$platform"
     $windows = $platform -eq 'windows-amd64'
     $archive = if ($windows) { "$stem.zip" } else { "$stem.tar.gz" }
