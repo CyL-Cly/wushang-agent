@@ -20,20 +20,34 @@ import {
   type MenuOption,
 } from 'naive-ui'
 import {
+  Activity,
+  Archive,
   Bell,
+  Boxes,
+  CalendarClock,
+  Cog,
+  Folder,
+  Globe,
   LayoutDashboard,
   ListTodo,
   LogOut,
   Menu as MenuIcon,
   Monitor,
   Moon,
+  Package,
   PanelLeftClose,
   PanelLeftOpen,
   KeyRound,
+  ScrollText,
   Search,
   Server,
+  Settings,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   SquareTerminal,
   Sun,
+  Users,
 } from 'lucide-vue-next'
 import { useAuthStore } from '../stores/auth'
 import { useThemeStore, type ThemeMode } from '../stores/theme'
@@ -66,8 +80,23 @@ const pwdError = ref('')
 
 const iconMap: Record<string, unknown> = {
   dashboard: LayoutDashboard,
+  site: Server,
+  globe: Globe,
+  cert: ShieldCheck,
   terminal: SquareTerminal,
   tasks: ListTodo,
+  files: Folder,
+  docker: Boxes,
+  monitor: Activity,
+  security: Shield,
+  waf: ShieldAlert,
+  logs: ScrollText,
+  cron: CalendarClock,
+  backup: Archive,
+  software: Package,
+  services: Cog,
+  accounts: Users,
+  settings: Settings,
 }
 
 function buildOptions(items: MenuItem[]): MenuOption[] {
