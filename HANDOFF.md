@@ -7,8 +7,9 @@
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
 - 检查点标签：`checkpoint/pre-server-panel-dev`
-- 当前阶段：**P4 完成，下一步 P5 SSL 自动签发 / 部署 / 续期**（随后 P2 前端重构）
-- 注意：同一工作区还有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 前端脚手架等），本次提交只纳入 P4 相关文件，其余保持未提交状态。
+- 当前阶段：**P5（后端）完成，下一步 P2 前端重构 / P6 DNS 解析、DDNS、故障切换**
+- 注意：同一工作区还有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 前端脚手架等），本次提交只纳入 P5 相关文件，其余保持未提交状态。
+- P5 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环、已安装 Web 服务器下的真实站点部署均未实机验证。
 
 
 ## 2. 环境与构建
@@ -53,8 +54,8 @@ ctest --test-dir build/linux --output-on-failure
 | 项目 | 结果 | 验证方式 |
 |---|---|---|
 | Linux Release 构建 | 通过 | hs（Ubuntu 24.04，g++ 13.3，cmake 3.28） |
-| 面板单元测试 | 通过 | `ctest --test-dir build/linux`，51 通过 / 2 跳过（`tests/panel.cpp`，含 9 项 `PanelDns.*`） |
-| 面板接口冒烟测试 | 通过 43/43 | `bash tests/panel_smoke.sh ./build/linux/wushang-agent` |
+| 面板单元测试 | 通过 | `ctest --test-dir build/linux`，61 项中 59 通过 / 2 跳过（含 7 项 `PanelSsl.*`、1 项任务并发限流） |
+| 面板接口冒烟测试 | 通过 60/60 | `bash tests/panel_smoke.sh ./build/linux/wushang-agent` |
 | 默认启动面板 | 通过 | 直接运行即监听，无 `panel` 子命令（退出码 2） |
 | 随机安全入口 | 通过 | 入口前缀下页面/资源/API/WebSocket 可用，错误入口返回无特征 404 |
 | 登录、限速、封禁、解封 | 通过 | 冒烟测试 4 + 1 项 |
@@ -69,10 +70,20 @@ ctest --test-dir build/linux --output-on-failure
 | DNS-01 验证记录 | 通过（模拟 API） | 单元测试：仅删除本次任务自己的 TXT 值，同名其他记录保留 |
 | 域名同步与失联标记 | 通过 | 单元测试：新增/更新/失联、幂等重跑、`dns_zones` 落库 |
 | 新增 DNS 接口实机 | 通过 | hs 上启动面板实测：`/api/dns/providers`（腾讯云、华为云 `can_list=true`）、添加账号后自动创建 `dns-sync` 任务、错误凭据写入 `last_error`、`GET /api/dns/zones` 200、手动同步返回任务 |
+| 手动上传证书与校验 | 通过 | hs 实机：上传 `主域名 + 泛域名` 自签名证书成功；私钥不匹配、证书未覆盖目标域名均返回 400；列表含 `provider=manual`、SAN、issuer、fingerprint、algorithm、版本与 `deployed_sites` |
+| 证书版本与回滚 | 通过 | 版本列表标记 `active`；回滚到已有版本 200；回滚到不存在版本 400 |
+| 证书下载权限 | 通过 | 管理员下载证书 200；只读账号下载证书与私钥均 403；不存在证书 404 |
+| 有效证书跳过重复申请 | 通过 | 手动上传的完整证书在签发请求中返回“已有有效证书，未重复申请” |
+| acme.sh 固定版本与隔离 | 通过 | staging 任务自动安装 `3.1.0` 到 `/www/server/wushang/acme-staging` 并连接 Let’s Encrypt staging；因 `example.com` 域名策略被 CA 拒绝，未创建 DNS 记录 |
+| 签发失败记录 | 通过 | 失败后 `dns_certs` / `acme_orders` / `renewal_history` 均有记录，任务 `failed`，无遗留 `issue-*.sh` |
+| 部署匹配规则 | 通过 | 无 Web 服务器时：完全覆盖站点 `matched=1` + 明确错误“未安装 Web 服务器”、`deployed=0`、未写 binding；锁定站点 `skipped_locked=1`；含未覆盖域名的站点 `matched=0` |
+| 崩溃后任务恢复 | 通过 | `kill -9` 面板后重启，in-flight `ssl-issue` 任务重新排队（attempts 1→2）并再次执行；`resetInterruptedCerts()` 将无活动任务的 `issuing` 证书标记为 `failed` |
+| 证书任务并发上限 | 通过 | 4 个签发任务同时创建时最多 2 个 `running`、其余保持 `pending`（等待中） |
+| 面板自身证书绑定 | 通过 | `POST /api/certificates/:id/panel` 返回 200 并重绑监听；`openssl s_client` 实际提供的指纹与证书中心一致；只读账号 403；后续部署会同步刷新面板证书且只保留一条面板绑定 |
 
 冒烟测试使用独立 `--data-dir`（`/tmp/...`）与端口 18999；**hs 已重置，8888 端口当前没有用户实例，但测试仍不得占用默认端口。**
 
-尚未验证：Linux 实机完整功能、四家 DNS 真实凭据联调、证书签发闭环、浏览器自动化。
+尚未验证：四家 DNS 真实凭据联调、真实 ACME 成功签发与续期闭环、已安装 Web 服务器下的真实站点部署、浏览器自动化。
 
 ## 3.1 P1 实现要点
 
@@ -118,10 +129,35 @@ ctest --test-dir build/linux --output-on-failure
 - `api_dns.cpp` 删除旧的单页 `providerDomains()` 与本地签名/HTTP 代码，改为调用统一层；新增 `GET /api/dns/zones`、`POST /api/dns/zones/:id`（自动签发开关）；账号删除时连带清理 `dns_zones`。
 - 华为云账号字段调整：新增 `access_key` / `secret_key`（用于域名与解析管理），原用户名/密码仅供 acme.sh 插件使用，二者至少填一组。
 
-## 3.5 仍未完成
+## 3.5 P5 实现要点
 
-- 已知问题 #8 / #9 / #10 / #11 / #13 / #14：见 `PLAN.md` 第三节（#3、#12 在 P3 修复，#6、#7 在 P4 修复）。
-- 四家 DNS 真实凭据与授权测试域名仍未提供，P4 联调标记为未完成（模拟 API 与错误路径已覆盖）。
+- 新增 `src/panel/dns/catalog.{hpp,cpp}`：统一服务商字段目录、凭据映射、acme.sh 环境变量与插件映射。
+- 新增 `src/panel/ssl/cert.{hpp,cpp}`：OpenSSL 解析有效期 / SAN / issuer / SHA-256 指纹 / 算法、私钥匹配校验、单标签通配符覆盖、续期窗口、CA 名称识别、`<certs>/dns/<domain>/v<timestamp>/` 版本目录、`current` 符号链接原子切换、版本列表 / 激活 / 清理。
+- 新增 `src/panel/ssl/issue.{hpp,cpp}`：acme.sh 生产 `/www/server/wushang/acme` 与测试 `/www/server/wushang/acme-staging` 独立 home、固定版本设置键 `acme_version`（默认 `3.1.0`）、签发脚本（凭据仅经环境变量传入，脚本写入数据目录并在运行后删除，启动时清理遗留 `issue-*.sh`）、证书/私钥/覆盖校验、版本安装、站点部署、失败回滚、实际 TLS 指纹校验、自动签发规划 `planAutoIssue()`、续期调度与到期告警。
+- 自动签发规划只处理 `dns_zones` 中 `lost=0 / authoritative=1 / auto_issue=1` 的域名；已有证书必须同时覆盖主域名与泛域名才算完整；续期优先读取 acme.sh 的 `Le_NextRenewTime`，否则使用剩余生命周期三分之一规则；每个域名独立任务，失败互不影响。
+- 部署规则：站点全部绑定域名都被覆盖才部署；`sites.cert_locked=1` 跳过；先 staging → Web 配置测试 → 重载，失败恢复旧证书；成功后才写 `certificate_bindings` 与 `sites.cert_id`；部署后校验服务器实际提供的指纹。
+- 面板自身证书：`POST /api/certificates/:id/panel` 显式绑定（绑定域名存在时要求证书覆盖），写入 `panel_cert_file` / `panel_key_file` 并重绑监听；面板绑定只有一条，后续部署/续期会同步刷新。
+- 手动证书：`POST /api/certificates/upload`（校验 PEM、解析、私钥匹配、域名覆盖、未过期），`provider=manual`、`auto_renew=0`，不进入 ACME 续期但仍参与到期告警；下载（证书 / 私钥）仅管理员并写审计。
+- 证书中心接口：`GET /api/certificates`（`status`、`q`）、`POST /api/certificates/issue|renew|upload`、`POST /api/certificates/:id`（自动续期开关）、`POST /api/certificates/:id/deploy`（支持 `ids` 批量）、`GET /api/certificates/:id/versions`、`POST /api/certificates/:id/rollback`、`GET /api/certificates/:id/download`、`POST /api/certificates/:id/panel`；旧 `/api/dns/certs/*` 保持兼容。
+- 任务与恢复：证书任务 kind `ssl-issue`（旧兼容 kind `dns-ssl`），锁 `cert:<domain>`；`setKindConcurrencyLimit("ssl-issue", 2)` 使排队任务保持 `pending`；`dbLockBusy` 支持排除自身任务；启动顺序改为先监听成功，再 `recoverTasks()` → `resetInterruptedCerts()` → `startDnsSchedulers()`；监听与 accept socket 设置 `SOCK_CLOEXEC`，避免崩溃后孤儿进程占用端口。
+- 迁移 v9：在已有 v5 表上用 `addColumnIfMissing` 增量补列（`dns_certs`：`san`/`issuer`/`fingerprint`/`algorithm`/`next_renew`/`last_renew`/`last_renew_result`/`last_alert`/`staging`；`sites`：`cert_locked`/`cert_id`；`certificate_versions`：`domain`/`version_name`；`certificate_bindings`：`status`），并建立 `(domain, version_name)` 与 `(domain, target_id)` 索引。**注意：v9 不能用原始建表 SQL，否则与 v5 既有表结构冲突导致迁移事务回滚。**
+- 告警：`logsDir()/ssl-alerts.log` 追加写入；`dueAlertThreshold()` 按 14/7/3/1 阈值首次进入窗口触发，签发成功后重置 `last_alert=0`。
+- IDN：`normalizeDomain()` 对非 ASCII 域名调用 `idn2` 转 punycode，缺少 `idn2` 或转换失败视为无效域名。
+
+## 3.6 本阶段额外修复
+
+- JSON 临时对象悬空：`for (auto &d : Json::parseOr(...).arr())` 遍历已销毁的临时对象，导致站点域名解析为空、部署永远 `matched=0`；改为先保存 `Json` 命名变量再遍历（`api_dns.cpp`、`ssl/issue.cpp`）。
+- 部署统计不完整：原实现遇到第一个 staging 失败即 `break`，后续锁定/匹配站点未被统计；改为先完整收集匹配与锁定站点，再统一 staging。
+- 错误消息求值顺序：`check(fn(err), "…" + err)` 可能在 `err` 填充前构造消息，实际返回空错误；改为先保存 bool 再构造消息。
+- 部署校验并发上限：原先任务线程一启动就标记 `running`，排队任务被显示为运行中；改为按 kind 限流，等待中的任务保持 `pending`。
+
+## 3.7 仍未完成
+
+- 已知问题 #13 / #14：见 `PLAN.md` 第三节（#1–#7、#12 在 P1/P3/P4 修复，#8–#11 在 P5 修复）。
+- 四家 DNS 真实凭据与授权测试域名仍未提供：真实域名自动发现、真实 DNS-01 验证、真实成功签发、主域名/泛域名同名 TXT 共存、续期闭环、站点部署后实际 HTTPS 指纹均未实机验证（当前只验证到 staging CA 的失败路径与固定版本安装）。
+- 已安装 Web 服务器环境下的真实站点部署验收未完成（当前验证的是无 Web 服务器时的安全失败、锁定跳过与覆盖规则）。
+- systemd timer 兜底（`dnsRenewalInstall`）与 `renew.request` 触发路径未在 hs 上实机验证。
+- 证书中心前端界面待 P2 实现。
 - `.cnb.yml` 的 install-deps 已补 `libargon2-dev`；其余 CI/安装脚本工作属于 P16。
 - `packaging/install.sh`、`update.sh` 的面板模式改造仍在并行进行中。
 - 旧前端 `panel-web` 仅做了安全入口前缀兼容，其余仍为原生 JS 单文件，待 P2 重构。
@@ -132,7 +168,7 @@ ctest --test-dir build/linux --output-on-failure
 
 - 后端 `src/panel` 仍有多个大单文件（`api_sites.cpp` 53 KB、`api_software.cpp` 35 KB、`api_dns.cpp` 34 KB），后续按计划第十四章逐步拆分。
 - 前端 `panel-web` 仍为单文件 `app.js`（约 139 KB）+ `index.html` + `style.css`，待 P2 全面重构；当前仅做了安全入口前缀兼容。
-- 数据库已有版本化迁移（v8）；DNS 凭据已加密存储；域名同步结果落库 `dns_zones`。
+- 数据库已有版本化迁移（v9）；DNS 凭据已加密存储；域名同步结果落库 `dns_zones`；证书版本、部署绑定与续期记录落库。
 - 任务系统已持久化并支持重启恢复。
 - 面板已可直接运行启动；安装脚本的独立初始化改造仍在进行（P16）。
 
@@ -150,10 +186,10 @@ ctest --test-dir build/linux --output-on-failure
 | 5 | `src/panel/api_terminal.cpp` WebSocket 鉴权 |
 | 6 | `src/panel/api_dns.cpp` `providerDomains()` 未分页 | 已修复（P4，`src/panel/dns/provider.cpp`） |
 | 7 | `src/panel/api_dns.cpp` `tencentcloud` / `huaweicloud` `canList=false` | 已修复（P4，API 3.0 与华为云签名实现） |
-| 8 | `src/panel/api_dns.cpp` `dnsAccountAdd()` |
-| 9 | `src/panel/api_dns.cpp` `applyToMatchingSites()` 后缀匹配 |
-| 10 | `src/panel/api_sites.cpp` `applySiteCertFiles()` 文件复制 |
-| 11 | `src/panel/api_dns.cpp` `buildIssueScript()` `--force` |
+| 8 | `src/panel/api_dns.cpp` `dnsAccountAdd()` | 已修复（P5，同步后 `planAutoIssue` 创建独立签发任务） |
+| 9 | `src/panel/api_dns.cpp` `applyToMatchingSites()` 后缀匹配 | 已修复（P5，`ssl::deployToSites` 全域名覆盖 + 单标签通配符 + 锁定跳过） |
+| 10 | `src/panel/api_sites.cpp` `applySiteCertFiles()` 文件复制 | 已修复（P5，staging + 配置测试 + 重载 + 失败回滚） |
+| 11 | `src/panel/api_dns.cpp` `buildIssueScript()` `--force` | 已修复（P5，正常路径不再 `--force`） |
 | 12 | `src/panel/api_common.cpp` 任务实现 |
 | 13 | `packaging/install.sh`、`packaging/update.sh` |
 | 14 | `packaging/wushang-agent.service` |
@@ -161,11 +197,12 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 6. 下一个阶段
 
-P4 已完成。下一步 **P5 SSL 自动签发 / 部署 / 续期**；P2 前端重构排在核心链路之后，避免后端接口变动导致返工。
+P5 后端已完成。下一步 **P2 前端重构** 与 **P6 DNS 解析 / DDNS / 故障切换**；P5 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署）等待外部条件。
 
-1. P5：每个托管域名独立签发 `主域名 + 泛域名`（#8 添加账号后自动创建签发任务）；去掉默认 `--force`（#11）；并发去重与最多两个并行；精确部署匹配（`a.b.example.com` 不匹配，#9）；版本化目录 + 原子切换 + 重载失败回滚（#10）；续期调度（面板调度 + systemd timer 兜底）与到期告警；证书中心界面数据。
-2. P2：Vue 3 + Vite + Naive UI 重构，产物内嵌二进制。
-3. P6：DNS 解析记录管理（复用 `DnsProvider` 记录接口）、DDNS、解析监控与故障切换。
+1. P2：Vue 3 + Vite + Naive UI 重构，产物内嵌二进制；证书中心、DNS 账号等界面随前端一并落地。
+2. P6：DNS 解析记录管理（复用 `DnsProvider` 记录接口）、批量操作、DDNS、解析监控与故障切换。
+3. P5 补充验收：提供四家 DNS 真实凭据与授权测试域名后，完成真实签发、同名 TXT 共存、续期闭环与站点实际 HTTPS 验收；安装 Web 服务器后验证真实部署与回滚。
+4. 后续：P7 网站与 Web 服务器、P8 多语言项目、P9 文件与终端、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
 
 ## 6.1 协作提醒
 

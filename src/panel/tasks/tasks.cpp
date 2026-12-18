@@ -4,6 +4,7 @@
 #include "util.hpp"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <map>
 #include <set>
@@ -72,11 +73,11 @@ void syncTask(const std::shared_ptr<Task> &t) {
   persistUpdateLocked(*t);
 }
 
-bool dbLockBusy(const std::string &key) {
+bool dbLockBusy(const std::string &key, const std::string &selfId) {
   try {
-    auto rows = db().query("SELECT id FROM tasks WHERE lock_key=? AND (state IN "
+    auto rows = db().query("SELECT id FROM tasks WHERE lock_key=? AND id<>? AND (state IN "
                            "('pending','running','retry_wait','paused') OR (state='' AND status='0')) LIMIT 1",
-                           {key});
+                           {key, selfId});
     return !rows.empty();
   } catch (...) {
     return false;
@@ -126,10 +127,63 @@ int64_t backoffSeconds(int attempts) {
   return std::min<int64_t>(s, 3600);
 }
 
+// Per-kind concurrency limits. A task of a limited kind waits in the pending
+// state until a slot is free, so a queued task is never reported as running.
+std::mutex g_limitMu;
+std::condition_variable g_limitCv;
+std::map<std::string, int> g_kindLimits;
+std::map<std::string, int> g_kindRunning;
+
+// Returns false when the task was cancelled while waiting for a slot.
+bool acquireKindSlot(const std::shared_ptr<Task> &task) {
+  int limit = 0;
+  {
+    std::lock_guard lk(g_limitMu);
+    auto it = g_kindLimits.find(task->kind);
+    if (it == g_kindLimits.end()) return true; // unlimited kind
+    limit = it->second;
+  }
+  std::unique_lock lk(g_limitMu);
+  g_limitCv.wait(lk, [&] { return g_kindRunning[task->kind] < limit || task->cancel.load(); });
+  if (task->cancel.load()) return false;
+  ++g_kindRunning[task->kind];
+  return true;
+}
+
+void releaseKindSlot(const std::string &kind) {
+  {
+    std::lock_guard lk(g_limitMu);
+    auto it = g_kindRunning.find(kind);
+    if (it != g_kindRunning.end() && it->second > 0) --it->second;
+  }
+  g_limitCv.notify_all();
+}
+
+struct KindSlotGuard {
+  std::string kind;
+  bool held = false;
+  ~KindSlotGuard() {
+    if (held) releaseKindSlot(kind);
+  }
+};
+
 // Runs fn in a detached thread, driving the persisted state machine.
 void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
   try {
     std::thread([task, fn]() {
+      if (!acquireKindSlot(task)) {
+        int64_t now = util::nowSec();
+        std::lock_guard lock(task->mu);
+        task->state = TaskState::Cancelled;
+        task->status = taskLegacyStatus(task->state);
+        task->finished = now;
+        task->append("[" + util::formatLocal(now) + "] 任务已取消");
+        syncTask(task);
+        std::lock_guard glock(g_mu);
+        if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+        return;
+      }
+      KindSlotGuard slotGuard{task->kind, true};
       int rc = -1;
       {
         std::lock_guard lock(task->mu);
@@ -301,7 +355,7 @@ std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind
   {
     std::lock_guard lock(g_mu);
     if (!task->lockKey.empty()) {
-      if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey)) return nullptr;
+      if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey, task->id)) return nullptr;
       g_locks.insert(task->lockKey);
     }
     g_tasks[task->id] = task;
@@ -317,6 +371,17 @@ std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind
 void registerTaskKind(const std::string &kind, TaskRunner runner, bool resumable) {
   std::lock_guard lock(g_mu);
   g_kinds[kind] = KindRunner{std::move(runner), resumable};
+}
+
+void setKindConcurrencyLimit(const std::string &kind, int limit) {
+  {
+    std::lock_guard lk(g_limitMu);
+    if (limit <= 0)
+      g_kindLimits.erase(kind);
+    else
+      g_kindLimits[kind] = limit;
+  }
+  g_limitCv.notify_all();
 }
 
 void recoverTasks() {
@@ -351,7 +416,7 @@ void recoverTasks() {
     {
       std::lock_guard lock(g_mu);
       if (!task->lockKey.empty()) {
-        if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey)) {
+        if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey, task->id)) {
           db().insert("UPDATE tasks SET state='interrupted',status='2',finished=?,result=? WHERE id=?",
                       {std::to_string(util::nowSec()), "服务重启后锁被占用，任务被中断", task->id});
           continue;
@@ -496,7 +561,7 @@ void retryTask(const std::string &id) {
   {
     std::lock_guard lock(g_mu);
     if (!t->lockKey.empty()) {
-      if (g_locks.count(t->lockKey) || dbLockBusy(t->lockKey)) throw std::runtime_error("已有相同任务正在执行");
+      if (g_locks.count(t->lockKey) || dbLockBusy(t->lockKey, t->id)) throw std::runtime_error("已有相同任务正在执行");
       g_locks.insert(t->lockKey);
     }
     g_tasks[t->id] = t;

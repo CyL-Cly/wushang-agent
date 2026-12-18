@@ -1,11 +1,14 @@
 // Panel unit tests: crypto primitives, secret redaction and entry validation.
 #include "audit.hpp"
+#include "api.hpp"
 #include "auth.hpp"
 #include "crypto.hpp"
 #include "dns/credentials.hpp"
 #include "dns/provider.hpp"
 #include "dns/sync.hpp"
 #include "migrations.hpp"
+#include "ssl/cert.hpp"
+#include "ssl/issue.hpp"
 #include "store.hpp"
 #include "tasks/tasks.hpp"
 #include "util.hpp"
@@ -13,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <set>
 #include <thread>
 #include <unistd.h>
@@ -255,6 +259,40 @@ TEST(PanelTasks, PersistsLifecycleAndRejectsDuplicateLock) {
   // Task logs must be redacted.
   Json detail = taskDetailJson(t->id);
   EXPECT_EQ(detail.at("log").str().find("abcdef1234567890"), std::string::npos);
+}
+
+TEST(PanelTasks, KindConcurrencyLimitKeepsQueuedTasksPending) {
+  ensureDb();
+  setKindConcurrencyLimit("unit-limited", 2);
+  std::atomic<int> running{0};
+  std::atomic<int> peak{0};
+  std::vector<std::shared_ptr<Task>> tasks;
+  for (int i = 0; i < 5; ++i) {
+    TaskOptions opt;
+    opt.lockKey = "test:limited:" + std::to_string(i);
+    auto t = startTask(
+        "限流任务 " + std::to_string(i), "unit-limited",
+        [&](Task &) {
+          int now = ++running;
+          int seen = peak.load();
+          while (now > seen && !peak.compare_exchange_weak(seen, now)) {
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+          --running;
+          return 0;
+        },
+        opt);
+    ASSERT_TRUE(t != nullptr);
+    tasks.push_back(t);
+  }
+  // A task waiting for a slot must still be reported as pending.
+  int pending = 0;
+  for (auto &t : tasks)
+    if (taskToJson(*t).at("state").str() == "pending") ++pending;
+  EXPECT_GE(pending, 1);
+  for (auto &t : tasks) ASSERT_TRUE(waitTerminal(t));
+  EXPECT_EQ(peak.load(), 2);
+  setKindConcurrencyLimit("unit-limited", 0);
 }
 
 TEST(PanelTasks, FailureIsRecordedAndLockIsReleased) {
@@ -690,6 +728,206 @@ TEST(PanelDns, SyncStoresZonesAndMarksLostDomains) {
   EXPECT_EQ(again.added, 0);
   EXPECT_EQ(again.updated, 2);
   EXPECT_EQ(again.lost, 0);
+}
+
+// ------------------------- SSL certificate centre -------------------------
+
+namespace {
+
+// Builds a throwaway self-signed certificate with the given SAN list.
+bool makeCert(const std::string &dir, const std::vector<std::string> &sans, int days, std::string &cert,
+              std::string &key) {
+  if (!util::mkdirp(dir)) return false;
+  std::string conf = dir + "/openssl.cnf";
+  std::string text = "[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=" + sans.front() +
+                     "\n[v3]\nsubjectAltName=";
+  for (size_t i = 0; i < sans.size(); ++i) {
+    if (i) text += ",";
+    text += "DNS:" + sans[i];
+  }
+  text += "\n";
+  std::string err;
+  if (!util::writeFileAtomic(conf, text, 0644, &err)) return false;
+  cert = dir + "/fullchain.pem";
+  key = dir + "/privkey.pem";
+  std::string cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout " + key +
+                    " -out " + cert + " -days " + std::to_string(days) + " -config " + conf + " >/dev/null 2>&1";
+  return std::system(cmd.c_str()) == 0 && util::exists(cert) && util::exists(key);
+}
+
+std::string sslTestRoot() {
+  static std::string root = "/tmp/wushang-test-ssl-" + std::to_string(::getpid());
+  return root;
+}
+
+} // namespace
+
+TEST(PanelSsl, WildcardCoversExactlyOneLabel) {
+  ssl::CertInfo info;
+  info.valid = true;
+  info.sans = {"example.com", "*.example.com"};
+  EXPECT_TRUE(ssl::certCoversHost(info, "example.com"));
+  EXPECT_TRUE(ssl::certCoversHost(info, "www.example.com"));
+  EXPECT_TRUE(ssl::certCoversHost(info, "WWW.Example.COM"));
+  EXPECT_TRUE(ssl::certCoversHost(info, "www.example.com."));
+  EXPECT_TRUE(ssl::certCoversHost(info, "www.example.com:8443"));
+  // A wildcard never covers the apex, a deeper name or a lookalike domain.
+  EXPECT_FALSE(ssl::sanMatchesHost("*.example.com", "example.com"));
+  EXPECT_FALSE(ssl::certCoversHost(info, "a.b.example.com"));
+  EXPECT_FALSE(ssl::certCoversHost(info, "another.com"));
+  EXPECT_FALSE(ssl::certCoversHost(info, "example.com.evil.com"));
+  EXPECT_FALSE(ssl::certCoversHost(info, "notexample.com"));
+  EXPECT_TRUE(ssl::certCoversAll(info, {"example.com", "www.example.com", "api.example.com"}));
+  // A site that also serves an uncovered domain must not be auto-deployed.
+  EXPECT_FALSE(ssl::certCoversAll(info, {"example.com", "another.com"}));
+  EXPECT_FALSE(ssl::certCoversAll(info, {}));
+  ssl::CertInfo empty;
+  EXPECT_FALSE(ssl::certCoversHost(empty, "example.com"));
+}
+
+TEST(PanelSsl, RenewalWindowIsTheLastThirdOfTheLifetime) {
+  ssl::CertInfo info;
+  info.valid = true;
+  info.notBefore = 1000000;
+  info.notAfter = info.notBefore + 90 * 86400;
+  EXPECT_FALSE(ssl::needsRenewal(info, info.notBefore + 10 * 86400));
+  EXPECT_TRUE(ssl::needsRenewal(info, info.notAfter - 30 * 86400));
+  EXPECT_TRUE(ssl::needsRenewal(info, info.notAfter));
+  ssl::CertInfo broken;
+  EXPECT_TRUE(ssl::needsRenewal(broken, 0));
+  broken.valid = true;
+  broken.notBefore = broken.notAfter = 5;
+  EXPECT_TRUE(ssl::needsRenewal(broken, 5));
+}
+
+TEST(PanelSsl, ReadsCertificateMetadataAndVerifiesKeyMatch) {
+  std::string dir = sslTestRoot() + "/meta";
+  std::string cert, key;
+  ASSERT_TRUE(makeCert(dir, {"example.com", "*.example.com"}, 90, cert, key));
+  ssl::CertInfo info = ssl::readCertInfo(cert);
+  ASSERT_TRUE(info.valid);
+  ASSERT_EQ(info.sans.size(), 2u);
+  EXPECT_TRUE(ssl::certCoversHost(info, "example.com"));
+  EXPECT_TRUE(ssl::certCoversHost(info, "www.example.com"));
+  EXPECT_FALSE(ssl::certCoversHost(info, "a.b.example.com"));
+  EXPECT_EQ(info.fingerprint.size(), 32u * 3 - 1); // SHA-256, colon separated
+  EXPECT_EQ(info.algorithm.rfind("ec:", 0), 0u);
+  EXPECT_GT(info.notAfter, info.notBefore);
+  EXPECT_FALSE(ssl::needsRenewal(info, util::nowSec()));
+  EXPECT_TRUE(ssl::keyMatchesCert(cert, key));
+
+  // A key from a different certificate must never be accepted.
+  std::string cert2, key2;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/other", {"other.com"}, 90, cert2, key2));
+  EXPECT_FALSE(ssl::keyMatchesCert(cert, key2));
+  EXPECT_FALSE(ssl::readCertInfo(sslTestRoot() + "/missing.pem").valid);
+}
+
+TEST(PanelSsl, DeploymentMatchesOnlyFullyCoveredSites) {
+  ensureDb();
+  setPanelRoot(sslTestRoot());
+  const std::string domain = "deploy-test.example.com";
+  std::string cert, key;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/deploy", {domain, "*." + domain}, 90, cert, key));
+  std::string version, err;
+  ASSERT_TRUE(ssl::installVersion(domain, cert, key, version, err)) << err;
+
+  db().insert("DELETE FROM sites");
+  auto addSite = [&](const std::string &name, const std::string &domains, int locked) {
+    db().insert("INSERT INTO sites(name,type,domains,root,enabled,cert_locked,created) VALUES(?,?,?,?,1,?,0)",
+                {name, "static", domains, "/tmp/" + name, std::to_string(locked)});
+  };
+  addSite("covered", "[\"" + domain + "\",\"www." + domain + "\"]", 0);
+  addSite("mixed", "[\"" + domain + "\",\"another.com\"]", 0);
+  addSite("deep", "[\"a.b." + domain + "\"]", 0);
+  addSite("locked", "[\"" + domain + "\"]", 1);
+
+  // Matching happens before anything is written to a site, so the result is
+  // deterministic even when no web server is installed.
+  ssl::DeployResult res = ssl::deployToSites(domain, nullptr);
+  EXPECT_EQ(res.matched, 2);      // covered + locked
+  EXPECT_EQ(res.skippedLocked, 1);
+  EXPECT_EQ(res.deployed, 0);
+}
+
+TEST(PanelSsl, ExpiryAlertsFireOncePerThreshold) {
+  EXPECT_EQ(ssl::dueAlertThreshold(30, 0), 0);
+  EXPECT_EQ(ssl::dueAlertThreshold(14, 0), 14);
+  EXPECT_EQ(ssl::dueAlertThreshold(10, 0), 14);
+  EXPECT_EQ(ssl::dueAlertThreshold(10, 14), 0); // already alerted for this window
+  EXPECT_EQ(ssl::dueAlertThreshold(6, 14), 7);  // tighter window reached
+  EXPECT_EQ(ssl::dueAlertThreshold(6, 7), 0);
+  EXPECT_EQ(ssl::dueAlertThreshold(2, 7), 3);
+  EXPECT_EQ(ssl::dueAlertThreshold(0, 3), 1);
+  EXPECT_EQ(ssl::dueAlertThreshold(-5, 1), 0);
+}
+
+TEST(PanelSsl, PanelCertificateBindingIsExplicitAndRenewable) {
+  ensureDb();
+  setPanelRoot(sslTestRoot());
+  const std::string domain = "panel-cert.example.com";
+  std::string cert, key;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/panel", {domain, "*." + domain}, 90, cert, key));
+  std::string version, err;
+  ASSERT_TRUE(ssl::installVersion(domain, cert, key, version, err)) << err;
+
+  // A panel bound to a domain it does not cover must refuse the certificate.
+  setSetting("panel_domain", "panel.example.org");
+  EXPECT_FALSE(ssl::deployToPanel(domain, err));
+  setSetting("panel_domain", "");
+  ASSERT_TRUE(ssl::deployToPanel(domain, err)) << err;
+  EXPECT_TRUE(util::exists(sslTestRoot() + "/data/panel-cert.pem"));
+  EXPECT_TRUE(util::exists(sslTestRoot() + "/data/panel-key.pem"));
+  EXPECT_EQ(getSetting("panel_cert_file"), sslTestRoot() + "/data/panel-cert.pem");
+  auto bound = db().query("SELECT target_type,target_id,status FROM certificate_bindings WHERE domain=?", {domain});
+  ASSERT_EQ(bound.size(), 1u);
+  EXPECT_EQ(bound[0].get("target_type"), "panel");
+
+  // A later deployment to sites also refreshes the panel certificate.
+  std::string cert2, key2;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/panel2", {domain, "*." + domain}, 120, cert2, key2));
+  ASSERT_TRUE(ssl::installVersion(domain, cert2, key2, version, err)) << err;
+  ssl::deployToSites(domain, nullptr);
+  EXPECT_EQ(ssl::readCertInfo(sslTestRoot() + "/data/panel-cert.pem").fingerprint,
+            ssl::readCertInfo(ssl::currentCertPath(domain)).fingerprint);
+  // Still exactly one panel binding.
+  EXPECT_EQ(db().query("SELECT id FROM certificate_bindings WHERE target_type='panel'").size(), 1u);
+}
+
+TEST(PanelSsl, VersionedStoreInstallsActivatesAndPrunes) {
+  setPanelRoot(sslTestRoot());
+  const std::string domain = "unit-test.example.com";
+  std::string cert, key, cert2, key2;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/src1", {"unit-test.example.com", "*.unit-test.example.com"}, 90, cert, key));
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/src2", {"unit-test.example.com", "*.unit-test.example.com"}, 90, cert2, key2));
+
+  std::string v1, v2, err;
+  ASSERT_TRUE(ssl::installVersion(domain, cert, key, v1, err)) << err;
+  EXPECT_EQ(ssl::activeVersion(domain), v1);
+  EXPECT_TRUE(util::exists(ssl::currentCertPath(domain)));
+  EXPECT_TRUE(util::exists(ssl::currentKeyPath(domain)));
+  ASSERT_TRUE(ssl::installVersion(domain, cert2, key2, v2, err)) << err;
+  EXPECT_NE(v1, v2);
+  EXPECT_EQ(ssl::activeVersion(domain), v2);
+  EXPECT_EQ(ssl::listVersions(domain).size(), 2u);
+
+  // Rolling back is an atomic symlink switch to an existing version.
+  ASSERT_TRUE(ssl::activateVersion(domain, v1, err)) << err;
+  EXPECT_EQ(ssl::activeVersion(domain), v1);
+  EXPECT_FALSE(ssl::activateVersion(domain, "v-does-not-exist", err));
+
+  // Pruning keeps the newest entries and never removes the active version.
+  for (int i = 0; i < 3; ++i) {
+    std::string v;
+    ASSERT_TRUE(ssl::installVersion(domain, cert, key, v, err)) << err;
+  }
+  EXPECT_EQ(ssl::listVersions(domain).size(), 5u);
+  ASSERT_TRUE(ssl::activateVersion(domain, v1, err)) << err; // oldest version stays active
+  ssl::pruneVersions(domain, 2);
+  EXPECT_EQ(ssl::activeVersion(domain), v1);
+  EXPECT_TRUE(util::isDir(ssl::domainDir(domain) + "/" + v1));
+  EXPECT_LE(ssl::listVersions(domain).size(), 3u);
+  EXPECT_TRUE(ssl::readCertInfo(ssl::currentCertPath(domain)).valid);
 }
 
 

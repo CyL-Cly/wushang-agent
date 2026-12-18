@@ -118,13 +118,14 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp
     src/panel/api_software.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
     src/panel/api_dns.cpp
-    src/panel/dns/provider.cpp src/panel/dns/credentials.cpp src/panel/dns/sync.cpp
+    src/panel/dns/provider.cpp src/panel/dns/credentials.cpp src/panel/dns/sync.cpp src/panel/dns/catalog.cpp
+    src/panel/ssl/cert.cpp src/panel/ssl/issue.cpp
     src/panel/core/crypto.cpp src/panel/core/migrations.cpp src/panel/core/audit.cpp src/panel/core/selfcert.cpp
     src/panel/auth/auth.cpp src/panel/tasks/tasks.cpp
     src/panel/app/bootstrap.cpp src/panel/app/cli.cpp src/panel/app/panel_main.cpp
     ${PANEL_WEB_EMBED})
   target_include_directories(core PRIVATE src/panel src/panel/core src/panel/auth src/panel/app src/panel/tasks
-    src/panel/dns)
+    src/panel/dns src/panel/ssl)
   # Single switch for the panel entry point so OpenWrt and Windows builds can
   # never reference it by accident.
   target_compile_definitions(core PUBLIC WUSHANG_PANEL)

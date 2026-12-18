@@ -266,9 +266,6 @@ int runPanel(int argc, char **argv) {
   registerTerminalRoutes();
   registerDnsRoutes();
   router().setGuard(auth::guard);
-  // Re-queue resumable work and mark everything else that was in flight as
-  // interrupted. Must run after every task kind has registered itself.
-  recoverTasks();
 
   HttpServer server;
   server.setHandler(dispatchHttp);
@@ -303,6 +300,14 @@ int runPanel(int argc, char **argv) {
     return true;
   };
   if (!startServer()) return 1;
+
+  // Only now, with the panel actually listening: re-queue resumable work, mark
+  // everything else that was in flight as interrupted, release certificates
+  // whose issuance was cut short and start the background schedulers. A
+  // process that fails to bind must not spawn work it will abandon.
+  recoverTasks();
+  resetInterruptedCerts();
+  startDnsSchedulers();
 
   while (!agent::stopping) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
