@@ -35,14 +35,14 @@ Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显�
 
 从受信来源获取对应平台的软件包，校验 `SHA256SUMS`，再解压到只有本地管理员可写的独立目录。
 
-直接运行程序即可查看当前服务器和管理菜单。未安装时使用程序旁的 `config.toml`。管理已安装的服务时，请以管理员或 root 身份运行安装目录中的 Agent。Windows 使用安装目录中的配置，Linux 和 OpenWrt 使用 `/etc/wushang/config.toml`。
+Windows 直接运行程序即可打开监控菜单。Linux 和 OpenWrt 请使用 `setup`。Linux 无参数启动会打开独立的服务器面板并监听网络端口。未安装时使用程序旁的 `config.toml`。管理已安装的服务时，请以管理员或 root 身份运行安装目录中的 Agent。Windows 使用安装目录中的配置，Linux 和 OpenWrt 使用 `/etc/wushang/config.toml`。
 
 ```powershell
 .\wushang-agent.exe
 ```
 
 ```sh
-./wushang-agent
+./wushang-agent setup
 ```
 
 | 选项 | 操作 |
@@ -115,7 +115,10 @@ private_targets = []
 ```
 
 ```sh
-# Linux / OpenWrt：root
+# Linux 仅安装监控服务（root）
+sh install.sh monitor
+
+# OpenWrt 安装监控服务（root）
 sh install.sh
 
 # 卸载；配置和凭据保留在 /etc/wushang
@@ -164,15 +167,15 @@ Windows 默认使用配置目录下的 access-data，Linux 和 OpenWrt 默认使
 
 在线模式向 AA1 发送待查公网 IP，每秒一次，每小时最多 1000 个。超过上限时整轮使用离线库，直到管理员手动切回。任何已启用面板选择离线时优先离线，即使该面板断线或 Agent 重启。离线库按需下载，国内优先 gh-proxy.com，国外优先 GitHub。支持手工将 ip2region v3.18.0 的 data/ip2region_v4.xdb 与 data/ip2region_v6.xdb 放到数据目录，两者合计约 46 MiB。校验失败保留统计，下次重试。
 
-## 服务器面板（wushang-agent panel）
+## Linux 服务器面板
 
-Linux 版二进制内置独立的服务器管理面板，以单独进程、单独端口运行，不启动遥测 Agent，也不影响原有 dashboard / agent 模式。未提及 `panel` 子命令时行为与之前完全一致。
+Linux 版无参数运行或执行 `sh install.sh` 会启动独立的服务器管理面板。仅需监控时，请使用 `run` 或 `sh install.sh monitor`。已有监控服务自动升级后仍以 `run` 启动。
 
 ```sh
-wushang-agent panel [--port 8888] [--bind 0.0.0.0] [--data-dir /www/server/panel] [--reset-password <新密码>]
+wushang-agent --bind 127.0.0.1 --port 8888
 ```
 
-- 数据目录默认为 `/www/server/panel`，包含 `data`（SQLite 数据库、初始密码文件）、`logs`、`certs`、`trash`、`backup`、`compose`。初始管理员账号 `admin` 的随机密码写入 `<data-dir>/data/initial-password.txt`，首次登录后请在「设置 → 账号管理」中修改密码并删除该文件；忘记密码可用 `--reset-password` 重置。
+- root 默认数据目录为 `/var/lib/wushang/panel`，普通用户为 `./wushang-panel-data`。用 `wushang-agent info` 查看入口和账号。初始密码写入 `<data-dir>/data/initial-password.txt`，首次登录后请修改密码并删除该文件。忘记密码可用 `wushang-agent reset-password` 重置。
 - 面板自身支持在「设置 → 面板设置」修改监听端口/地址、名称、会话超时，以及填入 PEM 证书与私钥启用面板 HTTPS（证书内容会保存到数据目录，而非引用服务器上的文件路径）。
 - 推荐以 systemd 常驻运行（示例）：
 
@@ -183,7 +186,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/wushang-agent panel --data-dir /www/server/panel
+ExecStart=/usr/local/bin/wushang-agent
 Restart=always
 RestartSec=2
 LimitNOFILE=65535

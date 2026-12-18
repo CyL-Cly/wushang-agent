@@ -72,13 +72,14 @@ async def exercise(binary, work):
     cfg = work / "config.toml"
     binary = Path(shutil.copy2(binary, work))
     await check_pair_command(binary, work, tls)
-    initial = subprocess.check_output([binary], input=b"q\n", cwd=work.parent).decode()
+    menu_command = [binary] if os.name == "nt" else [binary, "setup"]
+    initial = subprocess.check_output(menu_command, input=b"q\n", cwd=work.parent).decode()
     for item in ("当前服务器：暂无", "A 增加服务器", "B 删除服务器", "C 修改服务器", "D 启动服务"):
         assert item in initial, initial
 
     async def menu(lines=""):
         proc = await asyncio.create_subprocess_exec(
-            binary, cwd=work.parent,
+            *menu_command, cwd=work.parent,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         out, _ = await asyncio.wait_for(proc.communicate((lines + "q\n").encode()), 15)
         assert proc.returncode == 0, out
