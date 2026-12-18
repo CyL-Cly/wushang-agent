@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -98,10 +99,11 @@ def merged_checksums(repo, tag, path, token):
             if len(parts) == 2:
                 entries[parts[1]] = parts[0]
     merged = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
-    target = path + ".merged"
-    with open(target, "w", encoding="ascii", newline="\n") as handle:
+    handle = tempfile.NamedTemporaryFile("w", encoding="ascii", newline="\n",
+                                         suffix=".sha256sums", delete=False)
+    with handle:
         handle.write(merged)
-    return target
+    return handle.name
 
 
 def missing_platforms(expected, names):
@@ -132,7 +134,8 @@ def main():
     if not os.path.isdir(args.dir):
         raise SystemExit(f"missing directory: {args.dir}")
     files = sorted(name for name in os.listdir(args.dir)
-                   if os.path.isfile(os.path.join(args.dir, name)))
+                   if os.path.isfile(os.path.join(args.dir, name))
+                   and not name.startswith(".") and not name.endswith(".merged"))
     if not files:
         raise SystemExit(f"no files under {args.dir}")
 
@@ -157,7 +160,7 @@ def main():
         release = call("POST", f"{API}/{args.repo}/-/releases", args.token,
                        data={"tag_name": args.tag, "name": name, "body": body,
                              "target_commitish": args.target or f"refs/tags/{args.tag}",
-                             "draft": True, "prerelease": False, "make_latest": "true"})
+                             "draft": True, "prerelease": False, "make_latest": "false"})
         print(f"created draft release {args.tag} (id {release.get('id')})", flush=True)
     else:
         print(f"reusing release {args.tag} (id {release.get('id')}, draft={release.get('draft')})", flush=True)
@@ -167,9 +170,15 @@ def main():
 
     for filename in files:
         path = os.path.join(args.dir, filename)
+        temporary = None
         if filename == "SHA256SUMS":
-            path = merged_checksums(args.repo, args.tag, path, args.token)
-        upload(args.repo, release_id, args.tag, path, filename, args.token)
+            temporary = merged_checksums(args.repo, args.tag, path, args.token)
+            path = temporary
+        try:
+            upload(args.repo, release_id, args.tag, path, filename, args.token)
+        finally:
+            if temporary:
+                os.unlink(temporary)
 
     release = find_release(args.repo, args.tag, args.token) or {}
     names = asset_names(release)
