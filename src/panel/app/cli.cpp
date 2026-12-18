@@ -8,6 +8,8 @@
 #include "store.hpp"
 #include "util.hpp"
 #include <filesystem>
+#include <curl/curl.h>
+#include <arpa/inet.h>
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,16 +27,63 @@ bool readLine(const char *prompt, std::string &out) {
   return true;
 }
 
+size_t readHealth(char *data, size_t size, size_t count, void *arg) {
+  auto &response = *static_cast<std::string *>(arg);
+  if (size * count > 65536 - response.size()) return 0;
+  response.append(data, size * count);
+  return size * count;
+}
+
+// Only connect directly to the configured local listener. Never pass the
+// secret entry to an external curl process, a proxy or a redirect target.
+int cmdHealth() {
+  const auto entry = auth::entry();
+  if (!auth::isValidEntry(entry)) return 1;
+  std::string host = getSetting("panel_bind", "0.0.0.0");
+  if (host.empty() || host == "0.0.0.0" || host == "::") host = "127.0.0.1";
+  in6_addr ip6{};
+  in_addr ip4{};
+  if (inet_pton(AF_INET6, host.c_str(), &ip6) == 1) host = "[" + host + "]";
+  else if (inet_pton(AF_INET, host.c_str(), &ip4) != 1) return 1;
+  const auto port = getSetting("panel_port", "8888");
+  if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) return 1;
+  const bool https = getSetting("panel_https", "1") != "0";
+  const auto url = (https ? "https://" : "http://") + host + ":" + port + "/" + entry + "/api/auth/status";
+  CURL *c = curl_easy_init();
+  if (!c) return 1;
+  std::string response;
+  auto domain = getSetting("panel_domain");
+  struct curl_slist *headers = nullptr;
+  if (!domain.empty() && domain.find_first_of("\r\n") == std::string::npos)
+    headers = curl_slist_append(nullptr, ("Host: " + domain).c_str());
+  curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_PROXY, "");
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 3L);
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, readHealth);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &response);
+  auto rc = curl_easy_perform(c);
+  long status = 0;
+  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+  curl_easy_cleanup(c);
+  curl_slist_free_all(headers);
+  if (rc != CURLE_OK || status != 200) return 1;
+  auto j = Json::parseOr(response, Json::object());
+  return j.at("ok").asBool() && j.at("data").contains("logged_in") ? 0 : 1;
+}
+
 int cmdInfo(const std::string &root) {
-  PanelInfo info = preparePanel();
+  const bool https = getSetting("panel_https", "1") != "0";
   (void)root;
   int port = 8888;
   try {
     port = std::stoi(getSetting("panel_port", "8888"));
   } catch (...) {
   }
-  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, info.https) << "\n";
-  std::cout << "安全入口：" << info.entry << "\n";
+  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, https) << "\n";
+  std::cout << "安全入口：" << auth::entry() << "\n";
   std::cout << "用户名：admin\n";
   std::cout << "数据目录：" << panelRoot() << "\n";
   std::cout << "主密钥：" << crypto::masterKeyPath() << "\n";
@@ -64,6 +113,7 @@ int cmdResetPassword(const std::string &root) {
   }
   db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE name='admin'",
               {crypto::hashPassword(pw), std::to_string(util::nowSec())});
+  std::remove((dataDir() + "/initial-password.txt").c_str());
   auth::destroyAllSessions();
   auditLogSystem("user.password", "admin", "ok", "命令行重置密码");
   std::cout << "admin 密码已重置，所有会话已失效\n";
@@ -184,11 +234,13 @@ int cmdDoctor(const std::string &root) {
 
 int runCli(const std::string &command, const std::string &rootOverride) {
   std::string root = rootOverride.empty() ? defaultRoot() : rootOverride;
+  if ((command == "health" || command == "info") && !fs::is_regular_file(root + "/data/panel.db")) return 1;
   std::string err;
   if (!openPanelStorage(root, err)) {
     std::cerr << "无法打开面板数据：" << err << "\n";
     return 1;
   }
+  if (command == "health") return cmdHealth();
   if (command == "info") return cmdInfo(root);
   if (command == "reset-password") return cmdResetPassword(root);
   if (command == "reset-entry") return cmdResetEntry(root);

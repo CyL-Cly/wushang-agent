@@ -29,6 +29,57 @@ if [ "${1:-}" = uninstall ]; then
   exit
 fi
 sha256sum -c SHA256SUMS
+mode=monitor
+if [ ! -f wushang-agent.init ]; then
+  case "${1:-}" in
+    '') mode=panel ;;
+    monitor) ;;
+    upgrade)
+      if [ -f "$init" ] && grep -qx 'ExecStart=/usr/local/bin/wushang-agent' "$init"; then
+        mode=panel
+      fi ;;
+    *) echo 'Usage: install.sh [monitor|upgrade|uninstall]' >&2; exit 2 ;;
+  esac
+fi
+if [ "$mode" = panel ]; then
+  # Validate the executable and host before making any changes.
+  [ "$(uname -m)" = x86_64 ] || { echo 'Linux AMD64 required' >&2; exit 1; }
+  ./wushang-agent version >/dev/null
+  for tool in curl openssl tar systemctl; do
+    command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
+  done
+  if [ "${1:-}" = upgrade ]; then
+    # The same offline replacement path is used by signed automatic updates.
+    exec sh ./update.sh panel-upgrade "$PWD/wushang-agent"
+  fi
+  [ ! -e "$bin" ] && [ ! -e "$init" ] || { echo 'Use install.sh upgrade for an existing service'; exit 1; }
+  [ ! -L /etc/wushang ] || exit 1
+  install -d -m 700 /etc/wushang /var/lib/wushang
+  if [ ! -f /etc/wushang/config.toml ]; then
+    printf 'auto_update = false\nservers = []\n' > /etc/wushang/config.toml
+  fi
+  install -m 755 wushang-agent "$bin"
+  install -m 700 update.sh /etc/wushang/update.sh
+  install -m 644 wushang-panel.service "$init"
+  install -m 644 wushang-update.service wushang-update.timer /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now wushang-agent.service
+  ready=0
+  for attempt in $(seq 1 20); do
+    sleep 1
+    if systemctl is-active --quiet wushang-agent.service && "$bin" health; then ready=1; break; fi
+  done
+  if [ "$ready" != 1 ]; then
+    echo 'Panel health check failed. Inspect journalctl -u wushang-agent and check port 8888.' >&2
+    systemctl disable --now wushang-agent.service
+    exit 1
+  fi
+  systemctl enable --now wushang-update.timer
+  "$bin" info
+  initial=/var/lib/wushang/panel/data/initial-password.txt
+  if [ -s "$initial" ]; then cat "$initial"; fi
+  exit 0
+fi
 if [ "${1:-}" = upgrade ]; then
   [ -f "$bin" ] && [ -f "$init" ] && [ -f /etc/wushang/config.toml ] || exit 1
   ./wushang-agent token-files /etc/wushang/config.toml >/dev/null

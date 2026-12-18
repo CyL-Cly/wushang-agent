@@ -162,6 +162,7 @@ public:
     return listZones(zones, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return listZones(out, 50); }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"line", "weight"}; }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int page = 1; page <= 500; ++page) {
@@ -333,6 +334,8 @@ public:
     return describeDomains(z, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return describeDomains(out, 100); }
+  std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"proxied"}; }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int page = 1; page <= 500; ++page) {
@@ -521,6 +524,8 @@ public:
     return domainList(z, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return domainList(out, 100); }
+  std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"proxied"}; }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int offset = 0; offset < 50000; offset += 100) {
@@ -729,6 +734,11 @@ public:
     return zones(z, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return zones(out, 500); }
+  // Huawei keeps several values in one record set and has no line, weight,
+  // priority or proxy switch: the priority is part of the MX / SRV value.
+  std::vector<std::string> unsupportedRecordFields() const override {
+    return {"line", "weight", "priority", "proxied"};
+  }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int offset = 0; offset < 100000; offset += 500) {
@@ -747,7 +757,8 @@ public:
         rec.name = lower(x.at("name").str());
         if (!rec.name.empty() && rec.name.back() == '.') rec.name.pop_back();
         auto values = x.at("records").arr();
-        rec.value = values.empty() ? "" : values[0].str();
+        for (auto &v : values) rec.values.push_back(v.str());
+        rec.value = rec.values.empty() ? "" : rec.values[0];
         rec.ttl = int(x.at("ttl").asInt());
         out.push_back(rec);
       }
@@ -814,7 +825,13 @@ private:
     body["type"] = rec.type;
     body["ttl"] = rec.ttl > 0 ? rec.ttl : 300;
     Json vals = Json::array();
-    vals.push(rec.value);
+    // A record set keeps every value it already had unless the caller replaced
+    // the whole set.
+    if (!rec.values.empty()) {
+      for (auto &v : rec.values) vals.push(v);
+    } else {
+      vals.push(rec.value);
+    }
     body["records"] = vals;
     std::string path = "/v2/zones/" + rec.zoneId + "/recordsets";
     if (!recordId.empty()) path += "/" + recordId;

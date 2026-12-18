@@ -549,7 +549,7 @@ const App = {
     let ok = 0;
     for (const f of files) {
       try {
-        await fetch('/api/files/upload?path=' + encodeURIComponent(S.filePath) + '&name=' + encodeURIComponent(f.name) + '&overwrite=1', { method: 'POST', credentials: 'same-origin', headers: { 'X-Wushang': '1' }, body: f }).then(async r => { const j = await r.json(); if (!r.ok || j.ok === false) throw new Error(j.error || '上传失败'); });
+        await fetch(apiUrl('/api/files/upload?path=') + encodeURIComponent(S.filePath) + '&name=' + encodeURIComponent(f.name) + '&overwrite=1', { method: 'POST', credentials: 'same-origin', headers: { 'X-Wushang': '1' }, body: f }).then(async r => { const j = await r.json(); if (!r.ok || j.ok === false) throw new Error(j.error || '上传失败'); });
         ok++;
       } catch (e) { toast(f.name + '：' + e.message, false); }
     }

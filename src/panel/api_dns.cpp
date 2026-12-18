@@ -346,6 +346,432 @@ Response dnsZoneUpdate(Request &req) {
   return Response::ok(o);
 }
 
+// ------------------------- records -------------------------
+
+Json recordJson(const dns::Record &r) {
+  Json o = Json::object();
+  o["record_id"] = r.id;
+  o["type"] = r.type;
+  o["name"] = r.name;
+  o["value"] = r.value;
+  o["ttl"] = r.ttl;
+  o["priority"] = r.priority;
+  o["line"] = r.line;
+  o["weight"] = r.weight;
+  o["proxied"] = r.proxied;
+  Json vals = Json::array();
+  for (auto &v : r.values) vals.push(v);
+  o["values"] = vals;
+  return o;
+}
+
+dns::Record recordFromJson(const Json &j) {
+  dns::Record r;
+  r.id = util::trim(j.at("record_id").str());
+  r.type = util::upper(util::trim(j.at("type").str()));
+  r.name = j.at("name").str();
+  r.value = j.at("value").str();
+  r.ttl = int(j.at("ttl").asInt());
+  r.priority = int(j.at("priority").asInt());
+  r.line = j.at("line").str();
+  r.weight = int(j.at("weight").asInt());
+  if (j.contains("proxied") && !j.at("proxied").isNull()) r.proxied = j.at("proxied").asBool() ? 1 : 0;
+  return r;
+}
+
+Json zoneJson(const dns::ZoneRef &zone) {
+  Json o = Json::object();
+  o["id"] = zone.id;
+  o["account_id"] = zone.accountId;
+  o["domain"] = zone.domain;
+  o["provider"] = zone.provider;
+  o["authoritative"] = zone.authoritative;
+  o["lost"] = zone.lost;
+  Json unsupported = Json::array();
+  for (auto &f : dns::unsupportedFields(zone)) unsupported.push(f);
+  o["unsupported_fields"] = unsupported;
+  return o;
+}
+
+dns::ZoneRef zoneOf(const Request &req, const Json &body) {
+  std::string id = body.contains("zone_id") ? idOf(body, "zone_id") : req.queryParam("zone_id");
+  check(!id.empty(), "缺少 zone_id");
+  dns::ZoneRef zone;
+  std::string err;
+  bool loaded = dns::loadZone(id, zone, err);
+  check(loaded, err, 404);
+  return zone;
+}
+
+Json conflictsJson(const std::vector<dns::Conflict> &conflicts) {
+  Json arr = Json::array();
+  for (auto &c : conflicts) {
+    Json o = Json::object();
+    o["kind"] = c.kind;
+    o["detail"] = c.detail;
+    arr.push(o);
+  }
+  return arr;
+}
+
+bool matchesFilter(const dns::Record &r, const std::string &type, const std::string &line, const std::string &q) {
+  if (!type.empty() && util::upper(r.type) != type) return false;
+  if (!line.empty() && r.line != line) return false;
+  if (!q.empty() && util::lower(r.name).find(q) == std::string::npos &&
+      util::lower(r.value).find(q) == std::string::npos)
+    return false;
+  return true;
+}
+
+Response dnsRecords(Request &req) {
+  dns::ZoneRef zone = zoneOf(req, Json::object());
+  std::vector<dns::Record> records;
+  std::string err;
+  if (req.queryParam("refresh") == "1") {
+    bool ok = dns::refreshRecords(zone, records, err);
+    check(ok, err);
+  } else {
+    records = dns::cachedRecords(zone);
+  }
+  std::string type = util::upper(util::trim(req.queryParam("type")));
+  std::string line = req.queryParam("line");
+  std::string q = util::lower(util::trim(req.queryParam("q")));
+  Json arr = Json::array();
+  for (auto &r : records)
+    if (matchesFilter(r, type, line, q)) arr.push(recordJson(r));
+  Json data = Json::object();
+  data["zone"] = zoneJson(zone);
+  data["records"] = arr;
+  return Response::ok(data);
+}
+
+Response dnsRecordsSync(Request &req) {
+  dns::ZoneRef zone = zoneOf(req, req.json());
+  std::vector<dns::Record> records;
+  std::string err;
+  bool ok = dns::refreshRecords(zone, records, err);
+  check(ok, err);
+  Json arr = Json::array();
+  for (auto &r : records) arr.push(recordJson(r));
+  Json data = Json::object();
+  data["zone"] = zoneJson(zone);
+  data["records"] = arr;
+  data["count"] = static_cast<int64_t>(records.size());
+  auditLog("dns.record.sync", "dns_zone:" + zone.id, "ok", std::to_string(records.size()) + " 条记录", &req);
+  return Response::ok(data);
+}
+
+Response dnsRecordAdd(Request &req) {
+  auto body = req.json();
+  dns::ZoneRef zone = zoneOf(req, body);
+  dns::Record rec = recordFromJson(body);
+  std::string err;
+  bool valid = dns::validateRecord(zone, rec, err);
+  if (!valid) fail(err);
+  std::string nameErr;
+  rec.name = dns::normalizeRecordName(zone, rec.name, nameErr);
+  check(!rec.name.empty(), nameErr);
+  auto conflicts = dns::detectConflicts(dns::cachedRecords(zone), rec, "");
+  if (body.at("dry_run").asBool()) {
+    Json data = Json::object();
+    data["dry_run"] = true;
+    data["record"] = recordJson(rec);
+    data["conflicts"] = conflictsJson(conflicts);
+    return Response::ok(data);
+  }
+  bool created = dns::createRecord(zone, rec, req.user, err);
+  check(created, err);
+  auditLog("dns.record.create", "dns_zone:" + zone.id, "ok", rec.type + " " + rec.name + " -> " + rec.value, &req);
+  std::vector<dns::Record> records;
+  dns::refreshRecords(zone, records, err);
+  Json data = Json::object();
+  data["record"] = recordJson(rec);
+  data["conflicts"] = conflictsJson(conflicts);
+  return Response::ok(data);
+}
+
+Response dnsRecordUpdate(Request &req) {
+  auto body = req.json();
+  dns::ZoneRef zone = zoneOf(req, body);
+  dns::Record rec = recordFromJson(body);
+  if (rec.id.empty()) rec.id = req.param("id");
+  std::string err;
+  bool valid = dns::validateRecord(zone, rec, err);
+  if (!valid) fail(err);
+  std::string nameErr;
+  rec.name = dns::normalizeRecordName(zone, rec.name, nameErr);
+  check(!rec.name.empty(), nameErr);
+  auto conflicts = dns::detectConflicts(dns::cachedRecords(zone), rec, rec.id);
+  if (body.at("dry_run").asBool()) {
+    Json data = Json::object();
+    data["dry_run"] = true;
+    data["record"] = recordJson(rec);
+    data["conflicts"] = conflictsJson(conflicts);
+    return Response::ok(data);
+  }
+  bool updated = dns::updateRecord(zone, rec, body.at("old_value").str(), req.user, err);
+  check(updated, err);
+  auditLog("dns.record.update", "dns_zone:" + zone.id, "ok", rec.type + " " + rec.name + " -> " + rec.value, &req);
+  std::vector<dns::Record> records;
+  dns::refreshRecords(zone, records, err);
+  Json data = Json::object();
+  data["record"] = recordJson(rec);
+  data["conflicts"] = conflictsJson(conflicts);
+  return Response::ok(data);
+}
+
+Response dnsRecordDel(Request &req) {
+  dns::ZoneRef zone = zoneOf(req, Json::object());
+  std::string recordId = req.param("id");
+  std::string value = req.queryParam("value");
+  std::string err;
+  bool deleted = dns::deleteRecord(zone, recordId, value, req.user, err);
+  check(deleted, err);
+  auditLog("dns.record.delete", "dns_zone:" + zone.id, "ok", "记录 " + recordId, &req);
+  std::vector<dns::Record> records;
+  dns::refreshRecords(zone, records, err);
+  return Response::ok();
+}
+
+// Batch add / update / delete. Every item is reported separately so a partial
+// failure stays visible.
+Response dnsRecordsBatch(Request &req) {
+  auto body = req.json();
+  dns::ZoneRef zone = zoneOf(req, body);
+  std::string op = util::lower(util::trim(body.at("op").str()));
+  check(op == "add" || op == "update" || op == "delete", "op 需为 add、update 或 delete");
+  bool dryRun = body.at("dry_run").asBool();
+  Json results = Json::array();
+  int ok = 0, failed = 0;
+  std::string err;
+  if (op == "delete") {
+    Json ids = body.at("ids");
+    for (auto &item : ids.arr()) {
+      std::string recordId = item.isObject() ? item.at("record_id").str() : item.str();
+      Json r = Json::object();
+      r["record_id"] = recordId;
+      if (dryRun) {
+        r["ok"] = true;
+        r["dry_run"] = true;
+        ok++;
+      } else {
+        bool deleted = dns::deleteRecord(zone, recordId, item.isObject() ? item.at("value").str() : "", req.user, err);
+        r["ok"] = deleted;
+        if (!deleted) r["error"] = err;
+        deleted ? ok++ : failed++;
+      }
+      results.push(r);
+    }
+  } else {
+    Json items = body.at("records");
+    for (auto &item : items.arr()) {
+      dns::Record rec = recordFromJson(item);
+      if (op == "update" && rec.id.empty()) rec.id = item.at("id").str();
+      Json r = Json::object();
+      r["name"] = rec.name;
+      r["type"] = rec.type;
+      std::string nameErr;
+      std::string fqdn = dns::normalizeRecordName(zone, rec.name, nameErr);
+      if (fqdn.empty()) {
+        r["ok"] = false;
+        r["error"] = nameErr;
+        failed++;
+        results.push(r);
+        continue;
+      }
+      rec.name = fqdn;
+      std::string verr;
+      if (!dns::validateRecord(zone, rec, verr)) {
+        r["ok"] = false;
+        r["error"] = verr;
+        failed++;
+        results.push(r);
+        continue;
+      }
+      auto conflicts = dns::detectConflicts(dns::cachedRecords(zone), rec, op == "update" ? rec.id : "");
+      r["conflicts"] = conflictsJson(conflicts);
+      if (dryRun) {
+        r["ok"] = true;
+        r["dry_run"] = true;
+        ok++;
+        results.push(r);
+        continue;
+      }
+      bool done = op == "add" ? dns::createRecord(zone, rec, req.user, err)
+                              : dns::updateRecord(zone, rec, item.at("old_value").str(), req.user, err);
+      r["ok"] = done;
+      if (!done) r["error"] = err;
+      done ? ok++ : failed++;
+      results.push(r);
+    }
+  }
+  if (!dryRun) {
+    std::vector<dns::Record> records;
+    dns::refreshRecords(zone, records, err);
+    auditLog("dns.record.batch", "dns_zone:" + zone.id, failed == 0 ? "ok" : "warn",
+             op + " 成功 " + std::to_string(ok) + "，失败 " + std::to_string(failed), &req);
+  }
+  Json data = Json::object();
+  data["results"] = results;
+  data["ok"] = ok;
+  data["failed"] = failed;
+  data["dry_run"] = dryRun;
+  return Response::ok(data);
+}
+
+Response dnsRecordsImport(Request &req) {
+  auto body = req.json();
+  dns::ZoneRef zone = zoneOf(req, body);
+  Json items = body.at("records");
+  check(items.isArray(), "records 需为数组");
+  bool dryRun = body.at("dry_run").asBool();
+  int created = 0, failed = 0;
+  Json results = Json::array();
+  std::string err;
+  for (auto &item : items.arr()) {
+    dns::Record rec = recordFromJson(item);
+    Json r = Json::object();
+    r["name"] = rec.name;
+    r["type"] = rec.type;
+    std::string nameErr;
+    std::string fqdn = dns::normalizeRecordName(zone, rec.name, nameErr);
+    if (fqdn.empty()) {
+      r["ok"] = false;
+      r["error"] = nameErr;
+      failed++;
+      results.push(r);
+      continue;
+    }
+    rec.name = fqdn;
+    std::string verr;
+    if (!dns::validateRecord(zone, rec, verr)) {
+      r["ok"] = false;
+      r["error"] = verr;
+      failed++;
+      results.push(r);
+      continue;
+    }
+    if (dryRun) {
+      r["ok"] = true;
+      r["dry_run"] = true;
+      created++;
+      results.push(r);
+      continue;
+    }
+    bool done = dns::createRecord(zone, rec, req.user, err);
+    r["ok"] = done;
+    if (!done) r["error"] = err;
+    done ? created++ : failed++;
+    results.push(r);
+  }
+  if (!dryRun) {
+    std::vector<dns::Record> records;
+    dns::refreshRecords(zone, records, err);
+    auditLog("dns.record.import", "dns_zone:" + zone.id, failed == 0 ? "ok" : "warn",
+             "导入成功 " + std::to_string(created) + "，失败 " + std::to_string(failed), &req);
+  }
+  Json data = Json::object();
+  data["results"] = results;
+  data["ok"] = created;
+  data["failed"] = failed;
+  data["dry_run"] = dryRun;
+  return Response::ok(data);
+}
+
+Response dnsRecordsExport(Request &req) {
+  dns::ZoneRef zone = zoneOf(req, Json::object());
+  std::vector<dns::Record> records;
+  std::string err;
+  if (req.queryParam("refresh") == "1") {
+    bool ok = dns::refreshRecords(zone, records, err);
+    check(ok, err);
+  } else {
+    records = dns::cachedRecords(zone);
+  }
+  Json arr = Json::array();
+  for (auto &r : records) {
+    Json o = Json::object();
+    o["type"] = r.type;
+    o["name"] = r.name;
+    o["value"] = r.value;
+    o["ttl"] = r.ttl;
+    o["priority"] = r.priority;
+    o["line"] = r.line;
+    o["weight"] = r.weight;
+    if (r.proxied >= 0) o["proxied"] = r.proxied == 1;
+    arr.push(o);
+  }
+  Json data = Json::object();
+  data["domain"] = zone.domain;
+  data["provider"] = zone.provider;
+  data["exported_at"] = util::nowSec();
+  data["records"] = arr;
+  return Response::ok(data);
+}
+
+Response dnsRecordsHistory(Request &req) {
+  dns::ZoneRef zone = zoneOf(req, Json::object());
+  int64_t limit = 200;
+  std::string limitParam = req.queryParam("limit");
+  if (!limitParam.empty()) limit = std::max<int64_t>(1, std::min<int64_t>(1000, std::atoll(limitParam.c_str())));
+  Json arr = Json::array();
+  for (auto &r : db().query("SELECT * FROM dns_record_history WHERE zone_id=? ORDER BY id DESC LIMIT ?",
+                            {zone.id, std::to_string(limit)})) {
+    Json o = Json::object();
+    o["id"] = r.getInt("id");
+    o["action"] = r.get("action");
+    o["record_id"] = r.get("record_id");
+    o["name"] = r.get("name");
+    o["type"] = r.get("type");
+    o["before"] = Json::parseOr(r.get("before"), Json::object());
+    o["after"] = Json::parseOr(r.get("after"), Json::object());
+    o["user"] = r.get("user");
+    o["t"] = r.getInt("t");
+    arr.push(o);
+  }
+  return Response::ok(arr);
+}
+
+Response dnsRecordsCheck(Request &req) {
+  auto body = req.json();
+  std::string domain = util::trim(body.at("domain").str());
+  std::string type = util::upper(util::trim(body.at("type").str("A")));
+  check(!domain.empty(), "缺少 domain");
+  auto res = dns::resolveCheck(domain, type);
+  Json data = Json::object();
+  data["domain"] = domain;
+  data["type"] = type;
+  data["ok"] = res.ok;
+  Json values = Json::array();
+  for (auto &v : res.values) values.push(v);
+  data["values"] = values;
+  if (!res.ok) data["error"] = res.error;
+  return Response::ok(data);
+}
+
+Response dnsRecordsReplaceIp(Request &req) {
+  auto body = req.json();
+  dns::ZoneRef zone = zoneOf(req, body);
+  std::string oldIp = util::trim(body.at("old_ip").str());
+  std::string newIp = util::trim(body.at("new_ip").str());
+  bool dryRun = body.at("dry_run").asBool();
+  dns::ReplaceSummary summary;
+  std::string err;
+  bool ok = dns::replaceAddress(zone, oldIp, newIp, dryRun, summary, err);
+  check(ok, err);
+  if (!dryRun)
+    auditLog("dns.record.replace-ip", "dns_zone:" + zone.id, summary.errors.empty() ? "ok" : "warn",
+             oldIp + " -> " + newIp + "，变更 " + std::to_string(summary.changed), &req);
+  Json data = Json::object();
+  data["matched"] = summary.matched;
+  data["changed"] = summary.changed;
+  data["dry_run"] = dryRun;
+  Json errors = Json::array();
+  for (auto &e : summary.errors) errors.push(e);
+  data["errors"] = errors;
+  return Response::ok(data);
+}
+
 // ------------------------- certificates -------------------------
 
 std::string normalizeDomain(const std::string &in) {

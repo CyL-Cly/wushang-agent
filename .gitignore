@@ -3,6 +3,9 @@
 *.pprof
 /nezha-agent-linux
 /dist/
+/panel-web/node_modules/
+/panel-web/dist/
+/panel-web/test-results/
 /build*/
 /vcpkg_installed/
 /.signature/

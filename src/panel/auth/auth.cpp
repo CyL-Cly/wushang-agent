@@ -498,6 +498,7 @@ Response changePasswordHandler(Request &req) {
   if (rows.empty() || !crypto::verifyPassword(oldPw, rows[0].get("password"))) fail("原密码错误");
   db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE id=?",
               {crypto::hashPassword(newPw), std::to_string(util::nowSec()), rows[0].get("id")});
+  if (req.user == "admin") std::remove((dataDir() + "/initial-password.txt").c_str());
   destroyOtherSessions(req.user, req.session_token);
   auditLog("user.password", req.user, "ok", "修改密码并撤销其他会话", &req);
   return Response::ok();
@@ -530,6 +531,7 @@ Response revokeSessionHandler(Request &req) {
 }
 
 Response revokeOthersHandler(Request &req) {
+  if (req.user == "admin") std::remove((dataDir() + "/initial-password.txt").c_str());
   destroyOtherSessions(req.user, req.session_token);
   auditLog("session.revoke-others", req.user, "ok", "", &req);
   return Response::ok();
