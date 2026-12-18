@@ -1,6 +1,6 @@
 # 交接文档：发布流水线迁移（CNB 构建 Linux + OpenWrt，GitHub Actions 构建 Windows）
 
-> 编写时间：2026-12-19（Asia/Shanghai）
+> 编写时间：2026-12-19（Asia/Shanghai）；最后更新：2026-12-19 01:15（Asia/Shanghai）
 > 适用仓库：本地 `E:\code\multi-platform\wushang\agent`；CNB `https://cnb.cool/runner_action/agent.git`（remote `cnb`）；GitHub `https://github.com/CyL-Cly/wushang-agent.git`（remote `origin`，public，默认分支 `main`）
 > 相关既有文档：根目录 `HANDOFF.md`（面板功能开发交接，与本篇无关）；`docs/openwrt-validation.md`（2026-12-14 ImmortalWrt 实机记录）
 
@@ -10,9 +10,11 @@
 
 - **Linux 发布链路**：已在 CNB 上实跑通过（`v*` tag_push → 构建 → 签名 → 创建/上传草稿 Release），耗时约 1 分 37 秒。
 - **Windows 发布链路**：GitHub Actions 已改为「只构建 Windows + 签名 + 发 GitHub Release + 调 `cnb-release.py` 同步到 CNB Release」，**尚未用真实 tag 跑过一次**。
-- **OpenWrt ARM64 交叉构建**：代码和流水线都已写完并推送，卡在「OpenWrt 交叉编译镜像」的 Docker 构建第 4 次失败（`tar` 解压时 chown 报错，一行可修，见 §3.1）。镜像还没推到制品库，OpenWrt 包也还没在 CNB 上编译过。
-- **签名密钥**：GitHub 仓库 secret 已配好；**CNB 密钥仓库 `runner_action/key` 里的 `wushang-agent.yml` 还需用户在 CNB Web UI 手工创建**（令牌无法访问 secret 仓库），否则 CNB 发布流水线会因为 `imports`/缺 `RELEASE_ED25519_KEY` 失败。
+- **OpenWrt ARM64 交叉构建**：✅ 通了。镜像 `openwrt-sdk:latest` 已构建并推送（build `cnb-6mk-1ka50otmo`，11m11s，digest `sha256:7fe31e560962a70215c6d2931edf14ed0886608f3ccb3b6c86312210433615ce`）；OpenWrt 包已在 CNB 该镜像内编译通过（测试流水线 build `cnb-61s-1ka51sisn`，49.7s），产物经 `readelf` 确认为 AArch64 musl ELF、动态依赖齐全（见 §2.5）。`.cnb.yml` 的 `release-openwrt`（签名+发布）还没有用真实 tag 跑过。
+- **签名密钥**：GitHub 仓库 secret 已配好；**CNB 密钥仓库 `runner_action/key` 里的 `wushang-agent.yml` 仍需用户在 CNB Web UI 创建**（令牌无法访问 secret 仓库；内置浏览器会话未登录 CNB，桌面自动化调用超时，助手无法代操作），否则 CNB 发布流水线会因为 `imports`/缺 `RELEASE_ED25519_KEY` 失败。
+- **主要剩余工作**：配置 CNB 密钥仓库 → 用真实 tag（如 `v2.1.7`，需先把 `CMakeLists.txt` 的 `project(... VERSION 2.1.6)` 升到 `2.1.7`）做三端端到端发布验证（§4）。临时分支/占位标签已清理（§4 第 5 步）。
 - **⚠️ 一件必须向用户交代的事故**：清理临时分支时执行 `git reset --hard origin/main`，覆盖了本地 9 个未提交的修改文件且无备份，见 §5。
+- 另有其他并发会话在本地工作区留下的 31 个未提交 `src/**` 修改（2026-12-19 00:30–00:34 出现），本次工作**未触碰、未提交**，详见 §6 第 11 条。
 
 ---
 
@@ -33,21 +35,21 @@
 | 事件 | 触发内容 |
 |---|---|
 | `main.push`、`feat/server-panel.push` | `.linux-build`（构建测试，非发布） |
-| `ci/openwrt-image.push` | `.openwrt-image`（重建 OpenWrt 交叉编译镜像，**仅在依赖变化时推这个分支**） |
+| `ci/openwrt-image.push` | `.openwrt-image`（重建 OpenWrt 交叉编译镜像，**仅在依赖变化时推这个分支**；该分支已在清理时删除，需要时 `git push cnb main:refs/heads/ci/openwrt-image` 重新创建并触发） |
 | `"v*".tag_push` | `.release-linux` + `.release-openwrt` |
 | `main.vscode`、`$.vscode` | `.wushang-dev`（云原生开发环境，即用户要求的"把这个镜像作为云开发镜像"） |
-| `$.api_trigger`（`POST /-/build/start`） | 目前同时列出 `.release-linux` + `.release-openwrt` + `.openwrt-image`（见 §6 待改进） |
+| `$.api_trigger`（`POST /-/build/start`） | 仅 `.release-linux` + `.release-openwrt`（`3d1af6f` 起已去掉 `.openwrt-image`，避免误触发重建镜像） |
 
 **镜像**（均在 CNB 制品库，地址模板 `${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/<name>:latest`）：
 
 - `dev-env:latest`：Linux 构建与云开发环境镜像，`.ide/Dockerfile` 定义。第一阶段已构建并推送（digest `sha256:d8b794217a76045467aa9745c7159f1fdb287dd73995f5366eeb8a197707a62a`），v2.1.6 的 Linux 包和 1m37s 的 CNB 实跑用的就是它。
-- `openwrt-sdk:latest`：OpenWrt 交叉编译镜像，`.ide/Dockerfile.openwrt` 定义，**尚未构建成功**（见 §3）。
+- `openwrt-sdk:latest`：OpenWrt 交叉编译镜像，`.ide/Dockerfile.openwrt` 定义，**已构建成功并推送**（build `cnb-6mk-1ka50otmo`，sha `3d1af6f`，耗时 670.9s；manifest digest `sha256:7fe31e560962a70215c6d2931edf14ed0886608f3ccb3b6c86312210433615ce`，1.6G SDK 全部自检通过）。
 
 ---
 
 ## 2. 已完成并验证
 
-### 2.1 提交历史（两侧 main 均已同步到 `974c502`）
+### 2.1 提交历史（两侧 main 均已同步到 `f2fc100`）
 
 | 提交 | 内容 |
 |---|---|
@@ -58,19 +60,27 @@
 | `a8a4859` | ci(openwrt): 镜像流水线先显式拉取基础镜像，日志改推送到 `ci/logs` 分支 |
 | `4f28ed8` | ci(openwrt): 安装 gawk 等 OpenWrt 宿主依赖，静态库固定安装到 `lib` 目录 |
 | `974c502` | fix(ci): protobuf 3.21.12 的发布标签是 `v21.12` |
+| `9c46060` | docs: 发布流水线迁移交接文档 |
+| `39d0858` | ci(openwrt): 镜像内所有 `tar` 解压加 `--no-same-owner`（解决 CNB buildkit 不允许 chown） |
+| `5949bdc` | ci(openwrt): protobuf 源码解压目录归一化为 `/tmp/pb/src`（tar 顶层实际是 `protobuf-3.21.12/`，不是 `protobuf-cpp-3.21.12/`） |
+| `3d1af6f` | ci(openwrt): 镜像 `PATH` 加 `/opt/protoc-host/bin`；`release-openwrt` 的 `endStages` 日志改推 `ci/logs`；`api_trigger` 去掉 `openwrt-image` |
+| `8b90a7c` | fix(openwrt): 尝试用 `target_link_directories` 补 SDK 库目录（**无效**，见 `d2e794b`） |
+| `d2e794b` | fix(openwrt): 改用 `target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib")` 原样传 `-L` |
+| `f2fc100` | fix(openwrt): 链接再加 `-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib`，解析 `libcurl.so` 对 `libnghttp2.so.14` 等 DT_NEEDED |
 
 ### 2.2 新增/改写的文件
 
 | 文件 | 说明 |
 |---|---|
-| `packaging/sign-release.sh` | Linux 侧签名脚本，与 `packaging/sign-release.ps1` 逻辑一致：校验私钥公钥与 `src/app/update.cpp` 内嵌公钥一致、版本与 `CMakeLists.txt` 一致；`metadata = "wushang-v1 <platform> <version> <size> <sha256>\n"`；`manifest = 64 字节 Ed25519 签名 + metadata`。已用 Git bash + 真实私钥本地验证：生成的 manifest 与既有签名**逐字节一致**。 |
+| `packaging/sign-release.sh` | Linux 侧签名脚本，与 `packaging/sign-release.ps1` 逻辑一致：校验私钥公钥与 `src/app/update.cpp` 内嵌公钥一致、版本与 `CMakeLists.txt` 一致；`metadata = "wushang-v1 <platform> <version> <size> <sha256>\n"`；`manifest = 64 字节 Ed25519 签名 + metadata`。已用 Git bash + 真实私钥本地验证：生成的 manifest 与既有签名**逐字节一致**。支持 `linux-amd64` 与 `openwrt-25.12-arm64`（均为 tar.gz + `./wushang-agent`）。 |
 | `packaging/cnb-release.py` | CNB Release 发布脚本：按 tag 查找/创建草稿 → `asset-upload-url` → `PUT` → `POST verify_url`（JSON `{}`）上传（overwrite）→ 合并 `SHA256SUMS` → 齐全则 `PATCH` 发布为正式版。`119a625` 起：`--draft` 恒保持草稿；`sync_checksums()` 上传后回读远端、发现并发覆盖则重新合并重试（最多 5 次，间隔 3s）。已用测试 tag 验证过创建草稿、上传、合并、齐全后发布、删除全流程（该验证在 `119a625` 之前的版本上完成，`sync_checksums`/`--draft` 仅做了语法检查和 `--dry-run`）。 |
 | `packaging/release-version.sh` | 从 `CMakeLists.txt` 读版本；`CNB_BRANCH` 是 `vX.Y.Z` 则用之并校验与工程版本一致，否则回退 `git describe --tags --exact-match`；tag 与工程版本不一致直接失败。 |
 | `packaging/release-platforms.txt` | `windows-amd64,linux-amd64,openwrt-25.12-arm64`（两侧流水线共用的"齐全才发布"清单）。 |
-| `.cnb.yml` | 重写，锚点：`.linux-build`、`.release-linux`、`.release-openwrt`、`.openwrt-image`、`.wushang-dev`。`release-linux`/`release-openwrt` 均 `runner.tags: cnb:arch:amd64`、`cpus: 16`，均 `imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml`。`.openwrt-image` 用 `services: [docker]` 跑 `docker build -f .ide/Dockerfile.openwrt` 并推到 `${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest`。 |
+| `.cnb.yml` | 重写，锚点：`.linux-build`、`.release-linux`、`.release-openwrt`、`.openwrt-image`、`.wushang-dev`。`release-linux`/`release-openwrt` 均 `runner.tags: cnb:arch:amd64`、`cpus: 16`，均 `imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml`。`.openwrt-image` 用 `services: [docker]` 跑 `docker build -f .ide/Dockerfile.openwrt` 并推到 `${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest`。`release-openwrt` 与 `.openwrt-image` 的 `endStages` 都把日志推到 `ci/logs` 分支（不再走草稿 Release）。`$: api_trigger` 只有 `release-linux`、`release-openwrt`。 |
 | `.github/workflows/release.yml` | 重写为 `setup → windows → publish`：`windows-2022` 上 `npm ci && npm run build && ./build.cmd` → 上传 artifact → `publish` 作业校验 `RELEASE_ED25519_KEY` 与 `CNB_TOKEN` 两个 secret、用 `packaging/sign-release.ps1` 签名 windows-amd64、`softprops/action-gh-release@v2` 发 GitHub、再调 `python packaging/cnb-release.py --tag v$VERSION --dir dist/v$VERSION --expect <release-platforms.txt> --body ...` 同步 CNB。 |
-| `.ide/Dockerfile.openwrt` | OpenWrt 交叉编译镜像（详见 §3.2）。 |
-| `cmake/openwrt.cmake` | 末尾追加 `CMAKE_C_STANDARD_LIBRARIES`/`CMAKE_CXX_STANDARD_LIBRARIES = "-lz -lm -latomic -lpthread"`，补齐静态 `libprotobuf-lite.a`/`libwebsockets.a` 的传递依赖（CMake 会把 standard libraries 放到链接命令最后）。**此改动尚未经真实 OpenWrt 链接验证。** |
+| `.ide/Dockerfile.openwrt` | OpenWrt 交叉编译镜像（详见 §3.3）。已构建成功并推送 `openwrt-sdk:latest`。 |
+| `cmake/openwrt.cmake` | 末尾追加 `CMAKE_C_STANDARD_LIBRARIES`/`CMAKE_CXX_STANDARD_LIBRARIES = "-lz -lm -latomic -lpthread"`，补齐静态 `libprotobuf-lite.a`/`libwebsockets.a` 的传递依赖。⚠️ 其中的 `include_directories`/`link_directories` 在 toolchain 文件里**不会生效到真正的构建目录**，实际的 `-L` 由 `CMakeLists.txt` 的 `target_link_options` 提供。 |
+| `CMakeLists.txt` | OPENWRT 分支新增 `target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib" "-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib")`（已随 OpenWrt 包真实编译验证）。 |
 | `.gitattributes` | 增加 `*.py text eol=lf`。 |
 
 ### 2.3 GitHub 仓库 secret（已写入，PUT 201）
@@ -84,7 +94,21 @@
 - 验证后已清理：测试草稿 Release、CNB 远端测试标签（`v2.1.6-cnbtest/2/3/4`）、测试分支、本地测试标签/分支。
 - 复核 `v2.1.6` 仍是 latest、7 资产、body 未丢、`latest/download/wushang-agent-linux-amd64.manifest` 返回 200（167 字节）。
 
-### 2.5 现有线上状态（2026-12-19 00:15 复核）
+### 2.5 OpenWrt 镜像与包实跑验证（2026-12-19 00:42–01:07）
+
+- 镜像流水线（`ci/openwrt-image` → `build-openwrt-image`）第 7 次构建 `cnb-6mk-1ka50otmo`（sha `3d1af6f`）**成功**，总耗时 670.9s（670906ms）：
+  - `docker build` 全部 15 步通过（SDK 解压、feeds、目标端 zlib/libjson-c/libubox/ubus/openssl/curl 编译 383s、protobuf 宿主 protoc + 目标静态库、libwebsockets 4.4.1 静态库、toml++、自检 11 项全部 `ls -l` 通过、清理后 SDK 1.6G）；
+  - `docker push` 成功，`latest: digest: sha256:7fe31e560962a70215c6d2931edf14ed0886608f3ccb3b6c86312210433615ce size: 856`。
+- OpenWrt 包测试流水线（临时分支 `tmp/openwrt-build-test`，`.cnb.yml` 仅含 `tmp/openwrt-build-test: push:` 触发 `sh build.sh openwrt`）构建 `cnb-61s-1ka51sisn`（sha `1473e02`，即 main `f2fc100` 的代码 + 测试流水线）**成功**，耗时 49.7s：
+  - `cmake --preset openwrt` 配置通过（GCC 14.3.0 工具链、Protobuf 3.21.12、PkgConfig `libcurl>=7.85` 找到 `/opt/.../libcurl.pc`、`/opt/openwrt-sdk/staging_dir/target-aarch64_generic_musl/usr/lib/libcurl.so`）；
+  - 24 个编译/链接目标全部通过（含 `tinyxml2 11.0.0`、`sqlite-amalgamation-3500400` FetchContent 下载、`sqlite3.c` 编译、`src/platform/openwrt/services.cpp`）；
+  - 产物 `dist/wushang-agent-openwrt-25.12-arm64.tar.gz` 1,609,442 字节，sha256 `7f89970c5b7680425d106c5e04d5c68e32d5cdce74f503ec109e721c3124cfab`；
+  - tar 内容：`./wushang-agent`、`config.example.toml`、`README.md`、`LICENSE`、`NOTICE`、`install.sh`、`update.sh`、`wushang-agent.init`、`wushang-update.init`、`SHA256SUMS`；
+  - `file`/`readelf` 校验：**ELF 64-bit LSB executable, ARM aarch64**, interpreter `/lib/ld-musl-aarch64.so.1`（带 debug_info、未 strip）；
+  - DT_NEEDED：`libcurl.so.4`、`libssl.so.3`、`libcrypto.so.3`、`libubus.so.20251202`、`libubox.so.20260213`、`libblobmsg_json.so.20260213`、`libjson-c.so.5`、`libz.so.1`、`libatomic.so.1`、`libstdc++.so.6`、`libgcc_s.so.1`、`libc.so`（**未**依赖静态的 protobuf/libwebsockets，符合预期）。
+- 测试用的临时分支、工作区和 CNB 远端 `tmp/openwrt-build-test` 已删除；`ci/logs` 当前保留的是这次 OpenWrt 包构建成功的 `stage.log` / `openwrt-build.log` / `diag.txt`。
+
+### 2.6 现有线上状态（2026-12-19 00:15 复核；此后未再打新 tag，Releases 无变化）
 
 - CNB Releases：`v2.1.6`（id `2133912523028418560`，latest，7 资产）、v2.1.5（10）、v2.1.4（10）、v2.1.1（10）、v2.1.0（10）、v2.0.0（3）。**没有**遗留的 `ci-openwrt-*` 草稿。
 - GitHub Releases：`v2.1.6`（id `487884820`，7 资产，非草稿）。
@@ -92,9 +116,9 @@
 
 ---
 
-## 3. 当前阻塞点：OpenWrt 交叉编译镜像构建失败
+## 3. OpenWrt 交叉编译：已打通（失败历史与修复记录，备查）
 
-### 3.1 失败历史与根因（流水线 `ci/openwrt-image` → 构建 `build-openwrt-image`）
+### 3.1 失败历史与根因（流水线 `ci/openwrt-image` → 构建 `build-openwrt-image`；第 8–12 次为 OpenWrt 包测试流水线 `tmp/openwrt-build-test`）
 
 | 次 | 构建 sn | sha | 结果 | 耗时 | 失败点 |
 |---|---|---|---|---|---|
@@ -103,59 +127,72 @@
 | 3 | `cnb-lne-1ka4ruh6o` | `a8a4859` | error | 82s | 同上（本次日志已改为推送到 `ci/logs` 分支，可读到） |
 | 4 | `cnb-enp-1ka4s3hso` | `4f28ed8` | error | 510s | 宿主依赖装好了，feeds + zlib/libjson-c/libubox/ubus/openssl/curl 全部编译通过（该步骤约 405s）；卡在下载 protobuf：`.../download/v3.21.12/...` 404 |
 | 5 | `cnb-9o1-1ka4sli7a` | `974c502` | error | 779s | 下载成功，卡在 `tar -xf /tmp/pb/pb.tar.gz`：`tar: protobuf-3.21.12/...: Cannot change ownership to uid 199791, gid 89939: Invalid argument`（CNB 的 buildkit 环境不允许 chown） |
+| 6 | `cnb-o38-1ka4v77cj` | `39d0858` | error | 513s | `tar --no-same-owner` 生效，SDK/feeds/目标端依赖/protobuf 解压全部通过；proto 宿主编译时 CMake 报 `The source directory "/tmp/pb/protobuf-cpp-3.21.12/cmake" does not exist`（tar 顶层目录实际是 `protobuf-3.21.12/`） |
+| 7 | `cnb-9mo-1ka4vq328` | `5949bdc` | **success** | 671s | 镜像构建+推送成功（digest 见 §1） |
+| 8 | `cnb-p58-1ka50g4qb` | `13be223` | error | 57.7s | OpenWrt 包测试流水线：阶段脚本 0.2s 退出——`protoc --version` 找不到命令（镜像 `/opt/protoc-host/bin` 不在 PATH），`set -e` 直接终止；阶段输出未落盘所以当时 ci/logs 无更新 |
+| 9 | `cnb-k6b-1ka51drb5` | `726c898` | error | 92.6s | 镜像加 PATH 后：配置+24 个编译目标全过（各库都找到了），最后链接 `cannot find -lubus / -lubox / -lblobmsg_json / -ljson-c / -lz`——链接命令里根本没有 `-L` |
+| 10 | `cnb-nbo-1ka51idgg` | `17e6798` | error | 139s | `target_link_directories(core PUBLIC ...)` 被 CMake 当作隐式链接目录过滤，链接命令仍无 `-L` |
+| 11 | `cnb-lo2-1ka51ooi1` | `d6f0cb9` | error | 89.2s | `target_link_options(... "-L...")` 生效（出现 `-L`），但 `ld: warning: libnghttp2.so.14, needed by libcurl.so, not found` → 一堆 `nghttp2_*` undefined reference |
+| 12 | `cnb-61s-1ka51sisn` | `1473e02` | **success** | 49.7s | 加 `-Wl,-rpath-link,$TARGET_STAGING/usr/lib` 后链接、安装、打包全部通过（§2.5） |
 
-### 3.2 修复方法（一行改动，尚未实施）
+### 3.2 最终修复清单（均已实施并验证）
 
-`.ide/Dockerfile.openwrt` 里所有 `tar` 解压加 `--no-same-owner`：
+1. `.ide/Dockerfile.openwrt` 四处 `tar` 解压加 `--no-same-owner`（SDK、protobuf、libwebsockets、toml++）。
+2. protobuf 解压后 `mv /tmp/pb/protobuf-*/ /tmp/pb/src` 并 `test -f /tmp/pb/src/cmake/CMakeLists.txt`，后续 `cmake -S /tmp/pb/src/cmake`。
+3. 镜像 ENV：`PATH="/opt/protoc-host/bin:${PATH}"`（另有 `OPENWRT_CC/OPENWRT_CXX/HOST_PROTOC` 等）。
+4. `CMakeLists.txt` OPENWRT 分支：
+   ```cmake
+   target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib"
+                       "-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib")
+   ```
+   （`target_link_directories` 和 toolchain 里的 `link_directories()` 都不可靠，必须用 link options 原样传。）
+5. `cmake/openwrt.cmake` 的 `OPENWRT_EXTRA_LIBS = "-lz -lm -latomic -lpthread"` 保持不变（`-lz` 靠上面的 `-L` 找到 staging 里的 `libz.so`）。
 
-- SDK 解压：`tar --zstd -xf /tmp/sdk.tar.zst -C "$OPENWRT_SDK" --strip-components=1 --no-same-owner`
-- protobuf：`tar --no-same-owner -xf /tmp/pb/pb.tar.gz -C /tmp/pb`
-- libwebsockets：`tar --no-same-owner -xf /tmp/lws/lws.tar.gz -C /tmp/lws --strip-components=1`
-- toml++：`tar --no-same-owner -xf /tmp/toml/toml.tar.gz -C /tmp/toml --strip-components=1`
+排查手段（无浏览器登录态时）：
+- `git -C <repo> fetch cnb ci/logs --force` → `git show FETCH_HEAD:` 查看 `openwrt-image.log` / `openwrt-push.log`（镜像流水线）或 `stage.log` / `openwrt-build.log` / `diag.txt`（OpenWrt 包测试流水线）。
+- 阶段脚本用 `( ... ) > /tmp/stage.log 2>&1; rc=$?; tail -n 200 /tmp/stage.log; exit $rc` 包住，`endStages` 把 `/tmp/stage.log` 等一并 `git push --force` 到 `ci/logs`——否则 0.2s 级的失败在匿名页面完全看不到任何输出。
 
-然后：`git add -A && git commit` → `git push cnb main` → `git push cnb main:refs/heads/ci/openwrt-image`（触发重建，推送该分支即触发）。等构建结束后 `git fetch cnb ci/logs` 读 `openwrt-image.log`。
-
-### 3.3 镜像 `.ide/Dockerfile.openwrt` 的内容（供继续排查）
+### 3.3 镜像 `.ide/Dockerfile.openwrt` 最终内容（供后续维护）
 
 - 基础镜像 `cnbcool/default-dev-env:latest`；`apt-get` 装：build-essential、cmake、ninja-build、pkg-config、openssl、zstd、cpio、file、rsync、unzip、zip、wget、curl、git、ca-certificates、python3、swig、**gawk**、gettext、libtool、autoconf、automake、bison、flex、patch、xz-utils、libncurses-dev、libssl-dev、zlib1g-dev。
-- OpenWrt SDK：`25.12.6`，`armsr/armv8`，`gcc-14.3.0_musl`，从腾讯镜像 `https://mirrors.cloud.tencent.com/openwrt/releases/25.12.6/targets/armsr/armv8/openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst` 下载，解压到 `/opt/openwrt-sdk`（`--strip-components=1`）。
+- OpenWrt SDK：`25.12.6`，`armsr/armv8`，`gcc-14.3.0_musl`，从腾讯镜像 `https://mirrors.cloud.tencent.com/openwrt/releases/25.12.6/targets/armsr/armv8/openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst` 下载，解压到 `/opt/openwrt-sdk`（`--zstd --no-same-owner --strip-components=1`）。
 - feeds：`feeds.conf.default` 只保留两条并固定 SHA：`base`（github.com/openwrt/openwrt.git `64900e756efa667774214f9c6b17c113222e01f7`，`--root=package`）、`packages`（github.com/openwrt/packages.git `093d551675b1119a06ef224d419905e8d6b2af1a`）；`./scripts/feeds update -a && ./scripts/feeds install libubox ubus libjson-c libopenssl libcurl zlib`。
-- `.config`：`make defconfig` → 把 `CONFIG_LIBCURL_MBEDTLS=y` 改成未设、`CONFIG_LIBCURL_OPENSSL=y` → 再 `make defconfig`。**已从第 4 次日志确认生效**（`CONFIG_LIBCURL_OPENSSL=y`、`CONFIG_PACKAGE_libopenssl=m`）。
-- 目标端编译：`make -j$(nproc) package/feeds/base/{zlib,libjson-c,libubox,ubus,openssl}/compile package/feeds/packages/curl/compile`（约 405s）。
+- `.config`：`make defconfig` → 把 `CONFIG_LIBCURL_MBEDTLS=y` 改成未设、`CONFIG_LIBCURL_OPENSSL=y` → 再 `make defconfig`（日志里会打印一条 kconfig 的 `recursive dependency detected` 提示但不影响产物；`CONFIG_LIBCURL_OPENSSL=y`、`CONFIG_PACKAGE_libopenssl=m` 已确认生效）。
+- 目标端编译：`make -j$(nproc) package/feeds/base/{zlib,libjson-c,libubox,ubus,openssl}/compile package/feeds/packages/curl/compile`（约 383–405s）。产物在 `$TARGET_STAGING/usr/lib`，含 `libubus.so.20251202`、`libubox.so.20260213`、`libblobmsg_json.so.20260213`、`libjson-c.so.5`、`libcurl.so.4.8.0`、`libssl.so.3`、`libcrypto.so.3`、`libz.so`、`libnghttp2.so.14.29.5` 等。
 - 工具链文件 `/opt/openwrt-toolchain.cmake`（写死绝对路径的 aarch64-openwrt-linux-gcc/g++ 与 `TARGET_STAGING`）。
-- protobuf **3.21.12**（与 Linux 版一致）：宿主 `protoc` → `/opt/protoc-host/bin/protoc`；目标端静态 `libprotobuf.a` + `libprotobuf-lite.a`，`-Dprotobuf_WITH_ZLIB=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_LIBDIR=lib`，装到 `$TARGET_STAGING/usr`；两处都加了 `-DCMAKE_CXX_FLAGS="-include cstdint"`（gcc 14 兼容）。
-- libwebsockets **4.4.1**：目标端静态 `libwebsockets.a`，`-DLWS_WITH_SSL=ON`、`-DLWS_WITH_ZLIB=OFF`、`-DDISABLE_WERROR=ON`（lws 默认 `-Werror`）、`-DLWS_WITHOUT_TESTAPPS=ON`、`-DLWS_WITHOUT_TEST_SERVER=ON`、`-DLWS_WITHOUT_TEST_CLIENT=ON`、`-DLWS_WITH_MINIMAL_EXAMPLES=OFF`、`CMAKE_INSTALL_LIBDIR=lib`。
-  - ⚠️ 未验证风险：`LWS_OPENSSL_INCLUDE_DIRS`/`LWS_OPENSSL_LIBRARIES` 指向 `$TARGET_STAGING/usr/include` 与 `libssl.so;libcrypto.so`；lws 的 FindOpenSSL 可能还会自己找 `libssl.a/libcrypto.a`（OpenWrt 默认只产 `.so`）。若报找不到 SSL 库，检查传入的变量名（lws 4.x 用 `LWS_OPENSSL_*` 还是 CMake 的 `OPENSSL_*`）或改为 `-DLWS_WITH_SSL=ON` 配合 `OPENSSL_ROOT_DIR=$TARGET_STAGING/usr`。
+- protobuf **3.21.12**（与 Linux 版一致）：源码解压到 `/tmp/pb/src`；宿主 `protoc` 装到 `/opt/protoc-host/bin/protoc`；目标端静态 `libprotobuf.a` + `libprotobuf-lite.a`，`-Dprotobuf_WITH_ZLIB=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_LIBDIR=lib`，装到 `$TARGET_STAGING/usr`；两处都加了 `-DCMAKE_CXX_FLAGS="-include cstdint"`（gcc 14 兼容）。
+- libwebsockets **4.4.1**：目标端静态 `libwebsockets.a`，`-DLWS_WITH_SSL=ON`、`-DLWS_WITH_ZLIB=OFF`、`-DDISABLE_WERROR=ON`、`-DLWS_WITHOUT_TESTAPPS=ON`、`-DLWS_WITHOUT_TEST_SERVER=ON`、`-DLWS_WITHOUT_TEST_CLIENT=ON`、`-DLWS_WITH_MINIMAL_EXAMPLES=OFF`、`-DLWS_OPENSSL_INCLUDE_DIRS=$TARGET_STAGING/usr/include`、`-DLWS_OPENSSL_LIBRARIES=$TARGET_STAGING/usr/lib/libssl.so;$TARGET_STAGING/usr/lib/libcrypto.so`、`CMAKE_INSTALL_LIBDIR=lib`。（实际链接已通过：lws 用到了 staging 里的 openssl。）
 - toml++ **3.4.0**：仅把头文件 `include/toml++` 拷到 `$TARGET_STAGING/usr/include/`。
-- ENV（`build.sh openwrt` 强制要求的 5 个变量）：
-  - `OPENWRT_CC=$OPENWRT_TOOLCHAIN/bin/aarch64-openwrt-linux-gcc`
-  - `OPENWRT_CXX=$OPENWRT_TOOLCHAIN/bin/aarch64-openwrt-linux-g++`
-  - `TARGET_STAGING=/opt/openwrt-sdk/staging_dir/target-aarch64_generic_musl`
-  - `STAGING_DIR=/opt/openwrt-sdk/staging_dir`
-  - `HOST_PROTOC=/opt/protoc-host/bin/protoc`
-  - 其中 `OPENWRT_TOOLCHAIN=/opt/openwrt-sdk/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl`（注意：gcc 版本目录名以镜像内实际 `ls staging_dir` 为准，第 4 次日志已确认 gcc 14.3.0 目录存在且可执行）。
-- 收尾：自检若干静态库/头文件是否存在（`libprotobuf-lite.a`、`libprotobuf.a`、`libwebsockets.a`、`toml++/toml.hpp`、`libwebsockets.h`、`openssl/ssl.h`、`libubus.h`、`pkgconfig/libcurl.pc`、`libubus.so`、`libblobmsg_json.so`、`libjson-c.so`、`protoc --version`），然后 `rm -rf build_dir dl /tmp/pb /tmp/lws /tmp/lws-build /tmp/toml`。**这些自检路径如果与实际安装路径不符（例如静态库装到了 `usr/lib64`、或者 `libubus.so` 在 `usr/lib` 下名字带版本后缀），构建会在这里失败——按日志调整即可。**
+- ENV：`PATH=/opt/protoc-host/bin:$PATH`、`OPENWRT_TOOLCHAIN=/opt/openwrt-sdk/staging_dir/toolchain-aarch64_generic_gcc-14.3.0_musl`、`TARGET_STAGING=/opt/openwrt-sdk/staging_dir/target-aarch64_generic_musl`、`STAGING_DIR=/opt/openwrt-sdk/staging_dir`、`OPENWRT_CC`、`OPENWRT_CXX`、`HOST_PROTOC=/opt/protoc-host/bin/protoc`。
+- 收尾自检（全部通过）：`libprotobuf-lite.a`、`libprotobuf.a`、`libwebsockets.a`、`toml++/toml.hpp`、`libwebsockets.h`、`openssl/ssl.h`、`libubus.h`、`usr/lib/pkgconfig/libcurl.pc`、`libubus.so`、`libblobmsg_json.so`、`libjson-c.so`、`protoc --version`，然后 `rm -rf build_dir dl /tmp/pb /tmp/lws /tmp/lws-build /tmp/toml`，镜像内 `/opt/openwrt-sdk` 1.6G。
 
 ### 3.4 工程侧 OpenWrt 构建约束（`CMakeLists.txt` 的 `OPENWRT` 分支）
 
 - `sh build.sh openwrt` → CMake 预设 `openwrt`（`cmake/openwrt.cmake`）→ 输出 `dist/wushang-agent-openwrt-25.12-arm64.tar.gz`，`package=openwrt-25.12-arm64`。
-- 要求：`find_path(TOML_INCLUDE NAMES toml++/toml.hpp)`、`find_library(PROTOBUF_ARCHIVE NAMES libprotobuf-lite.a)`、`find_library(LWS NAMES libwebsockets.a)`、`pkg_check_modules(HTTP libcurl>=7.85)`（OpenWrt curl 包是 8.22.0）、`find_package(OpenSSL)`、链接 `ubus ubox blobmsg_json json-c`。
-- 还会通过 FetchContent 下载 `tinyxml2 11.0.0` 与 `sqlite-amalgamation-3500400.zip`（这两个 URL 已验证 200 可下载）。
+- 要求：`find_path(TOML_INCLUDE NAMES toml++/toml.hpp)`、`find_library(PROTOBUF_ARCHIVE NAMES libprotobuf-lite.a)`、`find_library(LWS NAMES libwebsockets.a)`、`pkg_check_modules(HTTP libcurl>=7.85)`（OpenWrt curl 包是 8.22.0 / `libcurl.so.4.8.0`）、`find_package(OpenSSL)`、链接 `ubus ubox blobmsg_json json-c`。
+- **链接必须带 `-L$TARGET_STAGING/usr/lib` 与 `-Wl,-rpath-link,$TARGET_STAGING/usr/lib`**（已在 `CMakeLists.txt` 用 `target_link_options(core INTERFACE ...)` 写死）；缺前者找不到 `-lubus/.../-lz`，缺后者 ld 找不到 `libcurl.so` 的 DT_NEEDED（`libnghttp2.so.14` 等）。
+- 还会通过 FetchContent 下载 `tinyxml2 11.0.0` 与 `sqlite-amalgamation-3500400.zip`（两个 URL 已验证 200 可下载）。
 - 脚本内设置 `PKG_CONFIG_SYSROOT_DIR=$TARGET_STAGING PKG_CONFIG_LIBDIR=$TARGET_STAGING/usr/lib/pkgconfig PKG_CONFIG_PATH=`。
 
 ---
 
 ## 4. 下一步（按顺序）
 
-1. **修 `tar --no-same-owner`**（§3.2）→ 推 `main` 与 `ci/openwrt-image` → 轮询构建 → 读 `ci/logs` 分支的 `openwrt-image.log`。若后续步骤（protobuf/lws/toml 编译或自检）再报错，按日志继续修（每次约 5–13 分钟）。
-2. **镜像构建成功并推送后，验证 OpenWrt 包编译**。测试流水线已写好放在 agent 工作区：
-   `D:\Users\NULL\AppData\Local\Doubao\User Data\Profile 3\.doubao\agent_mode\workspace\.sessions\38461170588137986\agents\m_0cwrOzQWn4W\openwrt-build-test.cnb.yml`
-   它监听 `tmp/openwrt-build-test` 分支的 push，镜像用 `${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest`，跑 `JOBS="$(nproc)" sh build.sh openwrt` 并把日志推到 `ci/logs`（文件名 `openwrt-build.log`）。做法：临时分支上用这份内容替换 `.cnb.yml` → 推送该分支 → 轮询 → 读日志 → 验证产物 → 删除分支。**首次通过后建议把 `file dist/...tar.gz` 换成检查 tar 里确实是 aarch64 ELF（镜像内可用 `tar -xzf ... -O ./wushang-agent | head -c 20 | od -c` 或安装 `binutils` 用 `readelf -h`）。**
-3. **端到端 tag 发布验证**（真实发布，如 v2.1.7）：先完成 §7 的密钥仓库配置；在两侧同时打 tag（`git tag v2.1.7 && git push cnb v2.1.7 && git push origin v2.1.7`）。预期：CNB 的 `release-linux` 和 `release-openwrt` 两个任务并发跑，GitHub Actions 跑 Windows；先到者创建草稿并上传，最后齐全者把 CNB Release 发布为 latest；GitHub Release 由 `softprops/action-gh-release` 创建并上传 Windows 的 4 个文件（zip、bin、manifest、SHA256SUMS；旧版 v2.1.6 的 GitHub Release 有 7 个资产是因为当时 Linux 也在 GitHub 构建）。验证 `https://cnb.cool/{repo}/-/releases/download/vX.Y.Z/SHA256SUMS` 同时包含 3 个平台共 9 个文件、CNB Release 9 个资产齐全、`is_latest=true`；`latest/download/*.manifest` 验签可过。
-4. **清理**：
-   - CNB 远端分支 `ci/openwrt-image`（按需保留：保留则每次向它 push 都会重建镜像；不需要可删）与 `ci/logs`（日志分支，下一次 endStages 会强制覆盖；可随时删）。
-   - CNB 远端标签 `ci-openwrt-image-log`、`ci-openwrt-build-log`（早期计划用草稿 Release 传日志时创建的占位 tag，现已改为 `ci/logs` 分支，**应删除**：`git push cnb :refs/tags/ci-openwrt-image-log :refs/tags/ci-openwrt-build-log`；本地 `git tag -d ci-openwrt-image-log ci-openwrt-build-log`）。
-   - 临时文件的清理见 §8。
+1. ~~修 `tar --no-same-owner` 并重建镜像~~ ✅ 已完成（`39d0858`…`3d1af6f`，镜像已推送，见 §2.5）。
+2. ~~验证 OpenWrt 包编译~~ ✅ 已完成（`cnb-61s-1ka51sisn`，见 §2.5；原测试流水线 `openwrt-build-test.cnb.yml` 已并入临时分支，分支已删）。
+3. **配置 CNB 密钥仓库（需用户）**：见 §7。没有它，`release-linux`、`release-openwrt` 会在 imports/sign 阶段失败。
+4. **端到端 tag 发布验证**（真实发布，如 v2.1.7）：
+   - 先把 `CMakeLists.txt` 的 `project(wushang_agent VERSION 2.1.6 ...)` 升到 `2.1.7`（`packaging/release-version.sh` 要求 tag 与工程版本一致，否则流水线直接失败），确认无其他需同步的版本号后提交；**注意本地工作区还有另一会话的 31 个未提交 `src/**` 修改（§6 第 11 条），打 tag 前先确认要不要一并提交**。
+   - 推 main 到两侧后打 tag：`git tag v2.1.7 && git push cnb v2.1.7 && git push origin v2.1.7`。
+   - 预期：CNB 的 `release-linux` 和 `release-openwrt` 两个任务并发跑（各约 1–2 分钟），GitHub Actions 跑 Windows；先到者创建草稿并上传，最后齐全者把 CNB Release 发布为 latest；GitHub Release 由 `softprops/action-gh-release` 创建并上传 Windows 的 4 个文件（zip、bin、manifest、SHA256SUMS；旧版 v2.1.6 的 GitHub Release 有 7 个资产是因为当时 Linux 也在 GitHub 构建）。
+   - 验证 `https://cnb.cool/{repo}/-/releases/download/vX.Y.Z/SHA256SUMS` 同时包含 3 个平台共 9 个文件、CNB Release 9 个资产齐全、`is_latest=true`；`latest/download/*.manifest` 验签可过。
+   - 若失败：CNB 侧日志在 `ci/logs`（`openwrt-build.log` 等）；GitHub Actions 日志在 Actions 页面。首次跑尤其留意 `release.yml` 的 `publish` 作业（Python 调 `cnb-release.py`、`sign-release.ps1 -KeyPath`）以及 `CNB_BRANCH` 在 tag_push 时是否等于 tag 名（§6 第 3、4 条）。
+   - 若 Release 只到草稿没变 latest：先看 `cnb-release.py` 输出里缺失的平台/文件清单，再决定是补跑某一端还是用 `POST /-/build/start`（`api_trigger` 现在只触发 `release-linux`+`release-openwrt`，不会误建镜像）。
+5. **清理**：✅ 已完成（2026-12-19 01:10）：
+   - 已删 CNB 远端分支 `tmp/openwrt-build-test`、`ci/openwrt-image`，已删远端标签 `ci-openwrt-image-log`、`ci-openwrt-build-log`（本地同名标签、工作区 `E:\userTEMP\owrt-build-test`、本地分支 `tmp/openwrt-build-test` 也一并删除）。
+   - CNB 远端仍保留 `ci/logs` 分支（最近一次 OpenWrt 包构建成功日志；下一次 `endStages` 会强制覆盖，可随时删）。
+   - 需要重建镜像时：`git push cnb main:refs/heads/ci/openwrt-image`（会重新创建该分支并触发 `.openwrt-image`）。
+   - 其余临时文件见 §10。
 
 ---
 
@@ -181,16 +218,19 @@ src/transport/socket.cpp
 
 ## 6. 已知问题 / 待改进
 
-1. **`$: api_trigger` 目前并列了 3 个锚点**（`release-linux`、`release-openwrt`、`openwrt-image`）：任何 `POST /-/build/start` 都会同时触发三条流水线（重建镜像很贵）。建议把 `.openwrt-image` 从 `api_trigger` 去掉（只保留 `ci/openwrt-image.push` 触发），或拆成独立触发事件。
-2. **`release-platforms.txt` 现在含 `openwrt-25.12-arm64`**：在 OpenWrt 链路没通之前，下一次真实 tag 发布会在 CNB 侧保持草稿（不会错发，但也不会成为 latest）。如果急需先发一版，可临时把该文件改回 `windows-amd64,linux-amd64`。
-3. **CNB `tag_push` 触发时 `CNB_BRANCH` 是否等于 tag 名未确认**（匿名看不到阶段日志）。`release-version.sh` 已带 `git describe --tags --exact-match` 回退。可在下次真实发布时从日志确认。
+1. ~~**`$: api_trigger` 并列 3 个锚点**~~ 已修（`3d1af6f`）：去掉 `.openwrt-image`，现在只触发 `release-linux` + `release-openwrt`；镜像只通过推送 `ci/openwrt-image` 分支触发。
+2. **`release-platforms.txt` 含 `openwrt-25.12-arm64`**：三条链路现已都能构建；如果急需先发不含 OpenWrt 的版本，可临时把该文件改回 `windows-amd64,linux-amd64`。
+3. **CNB `tag_push` 触发时 `CNB_BRANCH` 是否等于 tag 名未确认**（匿名看不到阶段日志）。`release-version.sh` 已带 `git describe --tags --exact-match` 回退；可在下次真实发布时从日志确认（GitHub Actions 日志可见，CNB 日志不落盘时看不到——如失败可临时在脚本里 `set -x` 并把输出重定向到可上传位置，或靠 `release-version.sh` 的报错信息判断）。
 4. **GitHub Actions 改写后的 `release.yml` 未经真实 tag 验证**：特别是 `publish` 作业在 `windows-2022` 上用 `python`/`py` 调 `cnb-release.py`（需要 Python 3，runner 带；脚本用了 `urllib`、`tempfile`、`time`，无第三方依赖），以及 `sign-release.ps1` 的 `-KeyPath` 参数写法。
-5. **`cnb-release.py` 的 `sync_checksums()` / `--draft` 未在 CNB 实跑中触发过**（只在本地做语法检查 + `--dry-run`）；三端并发时的校验和合并竞争是第一版设计未覆盖的场景。
-6. **CNB 阶段日志匿名不可见**：`https://cnb.cool/{repo}/-/build/logs/{sn}` 页面能匿名看见每阶段状态/耗时，但看不到步骤输出；带 token 访问 web 页面会被拒（`Invalid argument`），CNB OpenAPI 也没有构建日志接口。**唯一可行办法是流水线自己把日志推出来**（当前做法：`ci/logs` 分支）。
+5. **`cnb-release.py` 的 `sync_checksums()` / `--draft` 未在 CNB 实跑中触发过**（只在本地做语法检查 + `--dry-run`）；三端并发时的校验和合并竞争是第一版设计未覆盖的场景。`release-openwrt` 新增的签名/发布阶段也尚未真实运行过（签名脚本对 `openwrt-25.12-arm64` 的支持只做了代码核对，尚未用真实产物跑 `sign-release.sh`）。
+6. **CNB 阶段日志匿名不可见**：`https://cnb.cool/{repo}/-/build/logs/{sn}` 页面能匿名看见每阶段状态/耗时（HTML 内嵌 JSON 含 stages 列表），但看不到步骤输出；带 token 访问 web 页面被拒，CNB OpenAPI 也没有构建日志接口。**唯一可行办法是流水线自己把日志推出来**（当前做法：`ci/logs` 分支；`openwrt-image` 与 `release-openwrt` 的 `endStages` 都会推，注意只有一个分支、后推覆盖先推）。
 7. **`release-linux` 的 `publish` 阶段**仍保留 `command -v python3 ... || apt-get install python3` 兜底（dev-env 镜像自带 python3，不会走到）；`release-openwrt` 镜像自带 python3。
 8. **`sign-release.sh` 依赖 GNU `stat -c %s` 与 `openssl pkeyutl -rawin`**（CNB Linux 满足）。本地 Windows 上请在 Git bash 里用 `OPENSSL=/c/app/Git/usr/bin/openssl.exe` 调用。
-9. **OpenWrt 产物的签名/自动更新链路**（`wushang-update.init` 等）未在路由器上实测新构建产物；`docs/openwrt-validation.md` 只记录 2026-12-14 的 ImmortalWrt 实机结果（当时用 Zig C++ 交叉编译）。
+9. **OpenWrt 产物的签名/自动更新链路**（`wushang-update.init` 等）未在路由器上实测新构建产物；`docs/openwrt-validation.md` 只记录 2026-12-14 的 ImmortalWrt 实机结果（当时用 Zig C++ 交叉编译）。**运行时依赖提醒**：新产物的 DT_NEEDED 为 `libcurl.so.4`、`libssl.so.3`、`libcrypto.so.3`、`libubus.so.20251202`、`libubox.so.20260213`、`libblobmsg_json.so.20260213`、`libjson-c.so.5`、`libz.so.1`、`libatomic.so.1`、`libstdc++.so.6`、`libgcc_s.so.1`、`libc.so`——目标路由器上这些包（尤其 `libubus`/`libubox`/`libblobmsg_json` 的日期版本 SONAME）必须与 25.12.6 喂给镜像的 feeds 构建一致，否则需要升级路由器固件或把依赖随包部署。
 10. **`interaction_ask` 里问过「GitHub release 工作流保留备用还是删除」，trace 中未见用户明确回答**：当前是保留状态（`release.yml` 保留，secret 保留）。
+11. **本地工作区有其他并发会话的未提交修改**：2026-12-19 00:30–00:34 间 `git status` 出现 31 个 `src/**` 修改（如 `src/app/service.cpp` 的 `CreateFileW(... GENERIC_READ | (query ? GENERIC_WRITE : 0))`、`src/panel/**` 等，`main...origin/main` 领先/落后为 0，说明只是工作区改动）。本轮只 `git add` 了 `.ide/Dockerfile.openwrt`、`.cnb.yml`、`CMakeLists.txt`，**没有触碰或提交这些文件**；打 tag 前需确认它们是否应提交。
+12. **`target_link_directories` 在 OpenWrt toolchain 下会被 CMake 当隐式目录丢弃**（见 §9 第 21 条）：`CMakeLists.txt` 的 OPENWRT 分支必须保留 `target_link_options(...)` 里的 `-L` 和 `-rpath-link`。
+13. **`cmake/openwrt.cmake` 里的 `include_directories`/`link_directories` 实际不生效**（toolchain 文件里的目录级命令不会被带入真实构建目录；头文件能编译过可能靠编译器对 staging 的默认搜索或其它路径）。如需加 include/lib 路径，请在 `CMakeLists.txt` 用 target 级命令或 `target_link_options`。
 
 ---
 
@@ -208,6 +248,7 @@ RELEASE_ED25519_KEY: <`.signature/update-ed25519.pem` 的 base64，单行 164 �
 - 获取该 base64 的方法（PowerShell）：`[Convert]::ToBase64String([IO.File]::ReadAllBytes("E:\code\multi-platform\wushang\agent\.signature\update-ed25519.pem"))`（与 GitHub secret `RELEASE_ED25519_KEY` 的值完全相同）。
 - 本地 `.signature/update-ed25519.pem` 存在（122 字节），已被 `.gitignore` 排除（`/.signature/`、`*.pem`），**不要提交**。
 - 未配置前：`.cnb.yml` 中 `release-linux`、`release-openwrt` 的 `imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml` 会导致流水线 prepare/import 失败；`sign` 阶段也会因 `RELEASE_ED25519_KEY` 为空主动报错退出。
+- **2026-12-19 01:10 状态**：仍未配置/未验证。匿名请求 `https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml` 返回 404（secret 仓库对匿名本就不可见，无法据此判断）；助手的内置浏览器（`bib`）打开 CNB 显示未登录（用户所说已登录的 Ego 浏览器不在该会话里），桌面自动化调用（`listApps`/`switchDesktop('main')`）两次均 60s 超时，无法代用户操作 Web UI。请用户自行完成上面步骤，或提供可用的登录态入口。
 
 ---
 
@@ -286,6 +327,12 @@ git -C $repo fetch cnb ci/logs; git -C $repo show FETCH_HEAD:openwrt-image.log
 16. **CNB secret 仓库不能用 token 访问**（`errcode:7`），只能 Web UI。
 17. **GitHub secret `RELEASE_ED25519_KEY` 存的是 PEM 的 base64**（不是 PEM 原文）。
 18. **`gh` 之外写 GitHub secret**：用仓库公钥做 libsodium sealed box 后 `PUT /repos/{owner}/{repo}/actions/secrets/{NAME}`（`E:\userTEMP\ghsecret\` 里有现成脚本）。
+19. **protobuf-cpp 3.21.12 的 tar 顶层目录是 `protobuf-3.21.12/`**，不是压缩包名里的 `protobuf-cpp-3.21.12/`；不要硬编码目录名，解压后 `mv /tmp/pb/protobuf-*/ /tmp/pb/src` 再进 `/tmp/pb/src/cmake`。
+20. **宿主 `protoc` 装到了 `/opt/protoc-host/bin` 却没加 PATH**：任何脚本里一句 `protoc --version` 都会让 `set -e` 的阶段在 0.2s 内退出，而且阶段输出还看不到。镜像 ENV 已加 `PATH="/opt/protoc-host/bin:${PATH}"`。
+21. **CMake 链接目录的两个坑**：toolchain 文件里的 `link_directories()` 不会传播到真正构建目录；`target_link_directories()` 又会把 SDK 暂存目录当"隐式链接目录"过滤掉（链接命令里不出现 `-L`）。要用 `target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib")` 原样传。
+22. **交叉链接必须 `-Wl,-rpath-link,$TARGET_STAGING/usr/lib`**：否则链接 `libcurl.so` 时 ld 找不到它的 DT_NEEDED（`libnghttp2.so.14` 等），报一屏 `nghttp2_*: undefined reference`；`-rpath-link` 只在链接期生效，不写进产物。
+23. **匿名看 CNB 阶段输出只能靠自己推**：测试/构建流水线的阶段脚本要用 `( ... ) > /tmp/stage.log 2>&1` 落盘（`endStages` 里连同 `openwrt-build.log`、`diag.txt` 一起 force-push 到 `ci/logs`），并且 endStages 不要在"没东西可提交"时静默 `exit 0` 丢掉诊断信息；否则 0.2s 的早期失败在匿名页面只有 `No permission to view stage details`。
+24. **CNB 构建列表状态只有 pending/success/error**：`pending` 期间实际可能已在跑（列表不更新中间态），耗时以 `dur`（毫秒）为准。
 
 ---
 
@@ -298,8 +345,10 @@ git -C $repo fetch cnb ci/logs; git -C $repo show FETCH_HEAD:openwrt-image.log
 | `E:\userTEMP\cnbclone\key\` | 克隆 secret 仓库失败的残留，可删 |
 | `E:\userTEMP\signtest\` | 本地签名脚本验证产物（linux 归档+bin+manifest+SHA256SUMS） |
 | `E:\userTEMP\ghsecret\` | libsodium + 写 GitHub secret 的脚本 |
-| agent 工作区 `poll-openwrt-image.ps1`、`poll-openwrt-image2.ps1` | CNB 构建状态轮询脚本 |
-| agent 工作区 `openwrt-build-test.cnb.yml` | OpenWrt 包编译的测试流水线（用于 `tmp/openwrt-build-test` 分支，见 §4 第 2 步） |
-| CNB 远端 `ci/logs` 分支 | 最新一份镜像构建失败日志（每次 endStages 覆盖） |
-| CNB 远端 `ci/openwrt-image` 分支 | 触发镜像重建的分支，指向 `974c502` |
+| agent 工作区 `poll-openwrt-image.ps1`、`poll-openwrt-image2.ps1` | CNB 构建状态轮询脚本（旧会话工作区；本轮新的通用轮询脚本在 `agents\m_0cwrmKG9R0k\scratch\poll.ps1`，参数 `-Ref/-Sha/-Seconds`） |
+| agent 工作区 `openwrt-build-test.cnb.yml` | OpenWrt 包编译的测试流水线（旧会话工作区；内容已用于临时分支，分支与工作区 `E:\userTEMP\owrt-build-test` 均已删除） |
+| `E:\userTEMP\owrt-build-test` | 已删除（本轮 OpenWrt 包测试用的 git worktree） |
+| CNB 远端 `ci/logs` 分支 | 当前是 OpenWrt 包构建成功的 `stage.log`、`openwrt-build.log`、`diag.txt`（每次 endStages 覆盖） |
+| CNB 远端 `ci/openwrt-image` 分支 | 已删除（需要重建镜像时 `git push cnb main:refs/heads/ci/openwrt-image` 重新创建） |
+| CNB 远端 `tmp/openwrt-build-test` 分支、`ci-openwrt-image-log`/`ci-openwrt-build-log` 标签 | 已删除 |
 | vm `/home/user/Doubao/chats/38461170588137986/` | OpenWrt SDK 原型现场（约 1.5GB），可删 |
