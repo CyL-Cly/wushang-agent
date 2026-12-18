@@ -65,6 +65,106 @@
           --expect "$(cat packaging/release-platforms.txt)" \
           --body "Wushang Agent v$version"
 
+# 发布流水线（CNB 侧）：OpenWrt aarch64 包。
+# 镜像 .ide/Dockerfile.openwrt 内含 OpenWrt SDK 25.12.6（armsr/armv8）与全部依赖，
+# 并通过 ENV 提供了 build.sh openwrt 要求的 OPENWRT_CC/OPENWRT_CXX/TARGET_STAGING/
+# HOST_PROTOC/STAGING_DIR，因此这里不需要额外配置环境变量。
+.release-openwrt: &release-openwrt
+  name: release-openwrt
+  runner:
+    tags: cnb:arch:amd64
+    cpus: 16
+  docker:
+    image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest
+  imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml
+  stages:
+    - name: build openwrt package
+      timeout: 2h
+      script: |
+        set -e
+        JOBS="$(nproc)" sh build.sh openwrt > /tmp/openwrt-build.log 2>&1 || {
+          echo "===== openwrt build failed (tail) ====="
+          tail -n 80 /tmp/openwrt-build.log
+          exit 1
+        }
+        tail -n 20 /tmp/openwrt-build.log
+        version="$(sh packaging/release-version.sh)"
+        mkdir -p "dist/v$version"
+        cp dist/wushang-agent-openwrt-25.12-arm64.tar.gz "dist/v$version/"
+        ls -l "dist/v$version"
+    - name: sign
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
+          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
+          exit 1
+        fi
+        sh packaging/sign-release.sh --version "$version" --platforms openwrt-25.12-arm64
+    - name: publish
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+          --expect "$(cat packaging/release-platforms.txt)" \
+          --body "Wushang Agent v$version"
+  # 构建失败时也能拿到完整日志（匿名看不到阶段日志，日志走草稿 Release 资产）。
+  endStages:
+    - name: upload build log
+      script: |
+        mkdir -p /tmp/cilog
+        cp /tmp/openwrt-build.log /tmp/cilog/ 2>/dev/null || true
+        python3 packaging/cnb-release.py --tag ci-openwrt-build-log --dir /tmp/cilog \
+          --name "CI log: openwrt build" --body "openwrt package build log" --draft
+
+# OpenWrt 交叉编译环境镜像（.ide/Dockerfile.openwrt）。
+# 触发方式：推送 ci/openwrt-image 分支，或 POST /-/build/start。
+# 镜像体积较大（SDK + feeds + 预编译依赖），只在依赖变化时重建。
+.openwrt-image: &openwrt-image
+  name: build-openwrt-image
+  runner:
+    tags: cnb:arch:amd64
+    cpus: 16
+  services:
+    - docker
+  lock:
+    key: wushang-openwrt-image
+    cancel-in-progress: true
+  stages:
+    - name: docker build
+      timeout: 3h
+      script: |
+        set -e
+        image="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest"
+        echo "building $image"
+        df -h / | tail -1
+        docker build -f .ide/Dockerfile.openwrt -t "$image" . > /tmp/openwrt-image.log 2>&1 || {
+          echo "===== docker build failed (tail) ====="
+          tail -n 80 /tmp/openwrt-image.log
+          exit 1
+        }
+        tail -n 20 /tmp/openwrt-image.log
+    - name: docker push
+      timeout: 1h
+      script: |
+        set -e
+        image="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest"
+        docker login "${CNB_DOCKER_REGISTRY}" -u cnb -p "${CNB_TOKEN}"
+        docker push "$image" > /tmp/openwrt-push.log 2>&1 || {
+          echo "===== docker push failed (tail) ====="
+          tail -n 40 /tmp/openwrt-push.log
+          exit 1
+        }
+        tail -n 10 /tmp/openwrt-push.log
+  endStages:
+    - name: upload build log
+      script: |
+        mkdir -p /tmp/cilog
+        cp /tmp/openwrt-image.log /tmp/openwrt-push.log /tmp/cilog/ 2>/dev/null || true
+        ls -l /tmp/cilog
+        python3 packaging/cnb-release.py --tag ci-openwrt-image-log --dir /tmp/cilog \
+          --name "CI log: openwrt image" --body "openwrt image build log" --draft
+
 # 云原生开发环境：使用已推送到 CNB 制品库的自定义镜像
 # 镜像由 .ide/Dockerfile 构建，预装 cmake/ninja/gcc/protobuf/libwebsockets 等构建依赖
 .wushang-dev: &wushang-dev
@@ -92,10 +192,16 @@ main:
   vscode:
     - *wushang-dev
 
+# 按需重建 OpenWrt 交叉编译镜像（不会随 main 的每次推送触发）。
+"ci/openwrt-image":
+  push:
+    - *openwrt-image
+
 # v<major>.<minor>.<patch> 标签触发发布；其它标签不触发。
 "v*":
   tag_push:
     - *release-linux
+    - *release-openwrt
 
 $:
   vscode:
@@ -103,3 +209,5 @@ $:
   # 手动重跑发布（例如补传某一端产物）：POST /-/build/start
   api_trigger:
     - *release-linux
+    - *release-openwrt
+    - *openwrt-image

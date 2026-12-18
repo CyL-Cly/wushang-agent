@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -80,8 +81,8 @@ def upload(repo, release_id, tag, path, name, token):
     print(f"uploaded {name} ({size} bytes)", flush=True)
 
 
-def merged_checksums(repo, tag, path, token):
-    """把本地 SHA256SUMS 与远端已有内容按文件名合并，返回合并后的临时文件路径。"""
+def remote_checksums(repo, tag):
+    """读取远端 Release 里已有的 SHA256SUMS，返回 {文件名: sha256}。"""
     entries = {}
     remote_url = f"{WEB}/{repo}/-/releases/download/{tag}/SHA256SUMS"
     try:
@@ -93,17 +94,52 @@ def merged_checksums(repo, tag, path, token):
                     entries[parts[1]] = parts[0]
     except (urllib.error.HTTPError, urllib.error.URLError):
         pass
+    return entries
+
+
+def local_checksums(path):
+    entries = {}
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) == 2:
                 entries[parts[1]] = parts[0]
-    merged = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
+    return entries
+
+
+def write_checksums(entries):
     handle = tempfile.NamedTemporaryFile("w", encoding="ascii", newline="\n",
                                          suffix=".sha256sums", delete=False)
     with handle:
-        handle.write(merged)
+        handle.write("".join(f"{entries[name]}  {name}\n" for name in sorted(entries)))
     return handle.name
+
+
+def sync_checksums(repo, release_id, tag, path, token, attempts=5):
+    """把本地 SHA256SUMS 与远端合并后上传。
+
+    多条流水线（CNB 的 Linux / OpenWrt、GitHub Actions 的 Windows）会并行往同一个
+    Release 上传，如果双方都先读到旧的远端内容再覆盖，就会丢掉对方的条目。这里在
+    上传后重新读取远端内容，一旦发现上传前存在的条目消失就重新合并再上传。
+    """
+    local = local_checksums(path)
+    for attempt in range(attempts):
+        before = remote_checksums(repo, tag)
+        merged = dict(before)
+        merged.update(local)
+        temporary = write_checksums(merged)
+        try:
+            upload(repo, release_id, tag, temporary, "SHA256SUMS", token)
+        finally:
+            os.unlink(temporary)
+        after = remote_checksums(repo, tag)
+        lost = [name for name in before if name not in after]
+        missing = [name for name, value in local.items() if after.get(name) != value]
+        if not lost and not missing:
+            return
+        print("checksums raced (lost: %s; missing: %s), retry %d"
+              % (", ".join(lost) or "-", ", ".join(missing) or "-", attempt + 1), flush=True)
+        time.sleep(3)
 
 
 def missing_platforms(expected, names):
@@ -128,6 +164,8 @@ def main():
     parser.add_argument("--body-file", help="从文件读取 Release 说明")
     parser.add_argument("--target", help="创建 Release 时指向的 ref，默认 refs/tags/<tag>")
     parser.add_argument("--expect", default="", help="逗号分隔的平台列表；全部齐全才发布为正式版")
+    parser.add_argument("--draft", action="store_true",
+                        help="始终保持草稿（上传 CI 日志等非发布内容时使用，避免抢占 latest）")
     parser.add_argument("--dry-run", action="store_true", help="只打印将要上传的文件，不调用写接口")
     args = parser.parse_args()
 
@@ -170,15 +208,14 @@ def main():
 
     for filename in files:
         path = os.path.join(args.dir, filename)
-        temporary = None
         if filename == "SHA256SUMS":
-            temporary = merged_checksums(args.repo, args.tag, path, args.token)
-            path = temporary
-        try:
-            upload(args.repo, release_id, args.tag, path, filename, args.token)
-        finally:
-            if temporary:
-                os.unlink(temporary)
+            sync_checksums(args.repo, release_id, args.tag, path, args.token)
+            continue
+        upload(args.repo, release_id, args.tag, path, filename, args.token)
+
+    if args.draft:
+        print(f"release {args.tag} kept as draft (--draft)", flush=True)
+        return 0
 
     release = find_release(args.repo, args.tag, args.token) or {}
     names = asset_names(release)
