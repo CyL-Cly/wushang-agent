@@ -34,9 +34,14 @@ async def exercise(binary, work):
         port = server.sockets[0].getsockname()[1]
         (work / "device.token").write_text(secrets.token_hex(32), encoding="ascii")
         (work / "config.toml").write_text(
-            f'host="127.0.0.1"\nport={port}\nca="test.pem"\nprocesses=["legacy-only"]\nauto_update=false\n',
+            f'host="127.0.0.1"\nport={port}\nca="test.pem"\nauto_update=false\n'
+            'processes=["legacy-only"]\nservices=["legacy-only"]\n',
             encoding="ascii")
-        child = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(90)")
+        # A disposable Windows system-directory process exercises the old path filter.
+        command = [sys.executable, "-c", "import time; time.sleep(90)"]
+        if os.name == "nt":
+            command = [Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", "-n", "90", "127.0.0.1"]
+        child = await asyncio.create_subprocess_exec(*command, stdout=subprocess.DEVNULL)
         agent = None
         try:
             agent = await asyncio.create_subprocess_exec(binary, "run", cwd=work)
@@ -60,16 +65,28 @@ async def exercise(binary, work):
                     await send(ws, update_check=dict(id=request))
                     reply = await receive(ws, "update_check_result")
                     assert reply.id == request and reply.status == ("disabled" if not step else "busy")
-                await send(ws, subscription=dict(topics=["processes"], seconds=1))
+                # Inspect live SCM permissions without modifying any installed services.
+                topics = ["processes", "services", "startup"] if os.name == "nt" else ["processes"]
+                await send(ws, subscription=dict(topics=topics, seconds=1))
                 targets = {}
-                while True:
+                pending = set(topics)
+                granted = set()
+                while pending:
                     snapshot = await receive(ws, "snapshot")
+                    if snapshot.topic not in pending:
+                        continue
                     for row in snapshot.rows:
+                        if snapshot.topic != "processes":
+                            if row.allowed:
+                                assert row.labels["source"] == "SCM"
+                                granted.add(snapshot.topic)
+                            continue
                         pid = int(row.metrics["pid"])
                         if pid in (child.pid, agent.pid):
                             targets[pid] = row
                     if not snapshot.more:
-                        break
+                        pending.remove(snapshot.topic)
+                assert granted == (set(topics[1:]) if enabled else set()), granted
                 assert not targets[agent.pid].allowed
                 target = targets[child.pid]
                 assert list(target.allowed) == ([TERMINATE] if enabled else [])

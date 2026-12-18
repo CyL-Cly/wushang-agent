@@ -2,10 +2,8 @@ auto_update = true
 host = "monitor.example.com"
 port = 443
 # ca = "issuer.pem"
-# Enabling management allows termination of all unprotected user processes.
+# Enable remote process, service and service startup management for this panel.
 management = false
-# Service and startup changes still require an exact service name.
-services = []
 interfaces = []
 disks = []
 private_targets = []

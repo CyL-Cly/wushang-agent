@@ -69,7 +69,7 @@ Rows services(bool startup) {
   for (auto &[name, fileName] : files) {
     auto &r = out.at(name);
     auto &m = labels(r)["mode"];
-    if (m == "enabled" || m == "disabled")
+    if (m == "enabled" || m == "disabled" || (!startup && (m == "static" || m == "indirect")))
       grant(r, startup, fileName);
   }
   return out;

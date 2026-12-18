@@ -27,7 +27,7 @@ struct Config {
   bool management = false;
   string accessDir;
   std::set<string> accessPaths;
-  std::set<string> services, interfaces, disks, privateTargets;
+  std::set<string> interfaces, disks, privateTargets;
 };
 // Each connection and its platform samplers run on one dedicated thread.
 inline thread_local Config config;
@@ -50,9 +50,22 @@ inline bool signedDigits(const string &s) {
   size_t first = !s.empty() && (s[0] == '-' || s[0] == '+') ? 1 : 0;
   return first < s.size() && s.find_first_not_of("0123456789", first) == string::npos;
 }
-inline bool serviceStartTypeAllowed(bool startup, bool disabled) {
-  // Startup management may enable a disabled service; direct START may not.
-  return startup || !disabled;
+inline void grantServiceActions(Row &r, bool startup, bool canStart = true, bool canStop = true) {
+  if (!config.management)
+    return;
+  const auto &status = r.labels().at("status");
+  if (startup) {
+    if (status == "enabled")
+      r.add_allowed(DISABLE);
+    else if (status == "disabled")
+      r.add_allowed(ENABLE);
+  } else if ((status == "running" || status == "paused") && canStop) {
+    r.add_allowed(STOP);
+    if (canStart)
+      r.add_allowed(RESTART);
+  } else if ((status == "stopped" || status == "failed") && canStart) {
+    r.add_allowed(START);
+  }
 }
 inline uint64_t epoch() {
   return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
