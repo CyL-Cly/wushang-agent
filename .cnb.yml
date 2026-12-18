@@ -138,9 +138,19 @@
         image="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest"
         echo "building $image"
         df -h / | tail -1
-        docker build -f .ide/Dockerfile.openwrt -t "$image" . > /tmp/openwrt-image.log 2>&1 || {
+        {
+          echo "===== docker version ====="
+          docker version
+          echo "===== docker pull base image ====="
+          docker pull cnbcool/default-dev-env:latest
+        } > /tmp/openwrt-image.log 2>&1 || {
+          echo "===== base image pull failed (tail) ====="
+          tail -n 60 /tmp/openwrt-image.log
+          exit 1
+        }
+        docker build -f .ide/Dockerfile.openwrt -t "$image" . >> /tmp/openwrt-image.log 2>&1 || {
           echo "===== docker build failed (tail) ====="
-          tail -n 80 /tmp/openwrt-image.log
+          tail -n 120 /tmp/openwrt-image.log
           exit 1
         }
         tail -n 20 /tmp/openwrt-image.log
@@ -149,21 +159,35 @@
       script: |
         set -e
         image="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest"
-        docker login "${CNB_DOCKER_REGISTRY}" -u cnb -p "${CNB_TOKEN}"
-        docker push "$image" > /tmp/openwrt-push.log 2>&1 || {
+        docker login "${CNB_DOCKER_REGISTRY}" -u cnb -p "${CNB_TOKEN}" > /tmp/openwrt-push.log 2>&1
+        docker push "$image" >> /tmp/openwrt-push.log 2>&1 || {
           echo "===== docker push failed (tail) ====="
           tail -n 40 /tmp/openwrt-push.log
           exit 1
         }
         tail -n 10 /tmp/openwrt-push.log
+  # 构建环境镜像（cnbcool/default-build-env）里没有 python3，因此日志不走草稿 Release，
+  # 而是直接推送到 ci/logs 分支，匿名也能拉取排查。
   endStages:
-    - name: upload build log
+    - name: publish build log
       script: |
+        set -e
         mkdir -p /tmp/cilog
         cp /tmp/openwrt-image.log /tmp/openwrt-push.log /tmp/cilog/ 2>/dev/null || true
-        ls -l /tmp/cilog
-        python3 packaging/cnb-release.py --tag ci-openwrt-image-log --dir /tmp/cilog \
-          --name "CI log: openwrt image" --body "openwrt image build log" --draft
+        {
+          echo "build: ${CNB_BUILD_ID:-unknown} branch: ${CNB_BRANCH:-unknown}"
+          echo "tools: git=$(command -v git || echo none) python3=$(command -v python3 || echo none) curl=$(command -v curl || echo none)"
+          df -h / | tail -2
+          docker version 2>&1 | head -20 || true
+          docker images 2>&1 | head -20 || true
+        } > /tmp/cilog/diagnostics.txt 2>&1 || true
+        cd /tmp/cilog
+        git init -q
+        git config user.email ci@cnb.cool
+        git config user.name cnb-ci
+        git add -A
+        git commit -q -m "ci: openwrt image build log ${CNB_BUILD_ID:-unknown}" || { echo "nothing to commit"; exit 0; }
+        git push --force "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO_SLUG}.git" HEAD:refs/heads/ci/logs 2>&1 | sed "s/${CNB_TOKEN}/***/g"
 
 # 云原生开发环境：使用已推送到 CNB 制品库的自定义镜像
 # 镜像由 .ide/Dockerfile 构建，预装 cmake/ninja/gcc/protobuf/libwebsockets 等构建依赖
