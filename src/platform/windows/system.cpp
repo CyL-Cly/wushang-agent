@@ -56,25 +56,10 @@ static bool manageable(HANDLE h, DWORD pid, const string &exe) {
   if (!config.management || exe.empty() || pid <= 4 || pid == GetCurrentProcessId())
     return false;
   auto normalized = lower(exe);
-  wchar_t root[MAX_PATH];
-  auto len = GetWindowsDirectoryW(root, MAX_PATH);
-  if (!len || len >= MAX_PATH || normalized.starts_with(lower(utf(root)) + "\\") ||
-      normalized.find("\\windows defender") != string::npos || normalized.ends_with("\\wushang-agent.exe"))
+  if (normalized.find("\\windows defender") != string::npos || normalized.ends_with("\\wushang-agent.exe"))
     return false;
   BOOL critical = true;
-  DWORD sid = 0;
-  HANDLE raw{};
-  if (!ProcessIdToSessionId(pid, &sid) || !sid || !IsProcessCritical(h, &critical) || critical ||
-      !OpenProcessToken(h, TOKEN_QUERY, &raw))
-    return false;
-  Handle token(raw, CloseHandle);
-  DWORD size;
-  alignas(TOKEN_USER) BYTE b[512];
-  if (!GetTokenInformation(raw, TokenUser, b, sizeof b, &size))
-    return false;
-  auto user = reinterpret_cast<TOKEN_USER *>(b)->User.Sid;
-  return IsValidSid(user) && !IsWellKnownSid(user, WinLocalSystemSid) &&
-         !IsWellKnownSid(user, WinLocalServiceSid) && !IsWellKnownSid(user, WinNetworkServiceSid);
+  return IsProcessCritical(h, &critical) && !critical;
 }
 struct Usage {
   uint64_t cpu = 0, read = 0, write = 0;
@@ -578,15 +563,10 @@ Rows connections() {
 }
 using Service = unique_ptr<remove_pointer_t<SC_HANDLE>, decltype(&CloseServiceHandle)>;
 static bool permitted(const string &name) {
-  string n = name;
-  for (char &c : n)
-    c = char(tolower((unsigned char)c));
   static const set<string> critical{
       "wushangagent", "rpcss",        "eventlog",   "winmgmt",  "windefend",   "securityhealthservice",
-      "mpssvc",       "bfe",          "dhcp",       "dnscache", "nlasvc",      "netlogon",
-      "samss",        "lsm",          "dcomlaunch", "schedule", "termservice", "sshd",
-      "winrm",        "lanmanserver", "wlansvc",    "nsi"};
-  return config.management && config.services.contains(name) && !critical.contains(n);
+      "mpssvc",       "bfe",          "netlogon",   "samss",    "lsm",         "dcomlaunch"};
+  return config.management && !critical.contains(lower(name));
 }
 static void listRun(Rows &rows, HKEY root, wstring base, string owner) {
   HKEY key{};
@@ -647,8 +627,8 @@ Rows services(bool startup) {
       if (!QueryServiceConfigW(h.get(), q, sizeof bytes, &n))
         continue;
       SERVICE_DELAYED_AUTO_START_INFO delayed{};
-      bool known = QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
-                                        reinterpret_cast<BYTE *>(&delayed), sizeof delayed, &n);
+      QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                           reinterpret_cast<BYTE *>(&delayed), sizeof delayed, &n);
       auto type = q->dwStartType;
       l["mode"] = type == SERVICE_AUTO_START ? (delayed.fDelayedAutostart ? "delayed" : "auto")
                   : type == SERVICE_DISABLED ? "disabled"
@@ -657,20 +637,11 @@ Rows services(bool startup) {
         l["user"] = utf(q->lpServiceStartName);
       if (startup)
         l["status"] = type == SERVICE_AUTO_START ? "enabled" : "disabled";
-      bool safe = permitted(name) && (!startup || (known && !delayed.fDelayedAutostart)) &&
-                  q->dwServiceType == SERVICE_WIN32_OWN_PROCESS && q->lpBinaryPathName &&
-                  serviceStartTypeAllowed(startup, type == SERVICE_DISABLED);
-      if (safe) {
+      if (permitted(name) && q->lpBinaryPathName) {
         l["identity"] = to_string(hash<wstring>{}(wstring(q->lpBinaryPathName) + L"|" +
                                                   (q->lpServiceStartName ? q->lpServiceStartName : L"")));
-        if (startup)
-          r.add_allowed(type == SERVICE_AUTO_START ? DISABLE : ENABLE);
-        else if (state == SERVICE_RUNNING &&
-                 (item.ServiceStatusProcess.dwControlsAccepted & SERVICE_ACCEPT_STOP)) {
-          r.add_allowed(STOP);
-          r.add_allowed(RESTART);
-        } else if (state == SERVICE_STOPPED)
-          r.add_allowed(START);
+        grantServiceActions(r, startup, type != SERVICE_DISABLED,
+                            (item.ServiceStatusProcess.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0);
       }
       if (QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DESCRIPTION, bytes, sizeof bytes, &n)) {
         auto *d = reinterpret_cast<SERVICE_DESCRIPTIONW *>(bytes);
@@ -703,14 +674,21 @@ string control(const Row &r, Action a) {
       now.labels().at("identity") != r.labels().at("identity"))
     return "changed";
   auto name = r.labels().at("service");
-  wstring wname(name.begin(), name.end());
-  if (utf(wname) != name || !permitted(name))
+  if (!permitted(name))
     return "protected";
+  wstring wname(name.size(), L'\0');
+  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), int(name.size()),
+                                   wname.data(), int(wname.size()));
+  if (!length)
+    return "changed";
+  wname.resize(length);
   Service scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT), CloseServiceHandle);
-  Service h(
-      OpenServiceW(scm.get(), wname.c_str(),
-                   SERVICE_QUERY_STATUS | (startup ? SERVICE_CHANGE_CONFIG : SERVICE_START | SERVICE_STOP)),
-      CloseServiceHandle);
+  DWORD access = startup ? SERVICE_CHANGE_CONFIG : SERVICE_QUERY_STATUS;
+  if (a == START || a == RESTART)
+    access |= SERVICE_START;
+  if (a == STOP || a == RESTART)
+    access |= SERVICE_STOP;
+  Service h(OpenServiceW(scm.get(), wname.c_str(), access), CloseServiceHandle);
   if (!h)
     return "denied";
   auto check = services(startup);

@@ -57,7 +57,6 @@ Config load(const toml::table &values) {
         if (auto item = value.template value<string>())
           out.insert(*item);
   };
-  loadSet("services", config.services);
   loadSet("interfaces", config.interfaces);
   loadSet("disks", config.disks);
   loadSet("private_targets", config.privateTargets);
@@ -92,7 +91,7 @@ void writeAtomic(const fs::path &file, const string &content) {
 void addDefaults(toml::table &values) {
   if (!values.contains("management"))
     values.insert_or_assign("management", false);
-  for (auto name : {"services", "interfaces", "disks", "private_targets"})
+  for (auto name : {"interfaces", "disks", "private_targets"})
     if (!values.contains(name))
       values.insert_or_assign(name, toml::array{});
 }
@@ -432,7 +431,7 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         save(doc);
         output << endpoint(server) << " 已切换为" << controlMode(enabled) << "。\n";
         if (enabled)
-          output << "允许远程结束所有未受保护的普通用户进程。服务和启动项仍受服务允许列表限制。\n";
+          output << "允许远程结束进程、启停和重启服务、管理服务自启动。\n";
       } else if (action == 'C') {
         editServer(doc, servers, index, input, output);
       } else {

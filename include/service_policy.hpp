@@ -4,25 +4,21 @@
 #include <unistd.h>
 namespace agent {
 inline bool safeService(string name) {
-  if (!config.management || !config.services.contains(name) || name.empty() || name[0] == '.' ||
-      name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") !=
-          string::npos)
+  if (!config.management || name.empty() || name[0] == '.' || name.find('/') != string::npos)
     return false;
   if (name.ends_with(".service"))
     name.resize(name.size() - 8);
   for (auto &c : name)
     c = char(tolower((unsigned char)c));
-  for (auto prefix :
-       {"wushang",  "systemd",  "ssh",       "polkit",    "login",  "getty",     "network",  "dhcp",
-        "firewall", "nftables", "iptables",  "apparmor",  "audit",  "ufw",       "selinux",  "dbus",
-        "resolved", "dns",      "netifd",    "dropbear",  "rpcd",   "ubus",      "procd",    "uhttpd",
-        "odhcp",    "sysctl",   "sysfs",     "syslog",    "boot",   "mount",     "fstab",    "watchdog",
-        "fail2ban", "openvpn",  "wireguard", "tailscale", "chrony", "ntp",       "security", "avahi",
-        "logd",     "uhttp",    "luci",      "oomd",      "udev",   "wpa",       "hostapd",  "wan",
-        "lan",      "vpn",      "relayd",    "mwan",      "ppp",    "firewalld", "unbound"})
-    if (name.starts_with(prefix))
-      return false;
-  return !name.empty();
+  // Match the actual unit (including template instances), not unrelated prefixes such as "lan" in "language".
+  if (auto instance = name.find('@'); instance != string::npos)
+    name.resize(instance);
+  static const std::set<string> critical{
+      "wushang-agent", "wushang-update", "wushang-panel", "wushang", "polkit", "login", "getty",
+      "firewall", "firewalld", "nftables", "iptables", "apparmor", "audit", "auditd", "ufw", "selinux",
+      "dbus", "dbus-broker", "netifd", "rpcd", "ubus", "ubusd", "procd", "sysctl", "sysfs", "syslog",
+      "boot", "mount", "fstab", "watchdog", "fail2ban", "security", "logd", "oomd", "udev"};
+  return !name.empty() && !name.starts_with("systemd-") && !critical.contains(name);
 }
 inline string identity(const string &path) {
   struct stat st{};
@@ -39,16 +35,7 @@ inline void grant(Row &r, bool startup, const string &path) {
   if (id.empty())
     return;
   l["identity"] = id;
-  if (startup) {
-    if (l["status"] == "enabled")
-      r.add_allowed(DISABLE);
-    else if (l["status"] == "disabled")
-      r.add_allowed(ENABLE);
-  } else if (l["status"] == "running") {
-    r.add_allowed(STOP);
-    r.add_allowed(RESTART);
-  } else if (l["status"] == "stopped" || l["status"] == "failed")
-    r.add_allowed(START);
+  grantServiceActions(r, startup);
 }
 inline bool unchanged(const Row &r, Action a) {
   auto rows = services(a == ENABLE || a == DISABLE);

@@ -1,5 +1,8 @@
 #include "agent.hpp"
 #include "setup.hpp"
+#ifndef _WIN32
+#include "service_policy.hpp"
+#endif
 #include <gtest/gtest.h>
 using namespace agent;
 TEST(Setup, ParsesServerAddresses) {
@@ -100,11 +103,40 @@ TEST(Monitor, SignedTemperatureText) {
   for (auto invalid : {"", "-", "+", " 1", "1 ", "--1", "12x"})
     EXPECT_FALSE(signedDigits(invalid));
 }
-TEST(Manager, DisabledServiceCanOnlyBeEnabledFromStartupView) {
-  EXPECT_TRUE(serviceStartTypeAllowed(true, true));
-  EXPECT_TRUE(serviceStartTypeAllowed(true, false));
-  EXPECT_FALSE(serviceStartTypeAllowed(false, true));
-  EXPECT_TRUE(serviceStartTypeAllowed(false, false));
+#ifndef _WIN32
+TEST(Manager, ServiceNamesDoNotNeedIndividualAuthorization) {
+  config.management = false;
+  EXPECT_FALSE(safeService("worker.service"));
+  config.management = true;
+  EXPECT_TRUE(safeService("worker.service"));
+  EXPECT_TRUE(safeService("language-server@1.service"));
+  EXPECT_TRUE(safeService("worker"));
+  EXPECT_FALSE(safeService("../worker"));
+  EXPECT_FALSE(safeService("wushang-agent.service"));
+  config.management = false;
+}
+#endif
+TEST(Manager, RemoteControlGrantsServiceActionsByState) {
+  auto actions = [](string status, bool startup = false, bool canStart = true, bool canStop = true) {
+    Row row;
+    labels(row)["status"] = status;
+    grantServiceActions(row, startup, canStart, canStop);
+    return std::vector<int>(row.allowed().begin(), row.allowed().end());
+  };
+  config.management = false;
+  EXPECT_TRUE(actions("running").empty());
+  EXPECT_TRUE(actions("disabled", true).empty());
+  config.management = true;
+  EXPECT_EQ(actions("running"), (std::vector<int>{STOP, RESTART}));
+  EXPECT_EQ(actions("stopped"), std::vector<int>{START});
+  EXPECT_EQ(actions("failed"), std::vector<int>{START});
+  EXPECT_EQ(actions("enabled", true), std::vector<int>{DISABLE});
+  EXPECT_EQ(actions("disabled", true, false), std::vector<int>{ENABLE});
+  EXPECT_TRUE(actions("stopped", false, false).empty());
+  EXPECT_EQ(actions("running", false, false), std::vector<int>{STOP});
+  EXPECT_TRUE(actions("running", false, true, false).empty());
+  EXPECT_TRUE(actions("pending").empty());
+  config.management = false;
 }
 TEST(Transport, DetachedProbeDestructionDoesNotWait) {
   auto budget = std::make_shared<ProbeBudget>();
