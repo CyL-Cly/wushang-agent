@@ -47,7 +47,7 @@ ENV OPENWRT_SDK=/opt/openwrt-sdk
 
 RUN mkdir -p "$OPENWRT_SDK" \
  && wget -q -O /tmp/sdk.tar.zst "$SDK_URL" \
- && tar --zstd -xf /tmp/sdk.tar.zst -C "$OPENWRT_SDK" --strip-components=1 \
+ && tar --zstd --no-same-owner -xf /tmp/sdk.tar.zst -C "$OPENWRT_SDK" --strip-components=1 \
  && rm -f /tmp/sdk.tar.zst \
  && ls "$OPENWRT_SDK"
 
@@ -112,7 +112,7 @@ ARG PROTOBUF_VERSION=3.21.12
 RUN mkdir -p /tmp/pb \
  && wget -q -O /tmp/pb/pb.tar.gz \
       "https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protobuf-cpp-${PROTOBUF_VERSION}.tar.gz" \
- && tar -xf /tmp/pb/pb.tar.gz -C /tmp/pb
+ && tar --no-same-owner -xf /tmp/pb/pb.tar.gz -C /tmp/pb
 
 RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/host -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
@@ -147,7 +147,7 @@ ARG LWS_VERSION=4.4.1
 RUN mkdir -p /tmp/lws \
  && wget -q -O /tmp/lws/lws.tar.gz \
       "https://codeload.github.com/warmcat/libwebsockets/tar.gz/v${LWS_VERSION}" \
- && tar -xf /tmp/lws/lws.tar.gz -C /tmp/lws --strip-components=1
+ && tar --no-same-owner -xf /tmp/lws/lws.tar.gz -C /tmp/lws --strip-components=1
 
 RUN cmake -S /tmp/lws -B /tmp/lws-build -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=/opt/openwrt-toolchain.cmake \
@@ -175,7 +175,7 @@ ARG TOMLPP_VERSION=3.4.0
 RUN mkdir -p /tmp/toml \
  && wget -q -O /tmp/toml/toml.tar.gz \
       "https://codeload.github.com/marzer/tomlplusplus/tar.gz/refs/tags/v${TOMLPP_VERSION}" \
- && tar -xf /tmp/toml/toml.tar.gz -C /tmp/toml --strip-components=1 \
+ && tar --no-same-owner -xf /tmp/toml/toml.tar.gz -C /tmp/toml --strip-components=1 \
  && mkdir -p "$TARGET_STAGING/usr/include" \
  && cp -r /tmp/toml/include/toml++ "$TARGET_STAGING/usr/include/"
 
