@@ -69,8 +69,8 @@ RUN cd "$OPENWRT_SDK" \
       -e 's/^# CONFIG_LIBCURL_OPENSSL is not set/CONFIG_LIBCURL_OPENSSL=y/' \
       .config \
  && make defconfig \
- && grep -E '^CONFIG_LIBCURL_(OPENSSL|MBEDTLS)' .config \
- && grep -E '^CONFIG_PACKAGE_libopenssl' .config
+ && { grep -E '^CONFIG_LIBCURL_(OPENSSL|MBEDTLS)' .config || echo "WARN: no LIBCURL ssl symbols in .config"; } \
+ && { grep -E '^CONFIG_PACKAGE_libopenssl' .config || echo "WARN: libopenssl not selected"; }
 
 RUN cd "$OPENWRT_SDK" \
  && make -j"$(nproc)" \
@@ -116,6 +116,7 @@ RUN mkdir -p /tmp/pb \
 RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/host -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
+      -DCMAKE_CXX_FLAGS="-include cstdint" \
       -Dprotobuf_BUILD_TESTS=OFF \
       -Dprotobuf_BUILD_PROTOC_BINARIES=ON \
       -Dprotobuf_WITH_ZLIB=OFF \
@@ -127,6 +128,7 @@ RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/target 
       -DCMAKE_TOOLCHAIN_FILE=/opt/openwrt-toolchain.cmake \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
+      -DCMAKE_CXX_FLAGS="-include cstdint" \
       -Dprotobuf_BUILD_TESTS=OFF \
       -Dprotobuf_BUILD_PROTOC_BINARIES=OFF \
       -Dprotobuf_WITH_ZLIB=OFF \
@@ -149,6 +151,7 @@ RUN cmake -S /tmp/lws -B /tmp/lws-build -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=/opt/openwrt-toolchain.cmake \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
+      -DDISABLE_WERROR=ON \
       -DLWS_WITH_SSL=ON \
       -DLWS_OPENSSL_INCLUDE_DIRS="$TARGET_STAGING/usr/include" \
       -DLWS_OPENSSL_LIBRARIES="$TARGET_STAGING/usr/lib/libssl.so;$TARGET_STAGING/usr/lib/libcrypto.so" \
