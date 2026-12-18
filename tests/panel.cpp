@@ -2,11 +2,15 @@
 #include "audit.hpp"
 #include "auth.hpp"
 #include "crypto.hpp"
+#include "dns/credentials.hpp"
+#include "dns/provider.hpp"
+#include "dns/sync.hpp"
 #include "migrations.hpp"
 #include "store.hpp"
 #include "tasks/tasks.hpp"
 #include "util.hpp"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <set>
@@ -313,4 +317,379 @@ TEST(PanelTasks, RetryRejectsUnregisteredKind) {
                std::to_string(util::nowSec())});
   EXPECT_THROW(retryTask("retry-1"), std::runtime_error);
 }
+
+// ------------------------- DNS provider layer -------------------------
+
+namespace {
+
+struct StubHttp {
+  std::vector<std::string> methods, urls, bodies;
+  std::vector<std::string> headers;
+  std::function<dns::HttpResponse(const std::string &, const std::string &, const std::vector<std::string> &,
+                                  const std::string &)>
+      handler;
+
+  dns::HttpResponse operator()(const std::string &method, const std::string &url,
+                               const std::vector<std::string> &hdrs, const std::string &body) {
+    methods.push_back(method);
+    urls.push_back(url);
+    bodies.push_back(body);
+    for (auto &h : hdrs) headers.push_back(h);
+    return handler(method, url, hdrs, body);
+  }
+
+  bool hasHeader(const std::string &needle) const {
+    for (auto &h : headers)
+      if (h.find(needle) != std::string::npos) return true;
+    return false;
+  }
+
+  void install() {
+    dns::setHttp([this](const std::string &m, const std::string &u, const std::vector<std::string> &h,
+                        const std::string &b) { return (*this)(m, u, h, b); });
+  }
+  ~StubHttp() { dns::setHttp(nullptr); }
+};
+
+int queryInt(const std::string &url, const std::string &key, int def) {
+  for (const std::string &prefix : {"?" + key + "=", "&" + key + "="}) {
+    auto pos = url.find(prefix);
+    if (pos == std::string::npos) continue;
+    try {
+      return std::stoi(url.substr(pos + prefix.size()));
+    } catch (...) {
+      return def;
+    }
+  }
+  return def;
+}
+
+dns::HttpResponse jsonResponse(const Json &j, long code = 200) {
+  dns::HttpResponse r;
+  r.code = code;
+  r.body = j.dump();
+  return r;
+}
+
+} // namespace
+
+TEST(PanelDns, DomainNormalisationAndValidation) {
+  EXPECT_EQ(dns::normalizeDomain("  Example.COM. "), "example.com");
+  EXPECT_EQ(dns::normalizeDomain("a.b.example.com"), "a.b.example.com");
+  EXPECT_EQ(dns::normalizeDomain("bad domain"), "");
+  EXPECT_EQ(dns::normalizeDomain(""), "");
+  EXPECT_TRUE(dns::validDomain("example.com"));
+  EXPECT_TRUE(dns::validDomain("a.b.example.co.uk"));
+  EXPECT_FALSE(dns::validDomain("example"));
+  EXPECT_FALSE(dns::validDomain("-bad.com"));
+  EXPECT_FALSE(dns::validDomain("bad..com"));
+}
+
+TEST(PanelDns, SignatureHelpersMatchKnownVectors) {
+  EXPECT_EQ(dns::sha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  // RFC 4231 test case 1.
+  EXPECT_EQ(dns::hmacSha256Hex(std::string(20, '\x0b'), "Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+}
+
+TEST(PanelDns, CloudflareListsEveryPage) {
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &url, const std::vector<std::string> &,
+                    const std::string &) {
+    int page = queryInt(url, "page", 1);
+    Json j = Json::object();
+    j["success"] = true;
+    Json arr = Json::array();
+    for (int i = 0; i < 50; ++i) {
+      Json z = Json::object();
+      z["id"] = "zone" + std::to_string(page) + "-" + std::to_string(i);
+      z["name"] = "p" + std::to_string(page) + "n" + std::to_string(i) + ".example.com";
+      z["status"] = "active";
+      Json ns = Json::array();
+      ns.push("ns1.cloudflare.com");
+      z["name_servers"] = ns;
+      arr.push(z);
+    }
+    j["result"] = arr;
+    Json info = Json::object();
+    info["page"] = page;
+    info["total_pages"] = 3;
+    j["result_info"] = info;
+    return jsonResponse(j);
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["api_token"] = "tok";
+  auto provider = dns::makeProvider("cloudflare", cred);
+  ASSERT_TRUE(provider != nullptr);
+  std::vector<dns::Zone> zones;
+  auto res = provider->listZones(zones);
+  EXPECT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(zones.size(), 150u);
+  EXPECT_EQ(stub.urls.size(), 3u);
+  EXPECT_TRUE(stub.hasHeader("Authorization: Bearer tok"));
+  ASSERT_FALSE(zones.empty());
+  EXPECT_EQ(zones[0].nameServers.size(), 1u);
+  EXPECT_EQ(zones[0].zoneId, "zone1-0");
+}
+
+TEST(PanelDns, CloudflareReportsPermissionErrors) {
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &, const std::vector<std::string> &, const std::string &) {
+    dns::HttpResponse r;
+    r.code = 403;
+    r.body = "{\"success\":false,\"errors\":[{\"message\":\"Unauthorized\"}]}";
+    return r;
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["api_token"] = "bad";
+  auto provider = dns::makeProvider("cloudflare", cred);
+  ASSERT_TRUE(provider != nullptr);
+  std::vector<dns::Zone> zones;
+  auto res = provider->listZones(zones);
+  EXPECT_FALSE(res.ok);
+  EXPECT_TRUE(res.permission);
+  EXPECT_NE(res.error.find("Unauthorized"), std::string::npos);
+}
+
+TEST(PanelDns, AliyunSignsAndPaginates) {
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &url, const std::vector<std::string> &,
+                    const std::string &) {
+    int page = queryInt(url, "PageNumber", 1);
+    Json j = Json::object();
+    Json arr = Json::array();
+    int start = (page - 1) * 100;
+    int count = std::min(100, 250 - start);
+    for (int i = 0; i < count; ++i) {
+      Json d = Json::object();
+      d["DomainName"] = "ali" + std::to_string(start + i) + ".com";
+      d["Status"] = "ENABLE";
+      d["RecordCount"] = 5;
+      arr.push(d);
+    }
+    Json domains = Json::object();
+    domains["Domain"] = arr;
+    j["Domains"] = domains;
+    j["TotalCount"] = 250;
+    j["PageSize"] = 100;
+    j["PageNumber"] = page;
+    return jsonResponse(j);
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["access_key_id"] = "AK";
+  cred["access_key_secret"] = "SK";
+  auto provider = dns::makeProvider("aliyun", cred);
+  ASSERT_TRUE(provider != nullptr);
+  std::vector<dns::Zone> zones;
+  auto res = provider->listZones(zones);
+  EXPECT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(zones.size(), 250u);
+  EXPECT_EQ(stub.urls.size(), 3u);
+  EXPECT_NE(stub.urls[0].find("Signature="), std::string::npos);
+  EXPECT_NE(stub.urls[0].find("Action=DescribeDomains"), std::string::npos);
+}
+
+TEST(PanelDns, TencentCloudUsesApi3SignatureAndPaginates) {
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &, const std::vector<std::string> &,
+                    const std::string &body) {
+    Json req = Json::parseOr(body, Json::object());
+    int offset = int(req.at("Offset").asInt());
+    Json resp = Json::object();
+    Json list = Json::array();
+    int count = std::min(100, 250 - offset);
+    for (int i = 0; i < count; ++i) {
+      Json d = Json::object();
+      d["Name"] = "tc" + std::to_string(offset + i) + ".com";
+      d["Status"] = "ENABLE";
+      d["RecordCount"] = 3;
+      list.push(d);
+    }
+    resp["DomainList"] = list;
+    resp["DomainCount"] = 250;
+    Json j = Json::object();
+    j["Response"] = resp;
+    return jsonResponse(j);
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["secret_id"] = "AKID";
+  cred["secret_key"] = "SKEY";
+  auto provider = dns::makeProvider("tencentcloud", cred);
+  ASSERT_TRUE(provider != nullptr);
+  std::vector<dns::Zone> zones;
+  auto res = provider->listZones(zones);
+  EXPECT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(zones.size(), 250u);
+  EXPECT_EQ(stub.urls.size(), 3u);
+  EXPECT_EQ(stub.methods[0], "POST");
+  EXPECT_TRUE(stub.hasHeader("Authorization: TC3-HMAC-SHA256 Credential=AKID/"));
+  EXPECT_TRUE(stub.hasHeader("X-TC-Action: DescribeDomainList"));
+}
+
+TEST(PanelDns, HuaweiCloudSignsAndPaginates) {
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &url, const std::vector<std::string> &,
+                    const std::string &) {
+    int offset = queryInt(url, "offset", 0);
+    Json j = Json::object();
+    Json arr = Json::array();
+    int count = offset == 0 ? 500 : 3;
+    for (int i = 0; i < count; ++i) {
+      Json z = Json::object();
+      z["id"] = "hw" + std::to_string(offset + i);
+      z["name"] = "hw" + std::to_string(offset + i) + ".com.";
+      z["status"] = "ACTIVE";
+      z["record_num"] = 2;
+      arr.push(z);
+    }
+    j["zones"] = arr;
+    return jsonResponse(j);
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["access_key"] = "AK";
+  cred["secret_key"] = "SK";
+  auto provider = dns::makeProvider("huaweicloud", cred);
+  ASSERT_TRUE(provider != nullptr);
+  std::vector<dns::Zone> zones;
+  auto res = provider->listZones(zones);
+  EXPECT_TRUE(res.ok) << res.error;
+  EXPECT_EQ(zones.size(), 503u);
+  EXPECT_EQ(stub.urls.size(), 2u);
+  EXPECT_TRUE(stub.hasHeader("Authorization: SDK-HMAC-SHA256 Access=AK"));
+  EXPECT_EQ(zones[0].domain, "hw0.com");
+}
+
+TEST(PanelDns, ChallengeTxtOnlyTouchesItsOwnValue) {
+  StubHttp stub;
+  stub.handler = [](const std::string &method, const std::string &url, const std::vector<std::string> &,
+                    const std::string &) {
+    if (url.find("/dns_records") == std::string::npos) {
+      Json j = Json::object();
+      j["success"] = true;
+      Json arr = Json::array();
+      Json z = Json::object();
+      z["id"] = "zone1";
+      z["name"] = "example.com";
+      z["status"] = "active";
+      arr.push(z);
+      j["result"] = arr;
+      Json info = Json::object();
+      info["total_pages"] = 1;
+      j["result_info"] = info;
+      return jsonResponse(j);
+    }
+    if (method == "GET") {
+      Json j = Json::object();
+      j["success"] = true;
+      Json arr = Json::array();
+      for (const char *pair : {"mine|txt-mine", "other|txt-other"}) {
+        std::string s(pair);
+        Json r = Json::object();
+        r["id"] = "rec-" + s.substr(0, s.find('|'));
+        r["type"] = "TXT";
+        r["name"] = "_acme-challenge.example.com";
+        r["content"] = s.substr(s.find('|') + 1);
+        r["ttl"] = 60;
+        arr.push(r);
+      }
+      j["result"] = arr;
+      Json info = Json::object();
+      info["total_pages"] = 1;
+      j["result_info"] = info;
+      return jsonResponse(j);
+    }
+    Json j = Json::object();
+    j["success"] = true;
+    j["result"] = Json::object();
+    return jsonResponse(j);
+  };
+  stub.install();
+  Json cred = Json::object();
+  cred["api_token"] = "tok";
+  auto provider = dns::makeProvider("cloudflare", cred);
+  ASSERT_TRUE(provider != nullptr);
+  EXPECT_TRUE(provider->addChallengeTxt("example.com", "txt-mine").ok);
+  ASSERT_FALSE(stub.bodies.empty());
+  EXPECT_NE(stub.bodies.back().find("_acme-challenge.example.com"), std::string::npos);
+  EXPECT_TRUE(provider->removeChallengeTxt("example.com", "txt-mine").ok);
+  // Exactly one DELETE, for our own record id.
+  int deletes = 0;
+  for (size_t i = 0; i < stub.methods.size(); ++i)
+    if (stub.methods[i] == "DELETE") {
+      deletes++;
+      EXPECT_NE(stub.urls[i].find("rec-mine"), std::string::npos);
+    }
+  EXPECT_EQ(deletes, 1);
+}
+
+TEST(PanelDns, SyncStoresZonesAndMarksLostDomains) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+  db().insert("DELETE FROM dns_zones");
+  db().insert("DELETE FROM dns_accounts");
+  int64_t id = db().insert("INSERT INTO dns_accounts(name,type,credentials,remark,created) VALUES(?,?,?,?,?)",
+                           {"测试账号", "cloudflare", "", "", std::to_string(util::nowSec())});
+  Json cred = Json::object();
+  cred["api_token"] = "tok";
+  dns::storeCredentials(std::to_string(id), cred);
+  // A zone that the provider no longer returns must be flagged, not deleted.
+  db().insert("INSERT INTO dns_zones(account_id,domain,zone_id,provider,status,authoritative,auto_issue,lost,"
+              "synced_at,created) VALUES(?,?,?,?,?,0,1,0,0,0)",
+              {std::to_string(id), "gone.example.com", "old", "cloudflare", "active"});
+
+  StubHttp stub;
+  stub.handler = [](const std::string &, const std::string &, const std::vector<std::string> &, const std::string &) {
+    Json j = Json::object();
+    j["success"] = true;
+    Json arr = Json::array();
+    for (const char *name : {"example.com", "example.net"}) {
+      Json z = Json::object();
+      z["id"] = std::string("zone-") + name;
+      z["name"] = name;
+      z["status"] = "active";
+      Json ns = Json::array();
+      ns.push("ns1.cloudflare.com");
+      z["name_servers"] = ns;
+      arr.push(z);
+    }
+    j["result"] = arr;
+    Json info = Json::object();
+    info["total_pages"] = 1;
+    j["result_info"] = info;
+    return jsonResponse(j);
+  };
+  stub.install();
+
+  dns::SyncSummary summary;
+  std::string err;
+  ASSERT_TRUE(dns::syncAccount(std::to_string(id), summary, err)) << err;
+  EXPECT_EQ(summary.added, 2);
+  EXPECT_EQ(summary.lost, 1);
+  auto rows = db().query("SELECT domain,lost,authoritative,name_servers FROM dns_zones WHERE account_id=? "
+                         "ORDER BY domain",
+                         {std::to_string(id)});
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].get("domain"), "example.com");
+  EXPECT_EQ(rows[0].getInt("lost"), 0);
+  EXPECT_EQ(rows[0].getInt("authoritative"), 1);
+  EXPECT_EQ(rows[0].get("name_servers"), "ns1.cloudflare.com");
+  EXPECT_EQ(rows[1].get("domain"), "example.net");
+  EXPECT_EQ(rows[2].get("domain"), "gone.example.com");
+  EXPECT_EQ(rows[2].getInt("lost"), 1);
+  // Re-running the sync is idempotent.
+  dns::SyncSummary again;
+  ASSERT_TRUE(dns::syncAccount(std::to_string(id), again, err)) << err;
+  EXPECT_EQ(again.added, 0);
+  EXPECT_EQ(again.updated, 2);
+  EXPECT_EQ(again.lost, 0);
+}
+
 
