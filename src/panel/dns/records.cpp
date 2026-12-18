@@ -1,0 +1,558 @@
+#include "records.hpp"
+#include "credentials.hpp"
+#include "store.hpp"
+#include "util.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <set>
+
+namespace panel::dns {
+
+namespace {
+
+std::string lowerStr(std::string s) {
+  for (auto &c : s) c = char(tolower((unsigned char)c));
+  return s;
+}
+
+std::string upperStr(std::string s) {
+  for (auto &c : s) c = char(toupper((unsigned char)c));
+  return s;
+}
+
+bool validIpv4(const std::string &v) {
+  in_addr addr{};
+  return inet_pton(AF_INET, v.c_str(), &addr) == 1;
+}
+
+bool validIpv6(const std::string &v) {
+  in6_addr addr{};
+  return inet_pton(AF_INET6, v.c_str(), &addr) == 1;
+}
+
+bool validHost(const std::string &raw) {
+  std::string v = lowerStr(util::trim(raw));
+  while (!v.empty() && v.back() == '.') v.pop_back();
+  if (v.empty() || v.size() > 253) return false;
+  if (v.front() == '.' || v.find("..") != std::string::npos) return false;
+  for (auto &label : util::split(v, '.')) {
+    if (label.empty() || label.size() > 63) return false;
+    if (label.front() == '-' || label.back() == '-') return false;
+    for (char c : label)
+      if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
+  }
+  return true;
+}
+
+Zone providerZone(const ZoneRef &zone) {
+  Zone z;
+  z.domain = zone.domain;
+  z.zoneId = zone.zoneId;
+  return z;
+}
+
+std::unique_ptr<DnsProvider> providerFor(const ZoneRef &zone, std::string &err) {
+  auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {zone.accountId});
+  if (rows.empty()) {
+    err = "DNS 账号不存在";
+    return nullptr;
+  }
+  auto provider = makeProvider(rows[0].get("type"), loadCredentials(rows[0]));
+  if (!provider) {
+    err = "不支持的 DNS 服务商类型：" + rows[0].get("type");
+    return nullptr;
+  }
+  if (!provider->supportsRecords()) {
+    err = provider->displayName() + " 不支持解析记录管理（仅用于证书签发）";
+    return nullptr;
+  }
+  return provider;
+}
+
+void cacheRow(const ZoneRef &zone, const Record &rec) {
+  db().insert("INSERT OR REPLACE INTO dns_records(zone_id,account_id,record_id,type,name,value,ttl,priority,line,"
+              "weight,proxied,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              {zone.id, zone.accountId, rec.id, upperStr(rec.type), lowerStr(rec.name), rec.value,
+               std::to_string(rec.ttl), std::to_string(rec.priority), rec.line, std::to_string(rec.weight),
+               std::to_string(rec.proxied), "active", std::to_string(util::nowSec())});
+}
+
+Record rowToRecord(const Db::Row &r) {
+  Record rec;
+  rec.id = r.get("record_id");
+  rec.zoneId = r.get("zone_id");
+  rec.type = r.get("type");
+  rec.name = r.get("name");
+  rec.value = r.get("value");
+  rec.ttl = int(r.getInt("ttl"));
+  rec.priority = int(r.getInt("priority"));
+  rec.line = r.get("line");
+  rec.weight = int(r.getInt("weight"));
+  rec.proxied = int(r.getInt("proxied", -1));
+  return rec;
+}
+
+} // namespace
+
+bool loadZone(const std::string &zoneRowId, ZoneRef &out, std::string &err) {
+  auto rows = db().query("SELECT z.*, a.type AS account_type FROM dns_zones z "
+                         "LEFT JOIN dns_accounts a ON a.id=z.account_id WHERE z.id=?",
+                         {zoneRowId});
+  if (rows.empty()) {
+    err = "域名不存在";
+    return false;
+  }
+  out.id = rows[0].get("id");
+  out.accountId = rows[0].get("account_id");
+  out.domain = lowerStr(rows[0].get("domain"));
+  out.zoneId = rows[0].get("zone_id");
+  out.provider = rows[0].get("account_type", rows[0].get("provider"));
+  out.authoritative = rows[0].getInt("authoritative") == 1;
+  out.lost = rows[0].getInt("lost") == 1;
+  if (out.provider.empty()) {
+    err = "域名未关联 DNS 账号";
+    return false;
+  }
+  return true;
+}
+
+bool supportedRecordType(const std::string &type) {
+  static const std::set<std::string> kTypes = {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"};
+  return kTypes.count(upperStr(util::trim(type))) > 0;
+}
+
+std::string normalizeRecordName(const ZoneRef &zone, const std::string &raw, std::string &err) {
+  std::string n = lowerStr(util::trim(raw));
+  while (!n.empty() && n.back() == '.') n.pop_back();
+  if (n.empty() || n == "@") return zone.domain;
+  if (n == zone.domain || util::endsWith(n, "." + zone.domain)) return n;
+  if (n.find('.') == std::string::npos) return n + "." + zone.domain;
+  err = "记录名称 " + n + " 不属于域名 " + zone.domain;
+  return "";
+}
+
+bool validateRecord(const ZoneRef &zone, const Record &rec, std::string &err) {
+  std::string type = upperStr(util::trim(rec.type));
+  if (!supportedRecordType(type)) {
+    err = "不支持的记录类型：" + rec.type;
+    return false;
+  }
+  if (rec.name.empty()) {
+    err = "记录名称不能为空";
+    return false;
+  }
+  std::string nameErr;
+  std::string fqdn = normalizeRecordName(zone, rec.name, nameErr);
+  if (fqdn.empty()) {
+    err = nameErr;
+    return false;
+  }
+  std::string value = util::trim(rec.value);
+  if (value.empty()) {
+    err = "记录值不能为空";
+    return false;
+  }
+  if (value.size() > 4096) {
+    err = "记录值过长";
+    return false;
+  }
+  if (type == "A" && !validIpv4(value)) {
+    err = "A 记录的值必须是 IPv4 地址";
+    return false;
+  }
+  if (type == "AAAA" && !validIpv6(value)) {
+    err = "AAAA 记录的值必须是 IPv6 地址";
+    return false;
+  }
+  if ((type == "CNAME" || type == "NS") && !validHost(value)) {
+    err = type + " 记录的值必须是域名";
+    return false;
+  }
+  if (type == "MX") {
+    // Providers without a priority field keep it inside the value.
+    auto fields = unsupportedFields(zone);
+    bool priorityInValue = std::find(fields.begin(), fields.end(), "priority") != fields.end();
+    if (priorityInValue) {
+      auto parts = util::split(value, ' ');
+      if (parts.size() != 2 || !validHost(parts[1])) {
+        err = "MX 记录的值应写成“优先级 主机名”，例如 10 mail.example.com";
+        return false;
+      }
+    } else if (!validHost(value)) {
+      err = "MX 记录的值必须是域名";
+      return false;
+    }
+  }
+  if (type == "SRV") {
+    auto parts = util::split(value, ' ');
+    bool priorityInValue = std::find(unsupportedFields(zone).begin(), unsupportedFields(zone).end(), "priority") !=
+                           unsupportedFields(zone).end();
+    size_t want = priorityInValue ? 4 : 3;
+    if (parts.size() != want) {
+      err = priorityInValue ? "SRV 记录的值应写成“优先级 权重 端口 目标”"
+                            : "SRV 记录的值应写成“权重 端口 目标”，优先级请填在优先级字段";
+      return false;
+    }
+    for (size_t i = 0; i < want - 1; ++i)
+      if (parts[i].find_first_not_of("0123456789") != std::string::npos) {
+        err = "SRV 记录的优先级、权重与端口必须是数字";
+        return false;
+      }
+    if (!validHost(parts[want - 1])) {
+      err = "SRV 记录的目标必须是域名";
+      return false;
+    }
+  }
+  if (type == "CAA") {
+    auto parts = util::split(value, ' ');
+    if (parts.size() < 3 || parts[0].find_first_not_of("0123456789") != std::string::npos) {
+      err = "CAA 记录的值应写成“标志 标签 值”，例如 0 issue \"letsencrypt.org\"";
+      return false;
+    }
+  }
+  if (rec.ttl != 0 && (rec.ttl < 60 || rec.ttl > 86400)) {
+    err = "TTL 需为 0（使用服务商默认）或 60 到 86400 之间的秒数";
+    return false;
+  }
+  if (rec.priority < 0 || rec.priority > 65535) {
+    err = "优先级需在 0 到 65535 之间";
+    return false;
+  }
+  if (rec.weight < 0 || rec.weight > 65535) {
+    err = "权重需在 0 到 65535 之间";
+    return false;
+  }
+  return true;
+}
+
+std::vector<std::string> unsupportedFields(const ZoneRef &zone) {
+  std::string err;
+  auto provider = providerFor(zone, err);
+  if (!provider) return {};
+  return provider->unsupportedRecordFields();
+}
+
+bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &err) {
+  auto provider = providerFor(zone, err);
+  if (!provider) return false;
+  std::vector<Record> records;
+  Result res = provider->listRecords(providerZone(zone), records);
+  if (!res.ok) {
+    err = res.error;
+    return false;
+  }
+  db().insert("DELETE FROM dns_records WHERE zone_id=?", {zone.id});
+  for (auto &rec : records) {
+    rec.name = lowerStr(rec.name);
+    while (!rec.name.empty() && rec.name.back() == '.') rec.name.pop_back();
+    cacheRow(zone, rec);
+  }
+  db().insert("UPDATE dns_zones SET record_count=? WHERE id=?", {std::to_string(records.size()), zone.id});
+  out = records;
+  return true;
+}
+
+std::vector<Record> cachedRecords(const ZoneRef &zone) {
+  std::vector<Record> out;
+  for (auto &r : db().query("SELECT * FROM dns_records WHERE zone_id=? ORDER BY name,type,value", {zone.id}))
+    out.push_back(rowToRecord(r));
+  return out;
+}
+
+bool createRecord(const ZoneRef &zone, const Record &rec, const std::string &user, std::string &err) {
+  if (!validateRecord(zone, rec, err)) return false;
+  auto provider = providerFor(zone, err);
+  if (!provider) return false;
+  Record r = rec;
+  r.type = upperStr(util::trim(rec.type));
+  std::string nameErr;
+  r.name = normalizeRecordName(zone, rec.name, nameErr);
+  if (r.name.empty()) {
+    err = nameErr;
+    return false;
+  }
+  r.value = util::trim(rec.value);
+  r.zoneId = provider->recordZoneKey(providerZone(zone));
+  Result res = provider->createRecord(r);
+  if (!res.ok) {
+    err = res.error;
+    return false;
+  }
+  recordHistory(zone, "create", Record(), r, user);
+  return true;
+}
+
+bool updateRecord(const ZoneRef &zone, const Record &rec, const std::string &oldValue, const std::string &user,
+                  std::string &err) {
+  if (rec.id.empty()) {
+    err = "缺少记录编号";
+    return false;
+  }
+  if (!validateRecord(zone, rec, err)) return false;
+  auto provider = providerFor(zone, err);
+  if (!provider) return false;
+  Record r = rec;
+  r.type = upperStr(util::trim(rec.type));
+  std::string nameErr;
+  r.name = normalizeRecordName(zone, rec.name, nameErr);
+  if (r.name.empty()) {
+    err = nameErr;
+    return false;
+  }
+  r.value = util::trim(rec.value);
+  Zone pz = providerZone(zone);
+  r.zoneId = provider->recordZoneKey(pz);
+  // Keep the sibling values of a provider side record set.
+  std::vector<Record> current;
+  if (provider->listRecords(pz, current).ok) {
+    for (auto &c : current) {
+      if (c.id != rec.id) continue;
+      std::string previous = oldValue.empty() ? c.value : oldValue;
+      if (c.values.size() < 2) break;
+      std::vector<std::string> merged;
+      bool replaced = false;
+      for (auto &v : c.values) {
+        if (!replaced && v == previous) {
+          merged.push_back(r.value);
+          replaced = true;
+        } else {
+          merged.push_back(v);
+        }
+      }
+      if (!replaced) {
+        err = "该记录集包含多个值，未找到待修改的值，已取消以避免覆盖其他值";
+        return false;
+      }
+      r.values = merged;
+      break;
+    }
+  }
+  Result res = provider->updateRecord(r);
+  if (!res.ok) {
+    err = res.error;
+    return false;
+  }
+  Record before = rec;
+  before.value = oldValue.empty() ? rec.value : oldValue;
+  recordHistory(zone, "update", before, r, user);
+  return true;
+}
+
+bool deleteRecord(const ZoneRef &zone, const std::string &recordId, const std::string &value,
+                  const std::string &user, std::string &err) {
+  if (recordId.empty()) {
+    err = "缺少记录编号";
+    return false;
+  }
+  auto provider = providerFor(zone, err);
+  if (!provider) return false;
+  Zone pz = providerZone(zone);
+  std::vector<Record> current;
+  Record target;
+  bool found = false;
+  if (provider->listRecords(pz, current).ok) {
+    for (auto &c : current)
+      if (c.id == recordId) {
+        target = c;
+        found = true;
+        break;
+      }
+  }
+  // A record set with several values only loses the value that was deleted.
+  if (found && target.values.size() > 1 && !value.empty()) {
+    std::vector<std::string> remaining;
+    bool removed = false;
+    for (auto &v : target.values) {
+      if (!removed && v == value) {
+        removed = true;
+        continue;
+      }
+      remaining.push_back(v);
+    }
+    if (!removed) {
+      err = "未在该记录集中找到待删除的值";
+      return false;
+    }
+    if (!remaining.empty()) {
+      Record r = target;
+      r.values = remaining;
+      r.value = remaining.front();
+      r.zoneId = provider->recordZoneKey(pz);
+      Result res = provider->updateRecord(r);
+      if (!res.ok) {
+        err = res.error;
+        return false;
+      }
+      recordHistory(zone, "delete-value", target, r, user);
+      return true;
+    }
+  }
+  Result res = provider->deleteRecord(pz, recordId);
+  if (!res.ok) {
+    err = res.error;
+    return false;
+  }
+  recordHistory(zone, "delete", found ? target : Record(), Record(), user);
+  return true;
+}
+
+std::vector<Conflict> detectConflicts(const std::vector<Record> &existing, const Record &rec,
+                                      const std::string &ignoreRecordId) {
+  std::vector<Conflict> out;
+  std::string type = upperStr(util::trim(rec.type));
+  std::string name = lowerStr(util::trim(rec.name));
+  std::string value = lowerStr(util::trim(rec.value));
+  for (auto &e : existing) {
+    if (!ignoreRecordId.empty() && e.id == ignoreRecordId) continue;
+    if (lowerStr(e.name) != name) continue;
+    std::string eType = upperStr(e.type);
+    if ((type == "CNAME" && eType != "CNAME") || (eType == "CNAME" && type != "CNAME")) {
+      Conflict c;
+      c.kind = "cname";
+      c.detail = name + " 已存在 " + eType + " 记录，CNAME 不能与其他记录共存";
+      out.push_back(c);
+      continue;
+    }
+    if (eType == type && lowerStr(e.value) == value && e.line == rec.line) {
+      Conflict c;
+      c.kind = "duplicate";
+      c.detail = name + " 已存在相同的 " + type + " 记录";
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+ResolveResult resolveCheck(const std::string &fqdn, const std::string &type) {
+  ResolveResult out;
+  std::string t = upperStr(util::trim(type));
+  if (t.empty()) t = "A";
+  std::string host = lowerStr(util::trim(fqdn));
+  while (!host.empty() && host.back() == '.') host.pop_back();
+  if (host.empty()) {
+    out.error = "缺少域名";
+    return out;
+  }
+  auto r = util::exec("dig +short " + util::shellEscapeArg(t) + " " + util::shellEscapeArg(host) + " 2>/dev/null", 10);
+  if (r.code == 0) {
+    for (auto &line : util::splitLines(r.out)) {
+      std::string v = util::trim(line);
+      if (!v.empty()) out.values.push_back(v);
+    }
+    if (!out.values.empty()) {
+      out.ok = true;
+      return out;
+    }
+  }
+  auto r2 = util::exec("nslookup -type=" + util::shellEscapeArg(t) + " " + util::shellEscapeArg(host) + " 2>/dev/null", 10);
+  if (r2.code == 0) {
+    for (auto &line : util::splitLines(r2.out)) {
+      auto pos = line.find(" = ");
+      if (pos == std::string::npos) continue;
+      std::string v = util::trim(line.substr(pos + 3));
+      if (!v.empty()) out.values.push_back(v);
+    }
+    if (!out.values.empty()) {
+      out.ok = true;
+      return out;
+    }
+  }
+  out.error = "未查询到解析结果（可能尚未生效，或本机缺少 dig / nslookup）";
+  return out;
+}
+
+bool replaceAddress(const ZoneRef &zone, const std::string &oldIp, const std::string &newIp, bool dryRun,
+                    ReplaceSummary &out, std::string &err) {
+  std::string oldValue = util::trim(oldIp), newValue = util::trim(newIp);
+  if (oldValue.empty() || newValue.empty()) {
+    err = "请填写原地址与新地址";
+    return false;
+  }
+  if (!validIpv4(newValue) && !validIpv6(newValue)) {
+    err = "新地址必须是有效的 IP";
+    return false;
+  }
+  std::vector<Record> records;
+  if (!refreshRecords(zone, records, err)) return false;
+  auto provider = providerFor(zone, err);
+  if (!provider) return false;
+  Zone pz = providerZone(zone);
+  for (auto &rec : records) {
+    std::string type = upperStr(rec.type);
+    if (type != "A" && type != "AAAA") continue;
+    if (rec.value != oldValue) continue;
+    out.matched++;
+    if (dryRun) continue;
+    Record r = rec;
+    r.value = newValue;
+    r.values.clear();
+    r.zoneId = provider->recordZoneKey(pz);
+    Result res = provider->updateRecord(r);
+    if (!res.ok) {
+      out.errors.push_back(rec.name + "：" + res.error);
+      continue;
+    }
+    recordHistory(zone, "replace-ip", rec, r, "system");
+    out.changed++;
+  }
+  return true;
+}
+
+int createSiteRecords(const ZoneRef &zone, const std::vector<std::string> &domains, const std::string &ip,
+                      const std::string &user, std::vector<std::string> &errors) {
+  std::string address = util::trim(ip);
+  if (address.empty()) return 0;
+  bool v6 = validIpv6(address);
+  if (!v6 && !validIpv4(address)) {
+    errors.push_back("服务器 IP 无效：" + address);
+    return 0;
+  }
+  int created = 0;
+  for (auto &raw : domains) {
+    std::string nameErr;
+    std::string name = normalizeRecordName(zone, raw, nameErr);
+    if (name.empty()) {
+      errors.push_back(nameErr);
+      continue;
+    }
+    Record rec;
+    rec.type = v6 ? "AAAA" : "A";
+    rec.name = name;
+    rec.value = address;
+    std::string err;
+    if (createRecord(zone, rec, user, err))
+      created++;
+    else
+      errors.push_back(name + "：" + err);
+  }
+  return created;
+}
+
+void recordHistory(const ZoneRef &zone, const std::string &action, const Record &before, const Record &after,
+                   const std::string &user) {
+  Json b = Json::object();
+  b["type"] = before.type;
+  b["name"] = before.name;
+  b["value"] = before.value;
+  b["ttl"] = before.ttl;
+  b["priority"] = before.priority;
+  b["line"] = before.line;
+  b["weight"] = before.weight;
+  b["proxied"] = before.proxied;
+  Json a = Json::object();
+  a["type"] = after.type;
+  a["name"] = after.name;
+  a["value"] = after.value;
+  a["ttl"] = after.ttl;
+  a["priority"] = after.priority;
+  a["line"] = after.line;
+  a["weight"] = after.weight;
+  a["proxied"] = after.proxied;
+  db().insert("INSERT INTO dns_record_history(zone_id,account_id,record_id,action,name,type,before,after,user,t) "
+              "VALUES(?,?,?,?,?,?,?,?,?,?)",
+              {zone.id, zone.accountId, after.id.empty() ? before.id : after.id, action, after.name.empty() ? before.name : after.name,
+               after.type.empty() ? before.type : after.type, b.dump(), a.dump(), user,
+               std::to_string(util::nowSec())});
+}
+
+} // namespace panel::dns

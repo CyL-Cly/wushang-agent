@@ -28,6 +28,10 @@ struct Record {
   std::string line;
   int weight = 0;
   int proxied = -1; // -1 unknown, 0 off, 1 on (Cloudflare only)
+  // Providers that keep several values in one record set (Huawei) fill this in;
+  // `value` is always the first entry. Writing a record set preserves the
+  // values that are not being edited.
+  std::vector<std::string> values;
 };
 
 struct Result {
@@ -61,6 +65,11 @@ public:
 
   virtual Result testCredentials() = 0;
   virtual Result listZones(std::vector<Zone> &out) = 0;
+  // Value the provider expects in Record::zoneId when writing a record.
+  virtual std::string recordZoneKey(const Zone &zone) const { return zone.zoneId; }
+  // Fields the provider silently ignores (line / weight / priority / proxied),
+  // so the API can disable the control and explain why.
+  virtual std::vector<std::string> unsupportedRecordFields() const { return {}; }
 
   virtual Result listRecords(const Zone &zone, std::vector<Record> &out);
   virtual Result createRecord(const Record &record);

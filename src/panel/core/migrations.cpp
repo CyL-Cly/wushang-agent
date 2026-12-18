@@ -167,6 +167,23 @@ CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, id);
     {7, "task-state", ""},
     {8, "dns-zone-sync", ""},
     {9, "ssl-automation", ""},
+
+    {10, "dns-record-history",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS dns_record_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  zone_id INTEGER NOT NULL DEFAULT 0,
+  account_id INTEGER NOT NULL DEFAULT 0,
+  record_id TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT '',
+  before TEXT NOT NULL DEFAULT '',
+  after TEXT NOT NULL DEFAULT '',
+  user TEXT NOT NULL DEFAULT '',
+  t INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_dns_record_history_zone ON dns_record_history(zone_id, t);
+)SQL"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }

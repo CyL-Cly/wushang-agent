@@ -69,6 +69,7 @@ bool ensurePanelTls(std::string &err) {
 
 std::string panelUrl(const std::string &bind, int port, bool https) {
   std::string host = bind.empty() || bind == "0.0.0.0" || bind == "::" ? std::string("<服务器IP>") : bind;
+  if (host.find(':') != std::string::npos) host = "[" + host + "]";
   std::string base = std::string(https ? "https" : "http") + "://" + host + ":" + std::to_string(port);
   std::string prefix = auth::entryPrefix();
   return prefix.empty() ? base + "/" : base + prefix + "/";
