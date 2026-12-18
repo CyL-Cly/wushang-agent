@@ -112,9 +112,11 @@ ARG PROTOBUF_VERSION=3.21.12
 RUN mkdir -p /tmp/pb \
  && wget -q -O /tmp/pb/pb.tar.gz \
       "https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protobuf-cpp-${PROTOBUF_VERSION}.tar.gz" \
- && tar --no-same-owner -xf /tmp/pb/pb.tar.gz -C /tmp/pb
+ && tar --no-same-owner -xf /tmp/pb/pb.tar.gz -C /tmp/pb \
+ && mv /tmp/pb/protobuf-*/ /tmp/pb/src \
+ && test -f /tmp/pb/src/cmake/CMakeLists.txt
 
-RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/host -G Ninja \
+RUN cmake -S /tmp/pb/src/cmake -B /tmp/pb/host -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
       -DCMAKE_CXX_FLAGS="-include cstdint" \
@@ -125,7 +127,7 @@ RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/host -G
  && install -Dm755 /tmp/pb/host/protoc /opt/protoc-host/bin/protoc \
  && /opt/protoc-host/bin/protoc --version
 
-RUN cmake -S "/tmp/pb/protobuf-cpp-${PROTOBUF_VERSION}/cmake" -B /tmp/pb/target -G Ninja \
+RUN cmake -S /tmp/pb/src/cmake -B /tmp/pb/target -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=/opt/openwrt-toolchain.cmake \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=OFF \
