@@ -59,7 +59,7 @@
 
 ### P3 数据库迁移、凭据加密、持久化任务
 
-- [x] 版本化迁移机制 `schema_migrations`（当前 `schemaVersion()` = 7，幂等 `addColumnIfMissing`）
+- [x] 版本化迁移机制 `schema_migrations`（当前 `schemaVersion()` = 8，幂等 `addColumnIfMissing`）
 - [ ] 逻辑数据表补全（已完成认证、审计、DNS、SSL、任务 13 张表；网站、项目、软件、监控、安全、备份、通知等表随对应阶段补充）
 - [x] AES-256-GCM 加密能力与独立主密钥文件（仅 root 可读）已就绪
 - [x] 敏感信息脱敏（设置接口 `isSensitiveSetting`、日志 `redactSecrets`、任务日志）
@@ -70,15 +70,19 @@
 
 ### P4 四家 DNS API、账号及域名同步
 
-- [ ] 统一 `DnsProvider` 接口
-- [ ] Cloudflare 完整分页（List Zones）
-- [ ] 阿里云完整分页（DescribeDomains）
-- [ ] 腾讯云 API 3.0 完整分页（DescribeDomainList）
-- [ ] 华为云完整分页（ListPublicZones）
-- [ ] 保留旧版 DNSPod 与其他兼容服务商
-- [ ] 凭据验证、错误码中文提示、权限不足识别、限流与重试
-- [ ] 域名同步：首次立即同步、每 6 小时同步、立即同步
-- [ ] 域名归属冲突识别（多账号重复域名）
+- [x] 统一 `DnsProvider` 接口（`src/panel/dns/provider.{hpp,cpp}`，HTTP 可注入以便测试）
+- [x] Cloudflare 完整分页（List Zones，`result_info.total_pages`）
+- [x] 阿里云完整分页（DescribeDomains，`TotalCount` + 页大小双重终止）
+- [x] 腾讯云 API 3.0 完整分页（DescribeDomainList，TC3-HMAC-SHA256 签名）
+- [x] 华为云完整分页（ListPublicZones，SDK-HMAC-SHA256 签名）
+- [x] 保留旧版 DNSPod 与 GoDaddy 兼容服务商（同样改为完整分页）
+- [x] 凭据验证、错误码中文提示、权限不足识别、限流标记（`Result.permission` / `rateLimited`）
+- [x] 解析记录增删改查与 DNS-01 验证记录（仅操作本次任务自己的 TXT 值）
+- [x] 域名同步：保存账号后立即同步、每 6 小时自动同步、`POST /api/dns/accounts/:id/sync` 立即同步
+- [x] 域名归属冲突识别（多账号重复域名按权威 NS 判定，无法判定时标记 `conflict`）
+- [x] 域名落库 `dns_zones`（含 NS、记录数、失联标记；失联只标记不删除）
+- [x] `GET /api/dns/zones`、`POST /api/dns/zones/:id`（单域名自动签发开关）
+- [ ] 四家真实凭据联调（待用户提供授权测试账号与域名）
 
 ### P5 SSL 自动签发、自动部署及续期
 
@@ -212,8 +216,8 @@
 | 3 | DNS 密钥明文存储 | 已修复（P3，`credentials_enc` + `crypto::seal`，读取时自动迁移） |
 | 4 | 设置接口敏感信息过滤不完整 | 已修复（P1，`isSensitiveSetting` + `*_set` 标记） |
 | 5 | WebSocket 终端未完整执行角色限制 | 已修复（P1，`auth::guard` + 管理员复核 + 审计） |
-| 6 | Cloudflare / 阿里云 / 旧版 DNSPod 只读第一页 | 待修复（P4） |
-| 7 | 腾讯云 API 3.0 与华为云未实现域名列举 | 待修复（P4） |
+| 6 | Cloudflare / 阿里云 / 旧版 DNSPod 只读第一页 | 已修复（P4，统一 `DnsProvider` 完整分页） |
+| 7 | 腾讯云 API 3.0 与华为云未实现域名列举 | 已修复（P4，TC3 / SDK-HMAC-SHA256 签名 + 分页） |
 | 8 | 添加账号后未自动创建证书任务 | 待修复（P5） |
 | 9 | 证书自动匹配过宽，存在错误部署风险 | 待修复（P5） |
 | 10 | 站点证书文件复制，续期后无同步部署机制 | 待修复（P5） |
@@ -238,3 +242,4 @@
 | 2026-12-18 | P1 完成：默认监听、独立初始化、128 位安全入口、Argon2id、会话与限速、网络访问控制、CLI；`ctest` 通过，`panel_smoke.sh` 36/36 通过 |
 | 2026-12-18 | 旧前端临时适配安全入口前缀（相对资源引用 + `apiUrl()`），已验证入口下页面与静态资源可加载 |
 | 2026-12-18 | P3 完成：DNS 凭据加密存储与轮换、持久化后台任务系统（8 状态、互斥锁、重启恢复、日志脱敏）；迁移升至 v7；`ctest` 通过，`panel_smoke.sh` 43/43 通过 |
+| 2026-12-18 | P4 完成：统一 `DnsProvider` 层（四家 + 旧版 DNSPod / GoDaddy 完整分页、签名、权限与限流识别、解析记录与 DNS-01 验证记录）、域名同步（首次/6 小时/立即）、多账号归属冲突判定、`dns_zones` 落库；迁移升至 v8；新增 9 项 DNS 单元测试，`ctest` 通过，`panel_smoke.sh` 43/43 通过；四家真实凭据联调待用户提供 |

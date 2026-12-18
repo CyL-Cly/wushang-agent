@@ -2,6 +2,9 @@
 #include "api.hpp"
 #include "core/audit.hpp"
 #include "core/crypto.hpp"
+#include "dns/credentials.hpp"
+#include "dns/provider.hpp"
+#include "dns/sync.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -19,89 +22,6 @@ namespace fs = std::filesystem;
 
 namespace panel {
 namespace {
-
-// ------------------------- crypto / encoding helpers -------------------------
-
-std::string hmacRaw(const EVP_MD *md, const std::string &key, const std::string &data) {
-  unsigned int len = 0;
-  unsigned char out[EVP_MAX_MD_SIZE];
-  HMAC(md, key.data(), int(key.size()), reinterpret_cast<const unsigned char *>(data.data()), data.size(), out, &len);
-  return std::string(reinterpret_cast<char *>(out), len);
-}
-
-std::string hexOf(const std::string &s) {
-  static const char *d = "0123456789abcdef";
-  std::string out;
-  out.reserve(s.size() * 2);
-  for (unsigned char c : s) {
-    out.push_back(d[c >> 4]);
-    out.push_back(d[c & 15]);
-  }
-  return out;
-}
-
-std::string utcStamp(const char *fmt) {
-  time_t t = time(nullptr);
-  struct tm tmv {};
-  gmtime_r(&t, &tmv);
-  char buf[64];
-  strftime(buf, sizeof buf, fmt, &tmv);
-  return buf;
-}
-
-// RFC3986 percent encoding (Aliyun signature style).
-std::string pctEncode(const std::string &s) {
-  std::string out;
-  char buf[8];
-  for (unsigned char c : s) {
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-      out.push_back(char(c));
-    } else {
-      snprintf(buf, sizeof buf, "%%%02X", c);
-      out += buf;
-    }
-  }
-  return out;
-}
-
-// ------------------------- http -------------------------
-
-struct HttpResult {
-  long code = 0;
-  std::string body, error;
-};
-
-size_t curlSink(char *p, size_t s, size_t n, void *u) {
-  auto *o = static_cast<std::string *>(u);
-  o->append(p, s * n);
-  return s * n;
-}
-
-HttpResult httpCall(const std::string &url, const std::vector<std::string> &headers, const std::string &post = "") {
-  HttpResult r;
-  CURL *c = curl_easy_init();
-  if (!c) {
-    r.error = "curl 初始化失败";
-    return r;
-  }
-  struct curl_slist *hl = nullptr;
-  for (auto &h : headers) hl = curl_slist_append(hl, h.c_str());
-  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-  if (hl) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hl);
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlSink);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, &r.body);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
-  curl_easy_setopt(c, CURLOPT_USERAGENT, "wushang-panel/1.0");
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-  if (!post.empty()) curl_easy_setopt(c, CURLOPT_POSTFIELDS, post.c_str());
-  CURLcode rc = curl_easy_perform(c);
-  if (rc != CURLE_OK) r.error = curl_easy_strerror(rc);
-  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.code);
-  if (hl) curl_slist_free_all(hl);
-  curl_easy_cleanup(c);
-  return r;
-}
 
 // ------------------------- provider catalog -------------------------
 
@@ -129,17 +49,19 @@ const std::vector<Provider> &providers() {
       {"aliyun", "阿里云 DNS", "dns_ali", true,
        {{"access_key_id", "AccessKey ID", "需具备 AliyunDNSFullAccess 权限", false, true},
         {"access_key_secret", "AccessKey Secret", "", true, true}}},
-      {"tencentcloud", "腾讯云 DNS（DNSPod API 3.0）", "dns_tencent", false,
+      {"tencentcloud", "腾讯云 DNS（DNSPod API 3.0）", "dns_tencent", true,
        {{"secret_id", "SecretId", "腾讯云访问密钥", false, true},
         {"secret_key", "SecretKey", "", true, true}}},
       {"godaddy", "GoDaddy", "dns_gd", true,
        {{"api_key", "API Key", "GoDaddy 开发者中心创建的 Key", false, true},
         {"api_secret", "API Secret", "", true, true}}},
-      {"huaweicloud", "华为云 DNS", "dns_huaweicloud", false,
-       {{"username", "用户名", "华为云账号用户名", false, true},
-        {"password", "密码", "", true, true},
-        {"domain_name", "账号名（Domain Name）", "华为云账号名", false, true},
-        {"region", "区域", "如 cn-north-4", false, true}}},
+      {"huaweicloud", "华为云 DNS", "dns_huaweicloud", true,
+       {{"access_key", "AccessKey（AK）", "用于自动查询域名与解析管理", false, false},
+        {"secret_key", "SecretAccessKey（SK）", "与 AK 配对使用", true, false},
+        {"username", "用户名", "acme.sh 插件使用，可留空", false, false},
+        {"password", "密码", "acme.sh 插件使用，可留空", true, false},
+        {"domain_name", "账号名（Domain Name）", "acme.sh 插件使用，可留空", false, false},
+        {"region", "区域", "如 cn-north-4", false, false}}},
       {"generic", "其他 acme.sh DNS 插件", "", false,
        {{"plugin", "插件名", "如 dns_linode、dns_aws、dns_azure、dns_gcloud、dns_ovh 等", false, true},
         {"env", "环境变量", "每行一条 KEY=VALUE，插件所需凭据", true, true}}},
@@ -189,6 +111,10 @@ std::map<std::string, std::string> envFor(const Provider &p, const Json &cred) {
     env["HUAWEICLOUD_Password"] = credOf(cred, "password");
     env["HUAWEICLOUD_DomainName"] = credOf(cred, "domain_name");
     env["HUAWEICLOUD_Region"] = credOf(cred, "region");
+    if (!credOf(cred, "access_key").empty()) {
+      env["HUAWEICLOUD_AccessKey"] = credOf(cred, "access_key");
+      env["HUAWEICLOUD_SecretKey"] = credOf(cred, "secret_key");
+    }
   } else if (p.type == "generic") {
     for (auto &line : util::splitLines(credOf(cred, "env"))) {
       std::string l = util::trim(line);
@@ -203,6 +129,14 @@ std::map<std::string, std::string> envFor(const Provider &p, const Json &cred) {
       for (char c : k)
         if (!(isalnum((unsigned char)c) || c == '_')) okKey = false;
       if (okKey) env[k] = v;
+    }
+  }
+  // Empty values would confuse the acme.sh plugins; drop them.
+  for (auto it = env.begin(); it != env.end();) {
+    if (it->second.empty()) {
+      it = env.erase(it);
+    } else {
+      ++it;
     }
   }
   return env;
@@ -220,159 +154,52 @@ std::string pluginFor(const Provider &p, const Json &cred) {
 
 // ------------------------- provider domain listing -------------------------
 
+// Lists every publicly hosted zone of an account through the unified provider
+// layer (full pagination, signature, rate limit and permission handling live in
+// src/panel/dns/provider.cpp).
 std::vector<Json> providerDomains(const Provider &p, const Json &cred, std::string &err) {
   std::vector<Json> out;
-  auto push = [&](const std::string &name, const std::string &status) {
-    std::string d = util::lower(util::trim(name));
-    if (d.empty()) return;
-    Json o = Json::object();
-    o["domain"] = d;
-    o["status"] = status.empty() ? "active" : status;
-    out.push_back(o);
-  };
   if (!p.canList) {
     err = "该服务商暂不支持自动查询域名，请在申请证书时手动填写域名";
     return out;
   }
-
-  if (p.type == "cloudflare") {
-    std::vector<std::string> headers = {"Content-Type: application/json"};
-    if (!credOf(cred, "api_token").empty()) {
-      headers.push_back("Authorization: Bearer " + credOf(cred, "api_token"));
-    } else if (!credOf(cred, "api_key").empty() && !credOf(cred, "email").empty()) {
-      headers.push_back("X-Auth-Email: " + credOf(cred, "email"));
-      headers.push_back("X-Auth-Key: " + credOf(cred, "api_key"));
-    } else {
-      err = "请填写 API Token，或同时填写邮箱与 Global API Key";
-      return out;
-    }
-    auto r = httpCall("https://api.cloudflare.com/client/v4/zones?per_page=100&status=active", headers);
-    if (!r.error.empty()) {
-      err = "请求失败：" + r.error;
-      return out;
-    }
-    Json j = Json::parseOr(r.body, Json::object());
-    if (!j.at("success").asBool()) {
-      std::string msg;
-      for (auto &e : j.at("errors").arr()) {
-        if (!msg.empty()) msg += "; ";
-        msg += e.at("message").str();
-      }
-      err = msg.empty() ? ("Cloudflare 返回错误（HTTP " + std::to_string(r.code) + "）") : msg;
-      return out;
-    }
-    for (auto &z : j.at("result").arr()) push(z.at("name").str(), z.at("status").str("active"));
+  auto provider = dns::makeProvider(p.type, cred);
+  if (!provider) {
+    err = "该服务商暂不支持自动查询域名";
     return out;
   }
-
-  if (p.type == "dnspod") {
-    if (credOf(cred, "login_token_id").empty() || credOf(cred, "login_token").empty()) {
-      err = "请填写 DNSPod 的 ID 与 Token";
-      return out;
-    }
-    std::string post = "login_token=" +
-                       util::urlEncode(credOf(cred, "login_token_id") + "," + credOf(cred, "login_token")) +
-                       "&format=json&lang=cn&offset=0&length=100";
-    auto r = httpCall("https://dnsapi.cn/Domain.List", {"Content-Type: application/x-www-form-urlencoded"}, post);
-    if (!r.error.empty()) {
-      err = "请求失败：" + r.error;
-      return out;
-    }
-    Json j = Json::parseOr(r.body, Json::object());
-    if (j.at("status").at("code").str() != "1") {
-      err = j.at("status").at("message").str("DNSPod 返回错误（HTTP " + std::to_string(r.code) + "）");
-      return out;
-    }
-    for (auto &d : j.at("domains").arr()) push(d.at("name").str(), d.at("status").str());
+  std::vector<dns::Zone> zones;
+  dns::Result res = provider->listZones(zones);
+  if (!res.ok) {
+    err = res.error;
     return out;
   }
-
-  if (p.type == "aliyun") {
-    std::string ak = credOf(cred, "access_key_id"), sk = credOf(cred, "access_key_secret");
-    if (ak.empty() || sk.empty()) {
-      err = "请填写 AccessKey ID 与 AccessKey Secret";
-      return out;
-    }
-    std::map<std::string, std::string> params = {
-        {"Action", "DescribeDomains"},        {"Version", "2015-01-09"},        {"AccessKeyId", ak},
-        {"Format", "JSON"},                   {"SignatureMethod", "HMAC-SHA1"}, {"SignatureVersion", "1.0"},
-        {"SignatureNonce", util::randomHex(16)}, {"Timestamp", utcStamp("%Y-%m-%dT%H:%M:%SZ")},
-        {"PageSize", "100"},                  {"PageNumber", "1"}};
-    std::string canonical;
-    for (auto &[k, v] : params) {
-      if (!canonical.empty()) canonical += "&";
-      canonical += pctEncode(k) + "=" + pctEncode(v);
-    }
-    std::string toSign = "GET&" + pctEncode("/") + "&" + pctEncode(canonical);
-    std::string sig = util::base64(hmacRaw(EVP_sha1(), sk + "&", toSign));
-    std::string url = "https://alidns.aliyuncs.com/?" + canonical + "&Signature=" + pctEncode(sig);
-    auto r = httpCall(url, {"Accept: application/json"});
-    if (!r.error.empty()) {
-      err = "请求失败：" + r.error;
-      return out;
-    }
-    Json j = Json::parseOr(r.body, Json::object());
-    if (j.contains("Code") && !j.at("Code").str().empty()) {
-      err = j.at("Message").str(j.at("Code").str());
-      return out;
-    }
-    for (auto &d : j.at("Domains").at("Domain").arr()) push(d.at("DomainName").str(), d.at("Status").str("ENABLE"));
-    return out;
+  for (auto &z : zones) {
+    Json o = Json::object();
+    o["domain"] = z.domain;
+    o["status"] = z.status.empty() ? "active" : z.status;
+    o["zone_id"] = z.zoneId;
+    o["record_count"] = z.recordCount;
+    Json ns = Json::array();
+    for (auto &n : z.nameServers) ns.push(n);
+    o["name_servers"] = ns;
+    out.push_back(o);
   }
-
-  if (p.type == "godaddy") {
-    std::string key = credOf(cred, "api_key"), secret = credOf(cred, "api_secret");
-    if (key.empty() || secret.empty()) {
-      err = "请填写 GoDaddy 的 API Key 与 API Secret";
-      return out;
-    }
-    auto r = httpCall("https://api.godaddy.com/v1/domains?limit=500&statuses=ACTIVE",
-                      {"Authorization: sso-key " + key + ":" + secret, "Accept: application/json"});
-    if (!r.error.empty()) {
-      err = "请求失败：" + r.error;
-      return out;
-    }
-    Json j = Json::parseOr(r.body, Json());
-    if (!j.isArray()) {
-      err = "GoDaddy 返回错误（HTTP " + std::to_string(r.code) + "）：" + r.body.substr(0, 300);
-      return out;
-    }
-    for (auto &d : j.arr()) push(d.at("domain").str(), d.at("status").str("ACTIVE"));
-    return out;
-  }
-
-  err = "该服务商暂不支持自动查询域名";
   return out;
 }
 
 // ------------------------- accounts -------------------------
 
 // Credentials are sealed with the panel master key (AES-256-GCM) and bound to
-// the account id, so a copied row cannot be decrypted under another account.
-std::string credAad(const std::string &id) { return "dns_account:" + id; }
-
-// Reads the credentials of a row, transparently migrating legacy plaintext.
-Json accountCred(const Db::Row &r) {
-  std::string id = r.get("id");
-  std::string enc = r.get("credentials_enc");
-  std::string plain;
-  if (!enc.empty() && crypto::unseal(enc, plain, credAad(id))) return Json::parseOr(plain, Json::object());
-  std::string legacy = r.get("credentials");
-  if (legacy.empty()) return Json::object();
-  std::string blob;
-  if (crypto::seal(legacy, blob, credAad(id))) {
-    try {
-      db().insert("UPDATE dns_accounts SET credentials_enc=?,credentials='' WHERE id=?", {blob, id});
-    } catch (...) {
-    }
-  }
-  return Json::parseOr(legacy, Json::object());
-}
+// the account id; see src/panel/dns/credentials.cpp.
+Json accountCred(const Db::Row &r) { return dns::loadCredentials(r); }
 
 void storeCred(const std::string &id, const Json &cred) {
-  std::string blob;
-  if (!crypto::seal(cred.dump(), blob, credAad(id))) fail("凭据加密失败：主密钥不可用", 500);
-  db().insert("UPDATE dns_accounts SET credentials_enc=?,credentials='' WHERE id=?", {blob, id});
+  try {
+    dns::storeCredentials(id, cred);
+  } catch (const std::exception &e) {
+    fail(e.what(), 500);
+  }
 }
 
 Json accountJson(const Db::Row &r) {
@@ -405,6 +232,32 @@ Db::Row loadAccount(const std::string &id) {
   auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {id});
   if (rows.empty()) fail("DNS 账号不存在", 404);
   return rows[0];
+}
+
+// Background sync of one account; the task kind is registered in
+// src/panel/dns/sync.cpp so a restart can resume it.
+std::shared_ptr<Task> startSyncTask(const std::string &accountId, const std::string &user) {
+  Json payload = Json::object();
+  payload["account_id"] = accountId;
+  TaskOptions opt;
+  opt.lockKey = "dns-sync:" + accountId;
+  opt.payload = payload.dump();
+  opt.resumable = true;
+  opt.user = user;
+  return startTask(
+      "同步域名（账号 " + accountId + "）", "dns-sync",
+      [accountId](Task &t) {
+        dns::SyncSummary summary;
+        std::string err;
+        t.append("同步账号 " + accountId + " 的托管域名…");
+        if (!dns::syncAccount(accountId, summary, err)) {
+          t.append("同步失败：" + err);
+          return 1;
+        }
+        t.append(summary.message);
+        return 0;
+      },
+      opt);
 }
 
 Response dnsProviders(Request &req) {
@@ -461,10 +314,18 @@ Response dnsAccountAdd(Request &req) {
     check(!pluginFor(*p, clean).empty(), "插件名无效（仅允许字母、数字、下划线与连字符）");
     check(!envFor(*p, clean).empty(), "请至少填写一条环境变量（KEY=VALUE）");
   }
+  if (type == "huaweicloud") {
+    bool ak = !credOf(clean, "access_key").empty() && !credOf(clean, "secret_key").empty();
+    bool user = !credOf(clean, "username").empty() && !credOf(clean, "password").empty();
+    check(ak || user, "请填写华为云 AK/SK（推荐），或用户名与密码");
+  }
   std::string remark = util::trim(body.at("remark").str());
   int64_t id = db().insert("INSERT INTO dns_accounts(name,type,credentials,remark,created) VALUES(?,?,?,?,?)",
                            {name, type, "", remark, std::to_string(util::nowSec())});
   storeCred(std::to_string(id), clean);
+  auditLog("dns.account.add", "dns_account:" + std::to_string(id), "ok", name, &req);
+  // First sync right after the account is stored.
+  startSyncTask(std::to_string(id), req.user);
   return Response::ok(accountJson(loadAccount(std::to_string(id))));
 }
 
@@ -496,7 +357,68 @@ Response dnsAccountUpdate(Request &req) {
   db().insert("UPDATE dns_accounts SET name=?,remark=? WHERE id=?", {name, remark, id});
   storeCred(id, merged);
   auditLog("dns.account.update", "dns_account:" + id, "ok", "轮换凭据", &req);
+  // Rotated credentials may reach different zones: re-sync in the background.
+  startSyncTask(id, req.user);
   return Response::ok(accountJson(loadAccount(id)));
+}
+
+Response dnsAccountSync(Request &req) {
+  std::string id = req.param("id");
+  loadAccount(id);
+  auto task = startSyncTask(id, req.user);
+  check(task != nullptr, "该账号的同步任务正在执行");
+  return Response::ok(taskToJson(*task));
+}
+
+Response dnsZones(Request &req) {
+  std::string accountId = req.queryParam("account_id");
+  std::string sql = "SELECT z.*, a.name AS account_name FROM dns_zones z LEFT JOIN dns_accounts a ON a.id=z.account_id";
+  std::vector<std::string> params;
+  if (!accountId.empty()) {
+    sql += " WHERE z.account_id=?";
+    params.push_back(accountId);
+  }
+  sql += " ORDER BY z.domain, z.account_id";
+  Json arr = Json::array();
+  for (auto &r : db().query(sql, params)) {
+    Json o = Json::object();
+    o["id"] = r.getInt("id");
+    o["account_id"] = r.getInt("account_id");
+    o["account_name"] = r.get("account_name");
+    o["domain"] = r.get("domain");
+    o["zone_id"] = r.get("zone_id");
+    o["provider"] = r.get("provider");
+    o["status"] = r.get("status");
+    o["authoritative"] = r.getInt("authoritative") == 1;
+    o["auto_issue"] = r.getInt("auto_issue") == 1;
+    o["lost"] = r.getInt("lost") == 1;
+    o["synced_at"] = r.getInt("synced_at");
+    o["record_count"] = r.getInt("record_count");
+    Json ns = Json::array();
+    for (auto &n : util::split(r.get("name_servers"), ','))
+      if (!n.empty()) ns.push(n);
+    o["name_servers"] = ns;
+    auto cert = db().query("SELECT status,expires FROM dns_certs WHERE domain=?", {r.get("domain")});
+    o["cert_status"] = cert.empty() ? "" : cert[0].get("status");
+    o["cert_expires"] = cert.empty() ? 0 : cert[0].getInt("expires");
+    arr.push(o);
+  }
+  return Response::ok(arr);
+}
+
+Response dnsZoneUpdate(Request &req) {
+  std::string id = req.param("id");
+  auto rows = db().query("SELECT * FROM dns_zones WHERE id=?", {id});
+  check(!rows.empty(), "域名不存在", 404);
+  auto body = req.json();
+  if (body.contains("auto_issue")) {
+    db().insert("UPDATE dns_zones SET auto_issue=? WHERE id=?", {body.at("auto_issue").asBool() ? "1" : "0", id});
+    auditLog("dns.zone.update", "dns_zone:" + id, "ok",
+             std::string("自动签发 ") + (body.at("auto_issue").asBool() ? "开启" : "关闭"), &req);
+  }
+  Json o = Json::object();
+  o["ok"] = true;
+  return Response::ok(o);
 }
 
 Response dnsAccountDel(Request &req) {
@@ -506,6 +428,7 @@ Response dnsAccountDel(Request &req) {
   int64_t n = certs.empty() ? 0 : certs[0].getInt("n");
   bool force = req.queryParam("force") == "1";
   check(n == 0 || force, "该账号下仍有 " + std::to_string(n) + " 张证书，请先删除或迁移后再移除账号");
+  db().insert("DELETE FROM dns_zones WHERE account_id=?", {id});
   db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
   auditLog("dns.account.delete", "dns_account:" + id, "ok", "", &req);
   return Response::ok();
@@ -990,14 +913,19 @@ void registerDnsTaskKinds() {
 
 void registerDnsRoutes() {
   registerDnsTaskKinds();
+  dns::registerSyncTaskKind();
+  dns::startSyncScheduler();
   auto &r = router();
   r.add("GET", "/api/dns/providers", dnsProviders);
   r.add("GET", "/api/dns/accounts", dnsAccounts);
   r.add("POST", "/api/dns/accounts", dnsAccountAdd);
   r.add("POST", "/api/dns/accounts/test", dnsAccountTest);
   r.add("POST", "/api/dns/accounts/:id", dnsAccountUpdate);
+  r.add("POST", "/api/dns/accounts/:id/sync", dnsAccountSync);
   r.add("DELETE", "/api/dns/accounts/:id", dnsAccountDel);
   r.add("GET", "/api/dns/domains", dnsDomains);
+  r.add("GET", "/api/dns/zones", dnsZones);
+  r.add("POST", "/api/dns/zones/:id", dnsZoneUpdate);
   r.add("GET", "/api/dns/certs", dnsCerts);
   r.add("POST", "/api/dns/certs/issue", dnsCertsIssue);
   r.add("POST", "/api/dns/certs/renew", dnsCertsRenew);
