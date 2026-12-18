@@ -1,5 +1,6 @@
 #include "sites/settings.hpp"
 #include <cctype>
+#include <set>
 
 namespace panel::sites {
 
@@ -112,7 +113,110 @@ bool validSpeed(const std::string &s) {
   return unit == "k" || unit == "m" || unit == "g";
 }
 
+void checkRealm(const std::string &realm) {
+  check(realm.size() <= 64, "Basic Auth 提示信息过长");
+  for (unsigned char c : realm)
+    if (c < 0x20 || c == 0x7f || c == '"' || c == '\'' || c == ';' || c == '{' || c == '}' || c == '\\' || c == '$')
+      fail("Basic Auth 提示信息包含非法字符");
+}
+
+Json normalizeBasicAuthUsers(const Json &v) {
+  check(v.isArray(), "Basic Auth 用户必须是数组");
+  check(v.size() <= 50, "Basic Auth 用户数量过多");
+  Json arr = Json::array();
+  std::set<std::string> seen;
+  for (auto &item : v.arr()) {
+    check(item.isObject(), "Basic Auth 用户必须是对象");
+    std::string user = util::trim(item.at("user").str());
+    check(!user.empty() && user.size() <= 64, "Basic Auth 用户名无效");
+    for (unsigned char c : user)
+      if (!(isalnum(c) || c == '.' || c == '_' || c == '-' || c == '@')) fail("Basic Auth 用户名包含非法字符");
+    check(seen.insert(user).second, "Basic Auth 用户名重复：" + user);
+    // A plaintext password is hashed immediately and never stored; an existing
+    // hash is accepted as is so htpasswd files can be imported.
+    std::string hash;
+    if (item.contains("password") && !item.at("password").isNull()) {
+      std::string pw = item.at("password").str();
+      check(!pw.empty() && pw.size() <= 128, "Basic Auth 密码长度无效");
+      hash = hashBasicAuthPassword(pw);
+    } else if (item.contains("hash")) {
+      hash = util::trim(item.at("hash").str());
+      check(validHtpasswdHash(hash), "Basic Auth 密码哈希格式无效");
+    } else {
+      fail("Basic Auth 用户 " + user + " 缺少密码");
+    }
+    Json o = Json::object();
+    o["user"] = user;
+    o["hash"] = hash;
+    arr.push(o);
+  }
+  return arr;
+}
+
+// Keeps the stored hash of users that are sent back without a secret (the API
+// never returns hashes, so a read-modify-write round trip must not wipe them).
+Json mergeBasicAuth(const Json &base, const Json &patch) {  Json out = patch;
+  const Json &baseUsers = base.isObject() ? base.at("users") : Json();
+  if (!patch.contains("users")) {
+    if (baseUsers.isArray()) out["users"] = baseUsers;
+    return out;
+  }
+  const Json &incoming = patch.at("users");
+  check(incoming.isArray(), "Basic Auth 用户必须是数组");
+  Json arr = Json::array();
+  for (auto &item : incoming.arr()) {
+    Json o = item;
+    bool hasSecret = (item.contains("password") && !item.at("password").isNull()) || item.contains("hash");
+    if (!hasSecret) {
+      std::string user = util::trim(item.at("user").str());
+      std::string hash;
+      if (baseUsers.isArray())
+        for (auto &u : baseUsers.arr())
+          if (u.at("user").str() == user) hash = u.at("hash").str();
+      // No stored credential to keep: the password itself is required.
+      if (hash.empty())
+        fail(baseUsers.isArray() && baseUsers.size() > 0
+                 ? "Basic Auth 用户 " + user + " 不存在，请填写密码"
+                 : "Basic Auth 用户 " + user + " 缺少密码");
+      o["hash"] = hash;
+    }
+    arr.push(o);
+  }
+  out["users"] = arr;
+  return out;
+}
+
 } // namespace
+
+std::string hashBasicAuthPassword(const std::string &password) {
+  return "{SHA}" + util::base64(util::sha1Raw(password));
+}
+
+bool validHtpasswdHash(const std::string &hash) {
+  if (hash.empty() || hash.size() > 128) return false;
+  if (util::startsWith(hash, "{SHA}")) {
+    std::string b = hash.substr(5);
+    if (b.size() < 20 || b.size() > 64) return false;
+    for (unsigned char c : b)
+      if (!(isalnum(c) || c == '+' || c == '/' || c == '=')) return false;
+    return true;
+  }
+  // Every other form is a bare crypt / Apache style hash: ':' separates user
+  // and hash in the htpasswd file, quotes and braces would break out of the
+  // generated nginx directive.
+  for (unsigned char c : hash)
+    if (c <= 0x20 || c == 0x7f || c == ':' || c == '"' || c == '\'' || c == ';' || c == '{' || c == '}' || c == '\\')
+      return false;
+  if (hash[0] == '$') { // $apr1$ / $1$ / $2y$ / $5$ / $6$
+    for (unsigned char c : hash)
+      if (!(isalnum(c) || c == '.' || c == '/' || c == '$')) return false;
+    return hash.size() >= 12;
+  }
+  if (hash.size() != 13) return false; // classic crypt(3)
+  for (unsigned char c : hash)
+    if (!(isalnum(c) || c == '.' || c == '/')) return false;
+  return true;
+}
 
 Json defaultSettings() {
   Json s = Json::object();
@@ -170,6 +274,14 @@ Json defaultSettings() {
   http3["enabled"] = false;
   http3["port"] = 443;
   s["http3"] = http3;
+
+  // Basic Auth: only htpasswd hashes are ever stored (see hashBasicAuthPassword).
+  Json auth = Json::object();
+  auth["enabled"] = false;
+  auth["realm"] = "Restricted";
+  auth["users"] = Json::array();
+  s["basic_auth"] = auth;
+
   s["access_log"] = true;
   s["error_log"] = true;
   s["expire_action"] = "stop";
@@ -366,6 +478,21 @@ Json normalizeSettings(const Json &in, bool strict) {
         h["port"] = v.at("port").asInt();
       }
       out["http3"] = h;
+    } else if (k == "basic_auth") {
+      check(v.isObject(), "Basic Auth 设置必须是对象");
+      Json b = out["basic_auth"];
+      if (v.contains("enabled")) {
+        checkBool(v.at("enabled"), "Basic Auth 开关");
+        b["enabled"] = v.at("enabled").asBool();
+      }
+      if (v.contains("realm")) {
+        check(v.at("realm").isString() || v.at("realm").isNull(), "Basic Auth 提示信息必须是字符串");
+        std::string realm = util::trim(v.at("realm").str());
+        checkRealm(realm);
+        b["realm"] = realm;
+      }
+      if (v.contains("users")) b["users"] = normalizeBasicAuthUsers(v.at("users"));
+      out["basic_auth"] = b;
     } else if (k == "access_log") {
       checkBool(v, "访问日志开关");
       out["access_log"] = v.asBool();
@@ -386,8 +513,37 @@ Json normalizeSettings(const Json &in, bool strict) {
 Json mergeSettings(const Json &base, const Json &patch) {
   check(patch.isObject(), "站点设置必须是对象");
   Json merged = base.isObject() ? base : defaultSettings();
-  for (const auto &[k, v] : patch.obj()) merged[k] = v;
+  // Nested option objects are merged key by key: patching only `gzip.level`
+  // must not silently reset `gzip.enabled` to its default.
+  static const std::set<std::string> nested = {"static_cache", "gzip",    "brotli",  "hotlink",
+                                              "ip_rules",     "rate_limit", "bandwidth_limit", "http3"};
+  for (const auto &[k, v] : patch.obj()) {
+    if (k == "basic_auth" && v.isObject())
+      merged[k] = mergeBasicAuth(merged.at("basic_auth"), v);
+    else if (nested.count(k) && v.isObject() && merged.at(k).isObject()) {
+      Json m = merged.at(k);
+      for (const auto &[nk, nv] : v.obj()) m[nk] = nv;
+      merged[k] = m;
+    } else
+      merged[k] = v;
+  }
   return normalizeSettings(merged, true);
+}
+
+Json publicSettings(const Json &settings) {
+  Json out = settings;
+  if (!out.isObject() || !out.contains("basic_auth")) return out;
+  Json b = out.at("basic_auth");
+  Json users = Json::array();
+  for (auto &u : b.at("users").arr()) {
+    Json o = Json::object();
+    o["user"] = u.at("user");
+    o["set"] = !u.at("hash").str().empty();
+    users.push(o);
+  }
+  b["users"] = users;
+  out["basic_auth"] = b;
+  return out;
 }
 
 } // namespace panel::sites

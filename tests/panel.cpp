@@ -1719,6 +1719,15 @@ TEST(PanelSites, SettingsDefaultsValidationAndMerge) {
   auto lenient = normalizeSettings(Json::parse(R"({"future_key":true,"gzip":{"enabled":true}})"), false);
   EXPECT_FALSE(lenient.contains("future_key"));
   EXPECT_TRUE(lenient.at("gzip").at("enabled").asBool());
+
+  // Nested patches merge into the stored object instead of replacing it, so
+  // changing one key never resets its siblings to the defaults.
+  auto enabled = mergeSettings(def, Json::parse(R"({"gzip":{"enabled":true,"level":7},"ip_rules":{"deny":["1.2.3.4"]}})"));
+  auto patched = mergeSettings(enabled, Json::parse(R"({"gzip":{"level":8},"ip_rules":{"allow":["10.0.0.0/8"]}})"));
+  EXPECT_TRUE(patched.at("gzip").at("enabled").asBool());
+  EXPECT_EQ(patched.at("gzip").at("level").asInt(), 8);
+  EXPECT_EQ(patched.at("ip_rules").at("deny").size(), 1u);
+  EXPECT_EQ(patched.at("ip_rules").at("allow").size(), 1u);
 }
 
 TEST(PanelSites, ProxyRulesAndLegacyRewrite) {
@@ -1969,4 +1978,359 @@ TEST(PanelSites, RenderKeepsLegacyOutputAndSupportsNewRules) {
   evil.target = "/x;include /etc/passwd";
   bad.proxyRules = {evil};
   EXPECT_THROW(renderConf(bad, nginx), ApiError);
+}
+
+// ------------------------- P7b step 2: site settings rendering -------------------------
+
+namespace {
+
+using namespace panel::sites;
+
+// Every switch the renderer knows about, turned on in one document.
+Json fullSettings() {
+  return mergeSettings(defaultSettings(), Json::parse(R"({
+    "index_files": ["home.html"],
+    "run_dir": "public",
+    "dir_listing": true,
+    "deny_paths": ["/private", "/backup"],
+    "error_pages": [{"code": 404, "path": "/404.html"}],
+    "static_cache": {"enabled": true, "expires": "30d"},
+    "gzip": {"enabled": true, "level": 6, "min_length": 2048},
+    "brotli": {"enabled": true, "level": 4},
+    "redirects": [{"from": "/old", "to": "/new", "code": 302},
+                  {"from": "/away", "to": "https://example.org/", "code": 301}],
+    "pseudo_static": [{"pattern": "^/article/(.*)$", "replacement": "/index.php?id=$1"}],
+    "hotlink": {"enabled": true, "extensions": ["jpg", "png"], "allow": ["cdn.example.com"], "allow_empty": false},
+    "ip_rules": {"allow": ["10.0.0.0/8"], "deny": ["1.2.3.4"]},
+    "rate_limit": {"enabled": true, "rate": 25, "burst": 50},
+    "bandwidth_limit": {"enabled": true, "speed": "512k"},
+    "response_headers": [{"k": "X-Frame-Options", "v": "SAMEORIGIN"}],
+    "http2": true,
+    "http3": {"enabled": true, "port": 443},
+    "basic_auth": {"enabled": true, "realm": "Members", "users": [{"user": "alice", "password": "s3cret"}]},
+    "access_log": false,
+    "error_log": false
+  })"));
+}
+
+std::string renderRoot() {
+  static std::string root = "/tmp/wushang-render-" + std::to_string(::getpid());
+  util::mkdirp(root + "/public");
+  util::writeFileAtomic(root + "/public/404.html", "not found\n", 0644);
+  return root;
+}
+
+Site fullSite() {
+  Site s;
+  s.id = 42;
+  s.name = "full-unit";
+  s.type = "static";
+  s.root = renderRoot();
+  s.domains = Json::parse(R"(["full.example.com","full.example.com:8080"])");
+  s.enabled = 1;
+  s.defaultSite = 1;
+  s.ssl = 1;
+  s.forceHttps = 1;
+  s.settings = fullSettings();
+  return s;
+}
+
+} // namespace
+
+TEST(PanelSites, BasicAuthStoresOnlyHashes) {
+  using namespace panel::sites;
+  // Well known htpasswd vector: {SHA} + base64(sha1("password")).
+  EXPECT_EQ(hashBasicAuthPassword("password"), "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=");
+  EXPECT_EQ(hashBasicAuthPassword("s3cret"), "{SHA}" + util::base64(util::sha1Raw("s3cret")));
+
+  auto st = normalizeSettings(Json::parse(
+      R"({"basic_auth":{"enabled":true,"realm":"Members Only","users":[{"user":"alice","password":"s3cret"}]}})"));
+  EXPECT_TRUE(st.at("basic_auth").at("enabled").asBool());
+  EXPECT_EQ(st.at("basic_auth").at("realm").str(), "Members Only");
+  const Json &users = st.at("basic_auth").at("users");
+  ASSERT_EQ(users.size(), 1u);
+  EXPECT_EQ(users.arr()[0].at("user").str(), "alice");
+  EXPECT_EQ(users.arr()[0].at("hash").str(), hashBasicAuthPassword("s3cret"));
+  EXPECT_FALSE(users.arr()[0].contains("password"));
+  // The plaintext password must not survive anywhere in the stored document.
+  EXPECT_EQ(st.dump().find("s3cret"), std::string::npos);
+
+  // API responses expose the user list without the credential.
+  auto pub = publicSettings(st);
+  EXPECT_FALSE(pub.at("basic_auth").at("users").arr()[0].contains("hash"));
+  EXPECT_TRUE(pub.at("basic_auth").at("users").arr()[0].at("set").asBool());
+  EXPECT_EQ(pub.dump().find("{SHA}"), std::string::npos);
+
+  // A read-modify-write round trip (no secret sent back) keeps the stored hash.
+  auto merged = mergeSettings(st, Json::parse(R"({"basic_auth":{"users":[{"user":"alice"}]}})"));
+  EXPECT_EQ(merged.at("basic_auth").at("users").arr()[0].at("hash").str(), hashBasicAuthPassword("s3cret"));
+  // An explicit password rotates the hash.
+  auto rotated = mergeSettings(st, Json::parse(R"({"basic_auth":{"users":[{"user":"alice","password":"other"}]}})"));
+  EXPECT_EQ(rotated.at("basic_auth").at("users").arr()[0].at("hash").str(), hashBasicAuthPassword("other"));
+  // Removing the user from the list drops it.
+  auto emptied = mergeSettings(st, Json::parse(R"({"basic_auth":{"users":[]}})"));
+  EXPECT_EQ(emptied.at("basic_auth").at("users").size(), 0u);
+
+  // Imported htpasswd hashes are accepted, everything else is refused.
+  EXPECT_TRUE(validHtpasswdHash("{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="));
+  EXPECT_TRUE(validHtpasswdHash("$apr1$SALT$abcdefghijklmnopqrstuv"));
+  EXPECT_TRUE(validHtpasswdHash("abcdefghijklm"));
+  EXPECT_FALSE(validHtpasswdHash("plaintext"));
+  EXPECT_FALSE(validHtpasswdHash("{SHA}short"));
+  EXPECT_FALSE(validHtpasswdHash("has:colon"));
+  EXPECT_FALSE(validHtpasswdHash(""));
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"basic_auth":{"users":[{"user":"bob"}]}})")), ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"basic_auth":{"users":[{"user":"bob","hash":"plain text"}]}})")),
+               ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"basic_auth":{"users":[{"user":"bob","hash":"{SHA}abc"}]}})")),
+               ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"basic_auth":{"users":[{"user":"a:b","password":"x"}]}})")),
+               ApiError);
+  EXPECT_THROW(
+      normalizeSettings(Json::parse(R"({"basic_auth":{"users":[{"user":"a","password":"x"},{"user":"a","password":"y"}]}})")),
+      ApiError);
+  EXPECT_THROW(normalizeSettings(Json::parse(R"({"basic_auth":{"realm":"bad\"realm"}})")), ApiError);
+
+  // The htpasswd file only ever contains user:hash lines.
+  Site s;
+  s.name = "auth-unit";
+  s.settings = st;
+  auto body = htpasswdContent(s);
+  EXPECT_NE(body.find("alice:" + hashBasicAuthPassword("s3cret") + "\n"), std::string::npos);
+  EXPECT_EQ(body.find("s3cret"), std::string::npos);
+  EXPECT_TRUE(basicAuthEnabled(s));
+  s.settings = defaultSettings();
+  EXPECT_FALSE(basicAuthEnabled(s));
+}
+
+TEST(PanelSites, RenderCoversEverySetting) {
+  using namespace panel::sites;
+  WebCaps caps;
+  caps.brotli = true;
+  caps.http3 = true;
+  auto ws = makeWebServer("nginx");
+  auto s = fullSite();
+  auto conf = renderConf(s, ws, caps);
+
+  // default site
+  EXPECT_NE(conf.find("listen 80 default_server;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 8080 default_server;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 443 ssl default_server;"), std::string::npos);
+  // run directory + default index files
+  EXPECT_NE(conf.find("root " + renderRoot() + "/public;"), std::string::npos);
+  EXPECT_NE(conf.find("index home.html;"), std::string::npos);
+  // directory listing
+  EXPECT_NE(conf.find("autoindex on;"), std::string::npos);
+  // denied paths
+  EXPECT_NE(conf.find("location ^~ /private {"), std::string::npos);
+  EXPECT_NE(conf.find("location ^~ /backup {"), std::string::npos);
+  // custom error page (the file exists under the document root)
+  EXPECT_NE(conf.find("error_page 404 /404.html;"), std::string::npos);
+  // static cache
+  EXPECT_NE(conf.find("expires 30d;"), std::string::npos);
+  // gzip / brotli
+  EXPECT_NE(conf.find("gzip on;"), std::string::npos);
+  EXPECT_NE(conf.find("gzip_comp_level 6;"), std::string::npos);
+  EXPECT_NE(conf.find("gzip_min_length 2048;"), std::string::npos);
+  EXPECT_NE(conf.find("brotli on;"), std::string::npos);
+  EXPECT_NE(conf.find("brotli_comp_level 4;"), std::string::npos);
+  // redirects
+  EXPECT_NE(conf.find("location = /old {"), std::string::npos);
+  EXPECT_NE(conf.find("return 302 /new;"), std::string::npos);
+  EXPECT_NE(conf.find("return 301 https://example.org/;"), std::string::npos);
+  // pseudo static
+  EXPECT_NE(conf.find("rewrite ^/article/(.*)$ /index.php?id=$1 last;"), std::string::npos);
+  // hotlink protection (allow_empty=false drops `none blocked`)
+  EXPECT_NE(conf.find("valid_referers server_names cdn.example.com;"), std::string::npos);
+  EXPECT_NE(conf.find("if ($invalid_referer) {"), std::string::npos);
+  EXPECT_EQ(conf.find("valid_referers none blocked"), std::string::npos);
+  // IP rules: allow list closes the site for everybody else
+  EXPECT_NE(conf.find("allow 10.0.0.0/8;"), std::string::npos);
+  EXPECT_NE(conf.find("deny 1.2.3.4;"), std::string::npos);
+  EXPECT_NE(conf.find("deny all;"), std::string::npos);
+  // rate limit (http level zone + server level rule)
+  EXPECT_NE(conf.find("limit_req_zone $binary_remote_addr zone=wushang_s42_rate:10m rate=25r/s;"),
+            std::string::npos);
+  EXPECT_NE(conf.find("limit_req zone=wushang_s42_rate burst=50 nodelay;"), std::string::npos);
+  // bandwidth limit
+  EXPECT_NE(conf.find("limit_rate 512k;"), std::string::npos);
+  // response headers
+  EXPECT_NE(conf.find("add_header X-Frame-Options \"SAMEORIGIN\" always;"), std::string::npos);
+  // http2 / http3
+  EXPECT_NE(conf.find("http2 on;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 443 quic;"), std::string::npos);
+  EXPECT_NE(conf.find("http3 on;"), std::string::npos);
+  EXPECT_NE(conf.find("add_header Alt-Svc 'h3=\":443\"; ma=86400' always;"), std::string::npos);
+  // basic auth points at the hashed password file
+  EXPECT_NE(conf.find("auth_basic \"Members\";"), std::string::npos);
+  EXPECT_NE(conf.find("auth_basic_user_file " + htpasswdFile(ws, "full-unit") + ";"), std::string::npos);
+  // logs switched off
+  EXPECT_NE(conf.find("access_log off;"), std::string::npos);
+  EXPECT_NE(conf.find("error_log /dev/null crit;"), std::string::npos);
+  // forced https redirect block is still there
+  EXPECT_NE(conf.find("return 301 https://$host$request_uri;"), std::string::npos);
+
+  // Hotlink and cache live in separate regex locations: nginx only evaluates
+  // the first matching one, so the extensions are split into disjoint blocks and
+  // hotlink-protected images keep their cache headers.
+  auto hotBlock = conf.find("location ~* \\.(jpg|png)$");
+  ASSERT_NE(hotBlock, std::string::npos);
+  auto hotEnd = conf.find("    }\n", hotBlock);
+  ASSERT_NE(hotEnd, std::string::npos);
+  std::string hot = conf.substr(hotBlock, hotEnd - hotBlock);
+  EXPECT_NE(hot.find("valid_referers"), std::string::npos);
+  EXPECT_NE(hot.find("expires 30d;"), std::string::npos);
+  auto cacheBlock = conf.find("location ~* \\.(js|css");
+  ASSERT_NE(cacheBlock, std::string::npos);
+  auto cacheEnd = conf.find("    }\n", cacheBlock);
+  ASSERT_NE(cacheEnd, std::string::npos);
+  std::string cached = conf.substr(cacheBlock, cacheEnd - cacheBlock);
+  EXPECT_NE(cached.find("expires 30d;"), std::string::npos);
+  EXPECT_EQ(cached.find("valid_referers"), std::string::npos);
+  EXPECT_EQ(cached.find("jpg"), std::string::npos);
+  EXPECT_EQ(cached.find("png"), std::string::npos);
+  // A hotlink extension that is not cacheable gets a hotlink-only block, and a
+  // partial nested patch must not reset the sibling keys.
+  auto mixed = fullSite();
+  mixed.settings = mergeSettings(mixed.settings, Json::parse(R"({"hotlink":{"extensions":["jpg","php"]}})"));
+  EXPECT_TRUE(mixed.settings.at("hotlink").at("enabled").asBool());
+  EXPECT_EQ(mixed.settings.at("hotlink").at("allow").size(), 1u);
+  EXPECT_FALSE(mixed.settings.at("hotlink").at("allow_empty").asBool());
+  auto c4 = renderConf(mixed, makeWebServer("nginx"), caps);
+  auto phpBlock = c4.find("location ~* \\.(php)$");
+  ASSERT_NE(phpBlock, std::string::npos);
+  std::string php = c4.substr(phpBlock, c4.find("    }\n", phpBlock) - phpBlock);
+  EXPECT_NE(php.find("valid_referers"), std::string::npos);
+  EXPECT_EQ(php.find("expires"), std::string::npos);
+
+  // An error page whose file is missing is reported instead of looping.
+  auto missing = fullSite();
+  missing.settings = mergeSettings(missing.settings, Json::parse(R"({"error_pages":[{"code":500,"path":"/nope.html"}]})"));
+  auto c2 = renderConf(missing, ws, caps);
+  EXPECT_NE(c2.find("# skipped: error_page 500"), std::string::npos);
+  EXPECT_EQ(c2.find("error_page 500 /nope.html;"), std::string::npos);
+
+  // Junk that slipped into a stored document never reaches the config file.
+  auto junk = fullSite();
+  junk.settings["deny_paths"] = Json::parse(R"(["/ok","/bad;include /etc/passwd"])");
+  junk.settings["bandwidth_limit"]["speed"] = "fast;rm -rf /";
+  auto c3 = renderConf(junk, ws, caps);
+  EXPECT_EQ(c3.find("/bad"), std::string::npos);
+  EXPECT_EQ(c3.find("limit_rate fast"), std::string::npos);
+  EXPECT_NE(c3.find("# skipped: bandwidth_limit"), std::string::npos);
+}
+
+TEST(PanelSites, RenderSkipsUnsupportedDirectives) {
+  using namespace panel::sites;
+  WebCaps off;
+  off.gzip = false;
+  off.brotli = false;
+  off.http2Directive = false;
+  off.http3 = false;
+  off.authBasic = false;
+  off.access = false;
+  off.referer = false;
+  off.limitReq = false;
+  auto s = fullSite();
+  auto conf = renderConf(s, makeWebServer("nginx"), off);
+
+  EXPECT_EQ(conf.find("gzip on;"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: gzip"), std::string::npos);
+  EXPECT_EQ(conf.find("brotli on;"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: brotli"), std::string::npos);
+  EXPECT_EQ(conf.find("auth_basic \""), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: basic_auth"), std::string::npos);
+  EXPECT_EQ(conf.find("allow 10.0.0.0/8;"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: ip_rules"), std::string::npos);
+  EXPECT_EQ(conf.find("location ^~ /private"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: deny_paths"), std::string::npos);
+  EXPECT_EQ(conf.find("limit_req_zone"), std::string::npos);
+  EXPECT_EQ(conf.find("limit_req zone="), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: rate_limit"), std::string::npos);
+  EXPECT_EQ(conf.find("valid_referers"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: hotlink"), std::string::npos);
+  // Old nginx: the listen flag is used instead of the `http2 on;` directive.
+  EXPECT_EQ(conf.find("http2 on;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 443 ssl http2 default_server;"), std::string::npos);
+  EXPECT_EQ(conf.find("listen 443 quic;"), std::string::npos);
+  EXPECT_NE(conf.find("# skipped: http3"), std::string::npos);
+
+  // Default capabilities (plain build, no brotli / quic) keep the old output.
+  WebCaps plain;
+  auto legacy = fullSite();
+  legacy.settings = mergeSettings(legacy.settings, Json::parse(R"({"brotli":{"enabled":false},"http3":{"enabled":false}})"));
+  auto c2 = renderConf(legacy, makeWebServer("nginx"), plain);
+  EXPECT_NE(c2.find("http2 on;"), std::string::npos);
+  EXPECT_EQ(c2.find("listen 443 quic;"), std::string::npos);
+  EXPECT_EQ(c2.find("# skipped:"), std::string::npos);
+}
+
+TEST(PanelSites, RenderStopsExpiredSites) {
+  using namespace panel::sites;
+  WebCaps caps;
+  auto s = fullSite();
+  s.ssl = 0;
+  s.forceHttps = 0;
+  s.defaultSite = 0;
+  s.expiresAt = util::nowSec() - 60;
+  auto stopped = renderConf(s, makeWebServer("nginx"), caps);
+  EXPECT_NE(stopped.find("# site expired at"), std::string::npos);
+  EXPECT_NE(stopped.find("return 503;"), std::string::npos);
+  EXPECT_EQ(stopped.find("root "), std::string::npos);
+  EXPECT_EQ(stopped.find("location /"), std::string::npos);
+  EXPECT_EQ(stopped.find("auth_basic"), std::string::npos);
+
+  // expire_action=none keeps serving the site.
+  s.settings["expire_action"] = "none";
+  auto kept = renderConf(s, makeWebServer("nginx"), caps);
+  EXPECT_EQ(kept.find("return 503;"), std::string::npos);
+  EXPECT_NE(kept.find("location /"), std::string::npos);
+
+  // A future expiry is not expired yet.
+  s.settings["expire_action"] = "stop";
+  s.expiresAt = util::nowSec() + 3600;
+  auto future = renderConf(s, makeWebServer("nginx"), caps);
+  EXPECT_EQ(future.find("return 503;"), std::string::npos);
+  EXPECT_NE(future.find("location /"), std::string::npos);
+}
+
+TEST(PanelSites, WebCapsFromConfigureOutput) {
+  using namespace panel::sites;
+  auto modern = capsFromOutput(
+      "nginx version: openresty/1.27.1.2\n"
+      "built by gcc 12.2.0\n"
+      "configure arguments: --prefix=/www/server/openresty/nginx --with-http_ssl_module "
+      "--add-module=/www/server/openresty/ngx_brotli --with-http_v3_module\n");
+  EXPECT_TRUE(modern.gzip);
+  EXPECT_TRUE(modern.brotli);
+  EXPECT_TRUE(modern.http3);
+  EXPECT_TRUE(modern.http2Directive);
+  EXPECT_TRUE(modern.authBasic);
+  EXPECT_TRUE(modern.access);
+  EXPECT_TRUE(modern.referer);
+  EXPECT_TRUE(modern.limitReq);
+
+  auto stripped = capsFromOutput(
+      "nginx version: nginx/1.24.0\n"
+      "configure arguments: --prefix=/www/server/nginx --without-http_gzip_module "
+      "--without-http_auth_basic_module --without-http_access_module --without-http_referer_module "
+      "--without-http_limit_req_module\n");
+  EXPECT_FALSE(stripped.gzip);
+  EXPECT_FALSE(stripped.authBasic);
+  EXPECT_FALSE(stripped.access);
+  EXPECT_FALSE(stripped.referer);
+  EXPECT_FALSE(stripped.limitReq);
+  EXPECT_FALSE(stripped.brotli);
+  EXPECT_FALSE(stripped.http3);
+  EXPECT_FALSE(stripped.http2Directive); // 1.24 has no `http2 on;`
+
+  // v3 compiled in but too old for the `http3 on;` directive.
+  auto oldV3 = capsFromOutput("nginx version: nginx/1.25.0\nconfigure arguments: --with-http_v3_module\n");
+  EXPECT_TRUE(oldV3.http3);
+  EXPECT_FALSE(oldV3.http2Directive);
+  auto empty = capsFromOutput("");
+  EXPECT_TRUE(empty.gzip);
+  EXPECT_FALSE(empty.brotli);
+  EXPECT_FALSE(empty.http3);
+  EXPECT_TRUE(empty.http2Directive);
 }

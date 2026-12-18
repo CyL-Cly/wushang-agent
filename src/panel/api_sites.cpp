@@ -246,6 +246,8 @@ Response sitesUpdate(Request &req) {
         fail("站点名称已存在");
       auto old = siteFile(ws, s.name);
       if (util::exists(old)) ::rename(old.c_str(), siteFile(ws, newName).c_str());
+      // The new password file is written by applySite(); drop the stale one.
+      ::unlink(htpasswdFile(ws, s.name).c_str());
       if (util::isDir(certsDir() + "/" + s.name)) {
         util::execArgs({"mv", certsDir() + "/" + s.name, certsDir() + "/" + newName}, 10);
       }
@@ -279,6 +281,7 @@ Response sitesAction(Request &req) {
     std::ofstream e(std::string(kWebLogs) + "/" + s.name + ".error.log", std::ios::trunc);
   } else if (action == "delete") {
     ::unlink(siteFile(ws, s.name).c_str());
+    ::unlink(htpasswdFile(ws, s.name).c_str());
     deleteSite(s.id);
     util::execArgs({"rm", "-rf", certsDir() + "/" + s.name}, 10);
     reloadWeb(ws);
@@ -327,10 +330,24 @@ Response sitesConfigSet(Request &req) {
 
 Response sitesSettingsGet(Request &req) {
   auto s = loadSite(req.param("id"));
+  auto ws = detectWebServer();
+  WebCaps caps = detectWebCaps(ws);
+  Json c = Json::object();
+  c["gzip"] = caps.gzip;
+  c["brotli"] = caps.brotli;
+  c["http2_directive"] = caps.http2Directive;
+  c["http3"] = caps.http3;
+  c["auth_basic"] = caps.authBasic;
+  c["access"] = caps.access;
+  c["referer"] = caps.referer;
+  c["limit_req"] = caps.limitReq;
   Json j = Json::object();
-  j["settings"] = s.settings;
+  j["settings"] = publicSettings(s.settings);
   j["default_site"] = s.defaultSite == 1;
   j["expires_at"] = s.expiresAt;
+  j["expired"] = s.expiresAt > 0 && s.expiresAt <= util::nowSec();
+  // Lets the UI grey out options this build cannot render.
+  j["capabilities"] = c;
   return Response::ok(j);
 }
 
@@ -398,7 +415,9 @@ Response sitesVersionGet(Request &req) {
   j["user"] = meta.at("user");
   j["created"] = meta.at("created");
   j["conf"] = meta.at("conf");
-  j["snapshot"] = Json::parseOr(snapshot, Json::object());
+  Json snap = Json::parseOr(snapshot, Json::object());
+  if (snap.isObject() && snap.contains("settings")) snap["settings"] = publicSettings(snap.at("settings"));
+  j["snapshot"] = snap;
   return Response::ok(j);
 }
 

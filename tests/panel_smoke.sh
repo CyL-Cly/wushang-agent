@@ -286,6 +286,36 @@ check "回滚不存在的站点历史版本" "$(code -X POST -H "Authorization: 
 check "创建站点缺少域名" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d '{"name":"smoke-no-domain"}' "$BASE/$ENTRY/api/sites")" "400"
 
+echo "== 站点设置校验 =="
+# Settings are validated before anything is written, so these payloads must be
+# refused without creating a site. The check only means something when a web
+# server is installed (otherwise site creation stops earlier with the same 400).
+WS_NOW="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/status")"
+if printf '%s' "$WS_NOW" | grep -q '"installed":true'; then
+  S_NAME='{"name":"smoke-settings","domains":["smoke-settings.example.com"],"settings":'
+  check "未知的站点设置项被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"bogus":1}}')" "400"
+  check "Basic Auth 缺少密码被拒绝" \
+    "$(api_post /api/sites '' "$S_NAME"'{"basic_auth":{"enabled":true,"users":[{"user":"alice"}]}}}')" "400"
+  check "Basic Auth 明文哈希被拒绝" \
+    "$(api_post /api/sites '' "$S_NAME"'{"basic_auth":{"enabled":true,"users":[{"user":"alice","hash":"plain text"}]}}}')" "400"
+  check "Basic Auth 用户名非法被拒绝" \
+    "$(api_post /api/sites '' "$S_NAME"'{"basic_auth":{"enabled":true,"users":[{"user":"a:b","password":"x"}]}}}')" "400"
+  check "Gzip 级别越界被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"gzip":{"level":99}}}')" "400"
+  check "静态缓存过期时间非法被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"static_cache":{"expires":"forever"}}}')" "400"
+  check "重定向源路径非法被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"redirects":[{"from":"old","to":"/new"}]}}')" "400"
+  check "响应头值注入被拒绝" \
+    "$(api_post /api/sites '' "$S_NAME"'{"response_headers":[{"k":"X-A","v":"bad;value"}]}}')" "400"
+  check "带宽速度非法被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"bandwidth_limit":{"speed":"fast"}}}')" "400"
+  check "错误页状态码越界被拒绝" "$(api_post /api/sites '' "$S_NAME"'{"error_pages":[{"code":200,"path":"/x"}]}}')" "400"
+  AUTH_ERR="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+    -d "$S_NAME"'{"basic_auth":{"enabled":true,"users":[{"user":"alice"}]}}}' "$BASE/$ENTRY/api/sites")"
+  printf '%s' "$AUTH_ERR" | grep -q 'alice.*密码' && ok "Basic Auth 拒绝原因可读" || bad "Basic Auth 拒绝原因异常: $AUTH_ERR"
+  LEFT="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites")"
+  printf '%s' "$LEFT" | grep -q 'smoke-settings' && bad "校验失败的请求不应创建站点" || ok "校验失败的请求未创建站点"
+else
+  echo "  [SKIP] 站点设置校验（未安装 Web 服务器）"
+fi
+
 echo "== 网络访问控制 =="
 # Settings writes must survive the restrictions under test, so they always carry
 # the forwarded client IP and the bound Host header.
