@@ -67,6 +67,7 @@ void registerCoreRoutes();
 void registerSiteRoutes();
 void registerFileRoutes();
 void registerSoftwareRoutes();
+void registerWebServerRoutes();
 void registerDockerRoutes();
 void registerSecurityRoutes();
 void registerTerminalRoutes();
@@ -78,6 +79,11 @@ void startDnsSchedulers();
 // interrupted by a restart or a crash.
 void resetInterruptedCerts();
 void afterWebServerInstalled(const std::string &which);
+// Compiles and activates one OpenResty / Nginx version. Returns nullptr when
+// another installation for the same web server is still running.
+std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::string &version,
+                                            const std::vector<std::string> &modules,
+                                            const std::vector<std::string> &addons, const std::string &user);
 // Copies an issued certificate (PEM files) onto a site and enables SSL for it.
 bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
                         std::string &err);

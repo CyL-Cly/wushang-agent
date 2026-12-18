@@ -7,10 +7,11 @@
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
 - 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）、`checkpoint/before-p2-continue`（P2 脚手架与资源内嵌 WIP）
-- 当前阶段：**P2 前端重构完成（Vue 3 全模块页面已内嵌并可访问），下一步 P7 Nginx、OpenResty 与网站管理**
+- 当前阶段：**P7a 完成（Web 服务器版本管理、运行状态、配置历史与恢复已实机验证），P7 前端页面已升级；下一步 P7 剩余（网站类型、站点设置全集、反向代理高级能力）**
 - 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
-- P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环、已安装 Web 服务器下的真实站点部署，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。
+- P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。**（真实站点证书部署已在 P7a 期间用手动上传证书补验，见 3.9）**
 - P2 已知限制：新增页面只完成了类型检查、构建、内嵌与资源可访问性验证，**浏览器端到端回归（登录、建站、证书、文件、终端、Docker、软件安装、备份恢复、设置、深色模式、移动端布局）尚未执行**；安全/WAF/软件商店等写入类接口此前仅按处理器源码对接，未做端到端写入测试。
+- cnb 现状：已通过面板真实安装 OpenResty 1.31.9.1（当前版本）并保留 1.27.1.2 快照，nginx 主进程监听 80/443；因此 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 在该机会跳过（测试已加 `GTEST_SKIP` 保护）。
 
 
 ## 2. 环境与构建
@@ -73,10 +74,10 @@ ctest --test-dir build/linux --output-on-failure
 | 项目 | 结果 | 验证方式 |
 |---|---|---|
 | Linux Release 构建 | 通过 | hs（Ubuntu 24.04，g++ 13.3，cmake 3.28） |
-| 面板单元测试 | 通过 | cnb：`./build/linux/unit`，69 项中 67 通过 / 2 跳过（`Access.OfflinePinnedDatabases`、`Access.LiveLookup` 需联网/固定库） |
-| 面板接口冒烟测试 | 通过 92/92 | cnb：`bash tests/panel_smoke.sh ./build/linux/wushang-agent` |
+| 面板单元测试 | 通过 | cnb：`./build/linux/unit`，72 项（干净主机 70 通过 / 2 跳过；cnb 已装 OpenResty 时 69 通过 / 3 跳过） |
+| 面板接口冒烟测试 | 通过 107/107 | cnb：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（含 P7 新增 15 项 Web 服务器接口校验） |
 | 前端类型检查与构建 | 通过 | 本地 `cd panel-web; npm run build`（vue-tsc 严格模式 + vite，exit 0） |
-| 前端资源内嵌 | 通过 | cnb 构建输出 `Embedded 212 panel web assets`，单二进制可运行 |
+| 前端资源内嵌 | 通过 | cnb 构建输出 `Embedded 214 panel web assets`，单二进制可运行 |
 | 新页面资源可访问 | 通过 | cnb 实机：`/<entry>/` 返回新版 `index.html`；`MonitorView` / `WafView` / `LogsView` / `SoftwareView` / `ServicesView` / `BackupView` / `AccountsView` / `SettingsView` / `FilesView` / `DockerView` / `CronView` / `SecurityView` 的 js/css 分包均返回 200 |
 | 默认启动面板 | 通过 | 直接运行即监听，无 `panel` 子命令（退出码 2） |
 | 随机安全入口 | 通过 | 入口前缀下页面/资源/API/WebSocket 可用，错误入口返回无特征 404 |
@@ -102,6 +103,14 @@ ctest --test-dir build/linux --output-on-failure
 | 崩溃后任务恢复 | 通过 | `kill -9` 面板后重启，in-flight `ssl-issue` 任务重新排队（attempts 1→2）并再次执行；`resetInterruptedCerts()` 将无活动任务的 `issuing` 证书标记为 `failed` |
 | 证书任务并发上限 | 通过 | 4 个签发任务同时创建时最多 2 个 `running`、其余保持 `pending`（等待中） |
 | 面板自身证书绑定 | 通过 | `POST /api/certificates/:id/panel` 返回 200 并重绑监听；`openssl s_client` 实际提供的指纹与证书中心一致；只读账号 403；后续部署会同步刷新面板证书且只保留一条面板绑定 |
+| Web 服务器版本化安装 | 通过（实机） | cnb：`POST /api/webserver/install`（openresty 1.31.9.1）→ staging 编译 → 激活 → 标记 `current=1.31.9.1` → staging 清理；`nginx -v` 为 `openresty/1.31.9.1`，主进程监听 80 |
+| 版本切换与回滚 | 通过（实机） | 再装 1.27.1.2 → `current=1.27.1.2`、`previous=1.31.9.1`、`stored=[1.31.9.1]`；`POST /api/webserver/rollback` → `current=1.31.9.1`、`previous=1.27.1.2`、`stored` 含两个版本，进程保持运行 |
+| 主配置历史与恢复 | 通过（实机） | 两次保存 → 历史 2 条 `save`；读取 revision 成功；`POST /api/webserver/config/restore`（数字 ts）恢复成功并追加 `restore` 记录；`nginx -t` 通过 |
+| 站点配置历史与恢复 | 通过（实机） | 建站即写入 `create` 历史；`POST /api/sites/:id/config/restore` 成功并追加 `restore`；站点恢复后仍返回 200 |
+| 真实站点与证书部署 | 通过（实机） | cnb 已装 OpenResty：创建静态站点后 `Host: p7test.local` 返回 200；手动上传自签名证书（主域名 + 泛域名）后自动部署，HTTPS 返回 200，`openssl s_client` 指纹与证书中心一致 |
+| 编译依赖兼容性 | 已修复 | Debian 13 无 `libpcre3-dev` 候选导致安装任务失败；改为必需 `libpcre2-dev`、`libpcre3-dev` 仅尽力安装 |
+| 版本切换路径正确性 | 已修复 | 改为 `--prefix=<活动前缀>` + `make install DESTDIR=<staging>`，避免编译期路径指向已删除的 staging 目录；OpenResty rpath 同时包含活动与 staging 路径 |
+| systemd 不可用环境 | 已修复 | 以 `/run/systemd/system` 判断是否使用 systemctl；容器内直接以二进制启停，不写 unit、不误判激活失败 |
 
 冒烟测试使用独立 `--data-dir`（`/tmp/...`）与端口 18999；**hs 已重置，8888 端口当前没有用户实例，但测试仍不得占用默认端口。**
 
@@ -201,15 +210,29 @@ ctest --test-dir build/linux --output-on-failure
 - 本轮修复：`tests/panel.cpp` 的 `PanelCrypto.UnsealRejectsTamperedCiphertext` 偶发失败（篡改 base64 末尾只改填充位），改为翻转中段符号。
 - 同步脚本（不进仓库）：本地 `sync.ps1`（打包源码 + 单独 scp `panel-web/dist` 到 cnb 并编译）。
 
-## 3.8 仍未完成
+## 3.9 P7a Web 服务器版本管理与配置历史实现要点（2026-12-18）
+
+- 新增 `src/panel/webserver/manager.{hpp,cpp}`（纯函数、可单测）：模块目录（15 个：`http_ssl`、`http_v2`、`stream`、`realip`、`gzip_static`、`stub_status`、`sub`、`secure_link`、`mp4`、`dav`、`addition`、`gunzip`、`auth_request`、`random_index`、`slice`）、addon 目录（`echo` / `headers-more` / `set-misc`，仅 Nginx）、模块与插件清洗、版本号校验与数值比较、稳定路径布局、`nginx -V` 版本与编译参数解析（保留引号内的整段值）、上游版本列表（openresty.org / nginx.org，正则提取 + 数值降序 + 最多 30 个）、staging 编译脚本、systemd unit 内容、配置历史文件名解析/记录/列表/读取/清理。
+- 版本布局：活动前缀仍为 `/www/server/<id>`；版本快照 `<prefix>/.wushang/versions/<version>/`；标记文件 `<prefix>/.wushang/current` 与 `previous`；staging 前缀 `<prefix>.staging-<version>`。版本相关路径：OpenResty 为 `nginx/sbin`、`nginx/modules`、`luajit`、`lualib`；Nginx 为 `sbin`、`modules`。配置、日志、html 在版本间共享，仅全新安装才从 staging 复制，已有安装只补缺失的 `mime.types`。
+- 激活流程（`api_webserver.cpp` `activate()`）：先快照当前活动版本 → 替换版本相关路径 → `afterWebServerInstalled(id)`（写面板配置与 WAF Lua）→ 写 unit → `nginx -t` → 重启；任一步失败恢复旧版本并回滚标记。切换前先快照，因此任何时刻都保留可回滚版本。
+- **编译前缀**：使用 `--prefix=<活动前缀>` + `make install DESTDIR=<staging>`，保证编译期路径（临时目录、默认日志、lua 库）在 staging 删除后仍有效；OpenResty 同时注入活动与 staging 两个 rpath。
+- 新增 `src/panel/api_webserver.cpp` 与路由：`GET /api/webserver/versions`、`GET /api/webserver/status`、`GET /api/webserver/modules`、`POST /api/webserver/install|switch|rollback|version/remove|autostart`、`POST /api/webserver/config/test`、`GET /api/webserver/config/history|revision`、`POST /api/webserver/config/restore`、`GET /api/sites/:id/config/history|revision`、`POST /api/sites/:id/config/restore`。`startWebServerInstall()` 暴露在 `api.hpp`，`/api/software/install` 的 openresty/nginx 分支改为委托它（任务锁仍为 `software:<id>`）。
+- `/api/webserver/action`、`/api/webserver/config`（GET/POST）新增 `id` 参数，可分别管理两个 Web 服务器；不传则使用当前生效的服务器。
+- 配置历史存储在 `dataDir()/webserver-history/<kind>-<key>/<ts>__<note>.conf`，默认保留 20 个最新版本；主配置与站点配置分别在保存、创建、更新、恢复时记录；恢复会先写文件、`nginx -t`，失败恢复原文件，成功后重启并追加 `restore` 记录。**恢复接口的 `ts` 同时接受数字与字符串**（早期只接受字符串，前端会失败）。
+- systemd 判定：仅当 `/run/systemd/system` 存在时才写 unit 并使用 `systemctl`；否则直接以二进制启停（容器环境）。
+- 前端：`panel-web/src/api/modules.ts` 新增 `webserverApi` 与类型；`WebServerView.vue` 重写为服务器切换（OpenResty/Nginx）+ 运行状态 + 版本管理（列表/切换/删除/回滚/指定版本与模块安装）+ 编译参数与模块 + 主配置编辑与语法检查 + 主配置历史；`SitesView.vue` 站点抽屉「配置文件」页签新增配置历史查看与恢复。
+- 测试：`tests/panel.cpp` 新增 `PanelWebServer.*`（3 项：版本与模块、布局与解析、安装脚本）；`tests/panel_smoke.sh` 新增 15 项 Web 服务器接口校验（合计 107 项）。`PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 增加 `GTEST_SKIP`（主机已装 Web 服务器时跳过）。
+
+## 3.10 仍未完成
 
 - 已知问题 #13 / #14：见 `PLAN.md` 第三节（#1–#7、#12 在 P1/P3/P4 修复，#8–#11 在 P5 修复）。
-- 四家 DNS 真实凭据与授权测试域名仍未提供：真实域名自动发现、真实 DNS-01 验证、真实成功签发、主域名/泛域名同名 TXT 共存、续期闭环、站点部署后实际 HTTPS 指纹均未实机验证（当前只验证到 staging CA 的失败路径与固定版本安装）。
+- 四家 DNS 真实凭据与授权测试域名仍未提供：真实域名自动发现、真实 DNS-01 验证、真实成功签发、主域名/泛域名同名 TXT 共存、续期闭环均未实机验证（当前只验证到 staging CA 的失败路径与固定版本安装）。
 - 真实服务商下的解析记录写入、DDNS 更新、故障切换切换均只用模拟 API 与本地探测验证；失败通知目前只写入 `logs/notifications.log`，SMTP / Webhook 告警渠道在 P13 实现后接入。
 - 域名同步、证书、DDNS、故障切换、证书中心的前端界面已在 P2 完成（见 3.7.1），但**浏览器端到端回归尚未执行**。
-- 已安装 Web 服务器环境下的真实站点部署验收未完成（当前验证的是无 Web 服务器时的安全失败、锁定跳过与覆盖规则）。
+- 已安装 Web 服务器环境下的真实站点部署已用**手动上传证书**补验（见 3.9）；ACME 自动签发后的真实部署仍受上一条限制。
+- Web 服务器版本管理的**卸载路径**仍复用软件商店的 `rm -rf` 实现，未做实机验证；`nginx -V` 编译参数解析已处理引号，但未针对旧版本输出做回归。
 - systemd timer 兜底（`dnsRenewalInstall`）与 `renew.request` 触发路径未在 hs 上实机验证。
-- 安全（防火墙/SSH/Fail2Ban）、WAF、软件商店、Docker 等页面的写入类操作仅按处理器源码对接，未做端到端写入测试；cnb 上未安装 ufw / fail2ban / OpenResty，相关页面应显示未安装提示。
+- 安全（防火墙/SSH/Fail2Ban）、WAF、软件商店、Docker 等页面的写入类操作仅按处理器源码对接，未做端到端写入测试；cnb 上未安装 ufw / fail2ban（OpenResty 已安装），相关页面应显示未安装提示。
 - `.cnb.yml` 的 install-deps 已补 `libargon2-dev`；其余 CI/安装脚本工作属于 P16。
 - `packaging/install.sh`、`update.sh` 的面板模式改造仍在并行进行中。
 
@@ -248,10 +271,10 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 6. 下一个阶段
 
-P2 前端重构已完成（全部模块页面内嵌并可访问）。下一步 **P7 Nginx、OpenResty 及网站管理**；P2 的浏览器端到端回归与 P5/P6 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署、真实记录写入/DDNS/故障切换）等待外部条件。
+P7a（Web 服务器版本管理、运行状态、配置历史与恢复）与对应的前端升级已完成并实机验证。下一步 **P7 剩余：网站类型扩展、站点设置全集与反向代理高级能力**；P2 的浏览器端到端回归与 P5/P6 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实记录写入/DDNS/故障切换）等待外部条件。
 
-1. P2 补充验收：用自动化浏览器覆盖登录/退出、首页导航、建站、DNS 账号添加、证书签发与部署、文件上传编辑下载、终端、Docker、软件安装、备份恢复、系统设置、深色模式与移动端布局（计划 17.4）。
-2. P7：Nginx/OpenResty 版本安装、切换、配置管理；网站管理完善（高级设置、反向代理能力、批量操作）。
+1. P7 剩余：站点类型（静态/反向代理/Node.js/Python/Java/Go/.NET/其他项目）、站点设置全集（多域名多端口、默认站点、目录、首页、错误页、缓存、Gzip/Brotli、重定向、伪静态、目录限制、Basic Auth、防盗链、IP 黑白名单、限速、响应头、HTTPS 跳转、HTTP/2 与 HTTP/3、到期停用、日志、统计、备份、导入导出、DNS 联动、SSL 自动匹配、WAF 开关）、反向代理高级能力（多路径多目标、WebSocket/SSE、请求头、Host 与真实 IP、上游证书校验与 SNI、超时、请求体、缓存、内容替换、负载均衡、权重、连接限制、失败重试、日志、预览与回滚）。
+2. P2 补充验收：用自动化浏览器覆盖登录/退出、首页导航、建站、DNS 账号添加、证书签发与部署、文件上传编辑下载、终端、Docker、软件安装、备份恢复、系统设置、深色模式与移动端布局（计划 17.4）；P7 新页面（Web 服务器、站点配置历史）同样需要浏览器回归。
 3. 后续：P8 多语言项目、P9 文件与终端增强、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
 4. 补充验收：取得授权测试账号与域名后，完成真实签发/续期/同名 TXT 共存/真实站点 HTTPS，以及真实服务商下的解析记录写入、DDNS 与故障切换。
 

@@ -304,6 +304,7 @@ int runPanel(int argc, char **argv) {
   registerSiteRoutes();
   registerFileRoutes();
   registerSoftwareRoutes();
+  registerWebServerRoutes();
   registerDockerRoutes();
   registerSecurityRoutes();
   registerTerminalRoutes();

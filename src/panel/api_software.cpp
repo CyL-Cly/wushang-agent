@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "webserver/manager.hpp"
 #include <algorithm>
 #include <chrono>
 #include <curl/curl.h>
@@ -62,106 +63,26 @@ Json webServerStatusJson(const std::string &id) {
 // ------------------------- install scripts -------------------------
 
 std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &addLine) {
-  struct Addon {
-    const char *id, *dir, *url;
-  };
-  const Addon table[] = {
-      {"echo", "echo-nginx-module-0.63", "https://github.com/openresty/echo-nginx-module/archive/refs/tags/v0.63.tar.gz"},
-      {"headers-more", "headers-more-nginx-module-0.37", "https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v0.37.tar.gz"},
-      {"set-misc", "set-misc-nginx-module-0.33", "https://github.com/openresty/set-misc-nginx-module/archive/refs/tags/v0.33.tar.gz"},
-  };
-  std::string s;
-  if (std::find(addons.begin(), addons.end(), "set-misc") != addons.end()) {
-    // set-misc requires ngx_devel_kit, which must be listed before it
-    s += "if [ ! -d ngx_devel_kit-0.3.3 ]; then curl -fL --retry 3 --connect-timeout 20 -o ngx_devel_kit-0.3.3.tar.gz "
-         "https://github.com/vision5/ngx_devel_kit/archive/refs/tags/v0.3.3.tar.gz && tar xzf ngx_devel_kit-0.3.3.tar.gz; fi\n";
-    addLine += " --add-module=/www/server/src/ngx_devel_kit-0.3.3";
-  }
-  for (const auto &a : table) {
-    bool want = std::find(addons.begin(), addons.end(), a.id) != addons.end();
-    if (!want) continue;
-    s += "if [ ! -d " + std::string(a.dir) + " ]; then curl -fL --retry 3 --connect-timeout 20 -o " + a.dir +
-         ".tar.gz " + a.url + " && tar xzf " + a.dir + ".tar.gz; fi\n";
-    addLine += " --add-module=/www/server/src/" + std::string(a.dir);
-  }
-  return s;
+  return webserver::buildAddonCmd(addons, addLine);
 }
 
-std::string buildFlags(const std::vector<std::string> &modules) {
-  auto on = [&](const std::string &m) { return std::find(modules.begin(), modules.end(), m) != modules.end(); };
-  std::string flags = "--with-threads --with-file-aio";
-  if (on("http_ssl")) flags += " --with-http_ssl_module";
-  if (on("http_v2")) flags += " --with-http_v2_module";
-  if (on("stream")) flags += " --with-stream --with-stream_ssl_module";
-  if (on("realip")) flags += " --with-http_realip_module";
-  if (on("gzip_static")) flags += " --with-http_gzip_static_module";
-  if (on("stub_status")) flags += " --with-http_stub_status_module";
-  if (on("sub")) flags += " --with-http_sub_module";
-  if (on("secure_link")) flags += " --with-http_secure_link_module";
-  if (on("mp4")) flags += " --with-http_mp4_module --with-http_flv_module";
-  if (on("dav")) flags += " --with-http_dav_module";
-  if (on("addition")) flags += " --with-http_addition_module";
-  if (on("gunzip")) flags += " --with-http_gunzip_module";
-  if (on("auth_request")) flags += " --with-http_auth_request_module";
-  if (on("random_index")) flags += " --with-http_random_index_module";
-  if (on("slice")) flags += " --with-http_slice_module";
-  flags += " --with-compat";
-  return flags;
-}
+std::string buildFlags(const std::vector<std::string> &modules) { return webserver::buildFlags(modules); }
 
 std::string validateVersion(const std::string &v) {
-  check(!v.empty() && v.size() < 24 && v.find_first_not_of("0123456789.") == std::string::npos, "版本号无效");
-  check(v.find("..") == std::string::npos && v.front() != '.' && v.back() != '.', "版本号无效");
+  check(webserver::validVersion(v), "版本号无效");
   return v;
 }
 
-std::vector<std::string> defaultModules() {
-  return {"http_ssl", "http_v2", "realip", "gzip_static", "stub_status", "sub"};
-}
+std::vector<std::string> defaultModules() { return webserver::defaultModules(); }
 
-// Fixed compile configuration: the panel no longer accepts version numbers or build parameters from the UI.
-std::vector<std::string> fixedModules() {
-  auto m = defaultModules();
-  m.push_back("stream");
-  return m;
-}
+// Fixed compile configuration used when the caller does not pick modules.
+std::vector<std::string> fixedModules() { return webserver::fixedModules(); }
 
-std::vector<std::string> fixedAddons(const std::string &id) {
-  // OpenResty already bundles echo / headers-more / set-misc; plain Nginx needs them compiled in.
-  if (id == "nginx") return {"echo", "headers-more", "set-misc"};
-  return {};
-}
+std::vector<std::string> fixedAddons(const std::string &id) { return webserver::fixedAddons(id); }
 
 // Release list published by the upstream project (openresty.org / nginx.org), newest first.
 std::vector<std::string> upstreamVersions(const std::string &id, std::string &err) {
-  bool isOr = id == "openresty";
-  std::string url = isOr ? "https://openresty.org/download/" : "https://nginx.org/download/";
-  auto r = util::execArgs({"curl", "-fsSL", "--max-time", "30", "--connect-timeout", "15", url}, 45);
-  if (r.code != 0 || util::trim(r.out).empty()) {
-    err = "无法从上游获取版本列表（" + url + "）：" + util::trim(r.out).substr(0, 300);
-    return {};
-  }
-  std::regex re(isOr ? R"(openresty-([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz)"
-                     : R"(nginx-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz)");
-  std::set<std::string> uniq;
-  for (auto it = std::sregex_iterator(r.out.begin(), r.out.end(), re); it != std::sregex_iterator(); ++it)
-    uniq.insert((*it)[1].str());
-  if (uniq.empty()) {
-    err = "上游页面未解析到版本号：" + url;
-    return {};
-  }
-  std::vector<std::string> out(uniq.begin(), uniq.end());
-  std::sort(out.begin(), out.end(), [](const std::string &a, const std::string &b) {
-    auto pa = util::split(a, '.'), pb = util::split(b, '.');
-    for (size_t i = 0; i < 4; ++i) {
-      int x = i < pa.size() ? std::atoi(pa[i].c_str()) : 0;
-      int y = i < pb.size() ? std::atoi(pb[i].c_str()) : 0;
-      if (x != y) return x > y;
-    }
-    return false;
-  });
-  if (out.size() > 30) out.resize(30);
-  return out;
+  return webserver::upstreamVersions(id, err);
 }
 
 Response softwareVersions(Request &req) {
@@ -181,57 +102,7 @@ Response softwareVersions(Request &req) {
   return Response::ok(data);
 }
 
-std::string buildWebScript(const std::string &id, const std::string &version, const std::vector<std::string> &modules,
-                           const std::vector<std::string> &addons) {
-  bool isOr = id == "openresty";
-  std::string tarball = isOr ? "openresty-" + version + ".tar.gz" : "nginx-" + version + ".tar.gz";
-  std::string url = isOr ? "https://openresty.org/download/" + tarball : "https://nginx.org/download/" + tarball;
-  std::string srcdir = isOr ? "openresty-" + version : "nginx-" + version;
-  std::string prefix = "/www/server/" + id;
-  std::string addCmd;
-  std::string addLine;
-  // The addon commands are emitted before configure; placeholder replaced below.
-  // OpenResty already bundles echo / headers-more / set-misc modules; adding them again causes duplicate symbols.
-  if (!isOr) addCmd = buildAddonCmd(addons, addLine);
-  std::string flags = buildFlags(modules);
-  std::string ccopt = "-O2";
-  std::string script;
-  script += "set -e\nexport DEBIAN_FRONTEND=noninteractive\n";
-  script += "need=\"\"\nfor p in build-essential libssl-dev zlib1g-dev libpcre3-dev libpcre2-dev perl curl wget unzip; do dpkg -s $p >/dev/null 2>&1 || need=\"$need $p\"; done\n";
-  script += "[ -z \"$need\" ] || (exec 9>/var/lock/wushang-apt.lock; flock 9; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq $need)\n";
-  script += "mkdir -p /www/server/src " + prefix + "\ncd /www/server/src\n";
-  script += "if [ ! -f " + tarball + " ]; then curl -fL --retry 3 --connect-timeout 20 -o " + tarball + " " + url + "; fi\n";
-  script += "rm -rf " + srcdir + " && tar xzf " + tarball + "\n";
-  script += addCmd;
-  script += "cd " + srcdir + "\n";
-  script += "./configure --prefix=" + prefix + " --with-cc-opt='" + ccopt + "'";
-  if (isOr) script += " --with-ld-opt='-Wl,-rpath," + prefix + "/luajit/lib'";
-  script += " " + flags + addLine + "\n";
-  script += "make -j$(nproc)\nmake install\n";
-  if (isOr) {
-    script += prefix + "/nginx/sbin/nginx -v\n";
-  } else {
-    script += prefix + "/sbin/nginx -v\n";
-  }
-  return script;
-}
-
-void writeWebServiceUnit(const std::string &id) {
-  bool isOr = id == "openresty";
-  std::string unit = isOr ? "openresty" : "wushang-nginx";
-  std::string prefix = "/www/server/" + id;
-  std::string bin = isOr ? prefix + "/nginx/sbin/nginx" : prefix + "/sbin/nginx";
-  std::string conf = isOr ? prefix + "/nginx/conf/nginx.conf" : prefix + "/conf/nginx.conf";
-  std::string pid = isOr ? prefix + "/nginx/logs/nginx.pid" : prefix + "/logs/nginx.pid";
-  std::string u = "[Unit]\nDescription=" + std::string(isOr ? "OpenResty" : "Nginx") +
-                  " web server (managed by Wushang Panel)\nAfter=network-online.target\nWants=network-online.target\n\n"
-                  "[Service]\nType=forking\nPIDFile=" +
-                  pid + "\nExecStartPre=" + bin + " -t -c " + conf + "\nExecStart=" + bin + " -c " + conf +
-                  "\nExecReload=" + bin + " -s reload -c " + conf + "\nExecStop=" + bin + " -s quit -c " + conf +
-                  "\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n";
-  util::writeFileAtomic("/etc/systemd/system/" + unit + ".service", u, 0644);
-  util::execArgs({"systemctl", "daemon-reload"}, 20);
-}
+// Web server installation lives in api_webserver.cpp (versioned installs).
 
 struct Tool {
   const char *pkg, *name, *desc;
@@ -343,30 +214,10 @@ Response softwareInstall(Request &req) {
   opt.user = req.user;
 
   if (id == "openresty" || id == "nginx") {
-    // 版本号由上游（openresty.org / nginx.org）决定，不接受手工版本号与编译参数。
-    std::string err;
-    auto versions = upstreamVersions(id, err);
-    check(!versions.empty(), err.empty() ? "无法从上游获取版本列表" : err);
-    std::string version = validateVersion(versions.front());
-    if (id == "openresty") setSetting("openresty_version", version);
-    else setSetting("nginx_version", version);
-    modules = fixedModules();
-    addons = fixedAddons(id);
-    std::string script = buildWebScript(id, version, modules, addons);
-    std::string display = id == "openresty" ? "OpenResty" : "Nginx";
-    task = startTask("编译安装 " + display + " " + version, "compile", [id, script, version, modules, addons](Task &t) {
-      int rc = taskRun(t, script);
-      if (rc != 0) return rc;
-      t.append("[面板] 写入配置与服务单元...");
-      afterWebServerInstalled(id);
-      writeWebServiceUnit(id);
-      std::string unit = id == "openresty" ? "openresty" : "wushang-nginx";
-      util::execArgs({"systemctl", "enable", unit}, 20);
-      auto st = util::execArgs({"systemctl", "restart", unit}, 30);
-      t.append(st.out);
-      if (st.code != 0) t.append("[面板] 服务启动失败（常见原因：80 端口被占用），可在软件管理中手动启动。");
-      return 0;
-    }, opt);
+    // Versioned install: the requested version (or the newest upstream release)
+    // is compiled into a staging prefix and activated by api_webserver.cpp.
+    std::string version = body.contains("version") ? util::trim(body.at("version").str()) : "";
+    task = startWebServerInstall(id, version, modules, addons, req.user);
   } else if (id == "nodejs") {
     std::string version = validateVersion(body.at("version").str("22.12.0"));
     std::string cmd;

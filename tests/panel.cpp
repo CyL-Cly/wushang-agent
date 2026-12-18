@@ -14,6 +14,7 @@
 #include "store.hpp"
 #include "tasks/tasks.hpp"
 #include "util.hpp"
+#include "webserver/manager.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
@@ -835,6 +836,12 @@ TEST(PanelSsl, ReadsCertificateMetadataAndVerifiesKeyMatch) {
 TEST(PanelSsl, DeploymentMatchesOnlyFullyCoveredSites) {
   ensureDb();
   setPanelRoot(sslTestRoot());
+  // The expectations below describe a host without a web server. On a machine
+  // that already runs OpenResty/Nginx the deployment would touch real sites.
+  if (::access("/www/server/openresty/nginx/sbin/nginx", X_OK) == 0 ||
+      ::access("/www/server/nginx/sbin/nginx", X_OK) == 0) {
+    GTEST_SKIP() << "web server installed on this host";
+  }
   const std::string domain = "deploy-test.example.com";
   std::string cert, key;
   ASSERT_TRUE(makeCert(sslTestRoot() + "/deploy", {domain, "*." + domain}, 90, cert, key));
@@ -1548,3 +1555,87 @@ TEST(PanelDnsAutomation, RealProbeUsesHostHeaderAndMatchesResponse) {
 }
 
 
+
+TEST(PanelWebServer, VersionsAndModules) {
+  using namespace panel::webserver;
+  EXPECT_TRUE(validVersion("1.27.1.2"));
+  EXPECT_FALSE(validVersion("1.2..3"));
+  EXPECT_FALSE(validVersion("1.2;rm -rf /"));
+  EXPECT_FALSE(validVersion(""));
+  EXPECT_LT(compareVersions("1.26.3", "1.27.1.2"), 0);
+  EXPECT_GT(compareVersions("1.27.1.2", "1.27.1.1"), 0);
+  EXPECT_EQ(compareVersions("1.26.3", "1.26.3"), 0);
+
+  auto mods = sanitizeModules({"http_ssl", "bogus", "http_ssl", "stream"});
+  EXPECT_EQ(mods.size(), 2u);
+  EXPECT_TRUE(knownModule("http_ssl"));
+  EXPECT_FALSE(knownModule("bogus"));
+  EXPECT_EQ(sanitizeModules({"bogus"}), fixedModules());
+  // OpenResty already bundles the addons and must never compile them again.
+  EXPECT_TRUE(sanitizeAddons("openresty", {"echo"}).empty());
+  auto addons = sanitizeAddons("nginx", {"echo", "nope"});
+  EXPECT_EQ(addons.size(), 1u);
+  EXPECT_EQ(addons[0], "echo");
+}
+
+TEST(PanelWebServer, LayoutAndParsing) {
+  using namespace panel::webserver;
+  EXPECT_TRUE(validId("openresty"));
+  EXPECT_FALSE(validId("apache"));
+  EXPECT_EQ(binOf("openresty"), "/www/server/openresty/nginx/sbin/nginx");
+  EXPECT_EQ(binOf("nginx"), "/www/server/nginx/sbin/nginx");
+  EXPECT_EQ(confFileOf("nginx"), "/www/server/nginx/conf/nginx.conf");
+  EXPECT_EQ(unitOf("openresty"), "openresty");
+  EXPECT_EQ(versionDirOf("nginx", "1.26.3"), "/www/server/nginx/.wushang/versions/1.26.3");
+  EXPECT_EQ(stagingPrefixOf("nginx", "1.26.3"), "/www/server/nginx.staging-1.26.3");
+  auto paths = versionedPaths("openresty");
+  EXPECT_NE(std::find(paths.begin(), paths.end(), "nginx/sbin"), paths.end());
+
+  EXPECT_EQ(parseVersionBanner("nginx version: openresty/1.27.1.2"), "1.27.1.2");
+  EXPECT_EQ(parseVersionBanner("nginx version: nginx/1.26.3"), "1.26.3");
+  std::string v =
+      "nginx version: nginx/1.26.3\nbuilt by gcc\nconfigure arguments: --prefix=/www/server/nginx "
+      "--with-http_ssl_module --with-stream --with-compat\n";
+  auto args = parseConfigureArgs(v);
+  EXPECT_EQ(args.size(), 4u);
+  // Quoted values must stay in a single token.
+  auto quoted = parseConfigureArgs(
+      "configure arguments: --prefix=/www/server/nginx --with-cc-opt='-O2 -g' --with-http_ssl_module\n");
+  EXPECT_EQ(quoted.size(), 3u);
+  EXPECT_EQ(quoted[1], "--with-cc-opt=-O2 -g");
+  auto mods = modulesFromArgs(args);
+  EXPECT_NE(std::find(mods.begin(), mods.end(), "http_ssl"), mods.end());
+  EXPECT_NE(std::find(mods.begin(), mods.end(), "stream"), mods.end());
+  EXPECT_EQ(std::find(mods.begin(), mods.end(), "dav"), mods.end());
+
+  int64_t ts = 0;
+  std::string note;
+  EXPECT_TRUE(parseHistoryName("1700000000__save.conf", ts, note));
+  EXPECT_EQ(ts, 1700000000);
+  EXPECT_EQ(note, "save");
+  EXPECT_FALSE(parseHistoryName("nope.conf", ts, note));
+}
+
+TEST(PanelWebServer, InstallScriptTargetsStaging) {
+  using namespace panel::webserver;
+  auto script = buildStagingScript("nginx", "1.26.3", fixedModules(), fixedAddons("nginx"),
+                                   "/www/server/nginx.staging-1.26.3");
+  // The binary keeps the stable prefix and is installed through DESTDIR so the
+  // compiled-in paths stay valid after the staging tree is removed.
+  EXPECT_NE(script.find("--prefix=/www/server/nginx "), std::string::npos);
+  EXPECT_NE(script.find("make install DESTDIR=/www/server/nginx.staging-1.26.3"), std::string::npos);
+  EXPECT_NE(script.find("--with-http_ssl_module"), std::string::npos);
+  EXPECT_NE(script.find("nginx-1.26.3.tar.gz"), std::string::npos);
+  // The active tree is never written by the build itself.
+  EXPECT_EQ(script.find("make install\n"), std::string::npos);
+  EXPECT_EQ(stagingRootOf("nginx", "1.26.3"), "/www/server/nginx.staging-1.26.3/www/server/nginx");
+
+  auto openresty = buildStagingScript("openresty", "1.27.1.2", fixedModules(), {},
+                                      "/www/server/openresty.staging-1.27.1.2");
+  EXPECT_NE(openresty.find("-Wl,-rpath,/www/server/openresty/luajit/lib"), std::string::npos);
+  // OpenResty must never compile the bundled addons again.
+  EXPECT_EQ(openresty.find("--add-module"), std::string::npos);
+
+  auto unit = serviceUnitContent("openresty");
+  EXPECT_NE(unit.find("ExecStart=/www/server/openresty/nginx/sbin/nginx"), std::string::npos);
+}

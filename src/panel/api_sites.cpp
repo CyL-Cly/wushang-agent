@@ -1,6 +1,7 @@
 #include "api.hpp"
 #include "core/audit.hpp"
 #include "dns/records.hpp"
+#include "webserver/manager.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -396,6 +397,12 @@ std::string renderConf(const SiteFields &s, const WebServer &ws) {
 
 std::string siteFile(const WebServer &ws, const std::string &name) { return ws.sitesDir + "/" + name + ".conf"; }
 
+// Stores the configuration currently on disk in the site history store.
+void recordSiteHistory(const WebServer &ws, const std::string &name, const std::string &note) {
+  std::string saved;
+  if (util::readFile(siteFile(ws, name), saved, 2 << 20)) webserver::recordHistory("site", name, saved, note);
+}
+
 void writeWafConfig(const WebServer &ws);
 void writeWafLua(const WebServer &ws);
 
@@ -520,9 +527,23 @@ Response webInfo(Request &req) {
   return Response::ok(j);
 }
 
+// Resolves the web server a request refers to. An explicit `id` (query string
+// or JSON body) selects one of the two servers; without it the currently
+// active one is used.
+WebServer pickWebServer(Request &req) {
+  std::string id = util::trim(req.queryParam("id"));
+  if (id.empty() && req.method != "GET") {
+    auto body = req.json();
+    if (body.isObject()) id = util::trim(body.at("id").str());
+  }
+  if (id.empty()) return detectWebServer();
+  check(webserver::validId(id), "id 只能是 openresty 或 nginx");
+  return makeWebServer(id);
+}
+
 Response webAction(Request &req) {
   auto body = req.json();
-  auto ws = detectWebServer();
+  auto ws = pickWebServer(req);
   check(ws.installed, "尚未安装 OpenResty 或 Nginx，请先到软件管理编译安装");
   std::string action = body.at("action").str();
   Json data = Json::object();
@@ -532,7 +553,8 @@ Response webAction(Request &req) {
   }
   util::ExecResult r;
   std::string unit = ws.isOpenResty ? "openresty" : "wushang-nginx";
-  bool hasUnit = util::exists("/etc/systemd/system/" + unit + ".service");
+  // Without systemd as init (containers) the binary is controlled directly.
+  bool hasUnit = util::isDir("/run/systemd/system") && util::exists("/etc/systemd/system/" + unit + ".service");
   if (action == "start") {
     r = hasUnit ? util::execArgs({"systemctl", "start", unit}, 30) : util::execArgs({ws.bin, "-c", ws.confPath}, 20);
   } else if (action == "stop") {
@@ -555,8 +577,7 @@ Response webAction(Request &req) {
 }
 
 Response webConfigGet(Request &req) {
-  (void)req;
-  auto ws = detectWebServer();
+  auto ws = pickWebServer(req);
   check(ws.installed, "尚未安装 Web 服务器");
   std::string content;
   util::readFile(ws.confPath, content, 4 << 20);
@@ -568,7 +589,7 @@ Response webConfigGet(Request &req) {
 
 Response webConfigSet(Request &req) {
   auto body = req.json();
-  auto ws = detectWebServer();
+  auto ws = pickWebServer(req);
   check(ws.installed, "尚未安装 Web 服务器");
   std::string content = body.at("content").str();
   check(!content.empty(), "配置不能为空");
@@ -583,6 +604,7 @@ Response webConfigSet(Request &req) {
     fail("配置测试失败，已恢复原配置：\n" + out);
   }
   if (webPid(ws)) reloadWeb(ws, false);
+  webserver::recordHistory("main", ws.id, content, "save");
   Json j = Json::object();
   j["output"] = out;
   return Response::ok(j);
@@ -640,6 +662,7 @@ Response sitesCreate(Request &req) {
        std::to_string(s.created)});
   s.id = id;
   applySite(s, ws);
+  recordSiteHistory(ws, s.name, "create");
   Json j = siteJson(s);
   // Optional DNS linkage: create A / AAAA records for every site domain that
   // belongs to an authoritative hosted zone.
@@ -713,6 +736,7 @@ Response sitesUpdate(Request &req) {
               {s.name, s.type, s.domains.dump(), s.root, s.proxyTarget, s.proxyOpts.dump(), s.rewrite.dump(), s.remark,
                std::to_string(s.forceHttps), s.rewriteRules, std::to_string(s.waf), std::to_string(s.id)});
   applySite(s, ws);
+  recordSiteHistory(ws, s.name, "update");
   return Response::ok(siteJson(s));
 }
 
@@ -776,6 +800,7 @@ Response sitesConfigSet(Request &req) {
   }
   db().insert("UPDATE sites SET custom_config=?,custom_conf=? WHERE id=?", {std::to_string(s.customConfig), s.customConf, std::to_string(s.id)});
   applySite(s, ws);
+  recordSiteHistory(ws, s.name, "save");
   Json j = Json::object();
   j["saved"] = true;
   return Response::ok(j);

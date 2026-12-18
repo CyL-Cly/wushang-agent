@@ -247,6 +247,32 @@ done
 check "禁止管理排除的服务" "$(code -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' \
   -H 'Content-Type: application/json' -d '{"unit":"postgresql-test.service","action":"start"}' "$BASE/$ENTRY/api/services/action")" "403"
 
+echo "== Web 服务器管理 =="
+WS_STATUS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/status?id=nginx")"
+check "Web 服务器状态" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/status?id=nginx")" "200"
+printf '%s' "$WS_STATUS" | grep -q '"installed":false' && ok "未安装时状态标记为未安装" || bad "未安装时状态标记错误: $WS_STATUS"
+check "模块目录" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/modules")" "200"
+WSDATA="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/modules")"
+printf '%s' "$WSDATA" | grep -q 'http_ssl' && ok "模块目录包含 SSL 模块" || bad "模块目录缺少 SSL 模块"
+check "版本列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/versions?id=nginx")" "200"
+check "非法版本号被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","version":"1.2;rm -rf /"}' "$BASE/$ENTRY/api/webserver/install")" "400"
+check "未知 Web 服务器被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"apache","version":"1.2.3"}' "$BASE/$ENTRY/api/webserver/install")" "400"
+check "未安装时切换版本被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","version":"1.26.3"}' "$BASE/$ENTRY/api/webserver/switch")" "400"
+check "未安装时回滚被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx"}' "$BASE/$ENTRY/api/webserver/rollback")" "400"
+check "未安装时删除版本被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","version":"1.26.3"}' "$BASE/$ENTRY/api/webserver/version/remove")" "400"
+check "未安装时开机自启被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","enable":true}' "$BASE/$ENTRY/api/webserver/autostart")" "400"
+check "未安装时配置检查被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","content":"events {}"}' "$BASE/$ENTRY/api/webserver/config/test")" "400"
+check "主配置历史列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/config/history?id=nginx")" "200"
+check "主配置历史版本不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/config/revision?id=nginx&ts=1")" "404"
+check "站点配置历史站点不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sites/999999/config/history")" "404"
+
 echo "== 网络访问控制 =="
 # Settings writes must survive the restrictions under test, so they always carry
 # the forwarded client IP and the bound Host header.
