@@ -106,15 +106,18 @@
 
 ### P6 DNS 解析、批量操作、DDNS、故障切换
 
-- [ ] 记录 CRUD（A/AAAA/CNAME/MX/TXT/NS/SRV/CAA）、搜索筛选、复制
-- [ ] 批量添加、修改、删除、替换服务器 IP
-- [ ] TTL、优先级、线路、权重、Cloudflare 代理状态
-- [ ] 导入导出、变更历史、修改前预览、解析检测与冲突检测
-- [ ] DDNS（IPv4/IPv6、网卡、公网 IP 检测、多域名多记录、周期、验证、历史、失败通知）
-- [ ] 健康检查（HTTP/HTTPS/TCP、Host 与 SNI、间隔、超时、状态码与内容匹配）
-- [ ] 故障切换（主备、自动/手动切换、自动回切、冷却时间、历史与告警）
-- [ ] 同一条记录不能同时被 DDNS 与故障切换控制
-- [ ] 单机离线限制说明
+- [x] 记录 CRUD（A/AAAA/CNAME/MX/TXT/NS/SRV/CAA）、搜索筛选、复制（`src/panel/dns/records.{hpp,cpp}`、`src/panel/api_dns.cpp`）
+- [x] 批量添加、修改、删除、替换服务器 IP（`/api/dns/records/batch`、`/api/dns/records/replace-ip`）
+- [x] TTL、优先级、线路、权重、Cloudflare 代理状态（服务商不支持字段通过 `unsupported_fields` 明确返回）
+- [x] 导入导出、变更历史、修改前预览（`dry_run`）、解析检测与冲突检测
+- [x] 网站创建联动创建解析记录（`create_dns` + `dns_ip`）
+- [x] DDNS（IPv4/IPv6、网卡、公网 IP 检测、多域名多记录、周期、验证、历史、失败告警日志；`src/panel/dns/automation.cpp`）
+- [x] 健康检查（HTTP/HTTPS/TCP、直连目标 IP 并保留 Host 与 SNI、间隔、超时、状态码与内容匹配）
+- [x] 故障切换（主备、自动/手动切换、自动回切、冷却时间、历史与告警日志）
+- [x] 同一条记录不能同时被 DDNS 与故障切换控制
+- [x] 单机离线限制说明（接口 `note` 字段与 `docs/dns-automation.md`）
+- [ ] DNS 页面前端界面（P2 Vue 3 前端重构时实现）
+- [ ] 四家真实凭据下的实机联调（受外部条件限制，待用户提供授权测试账号与域名）
 
 ### P7 Nginx、OpenResty 及网站管理
 
@@ -249,3 +252,6 @@
 | 2026-12-18 | P3 完成：DNS 凭据加密存储与轮换、持久化后台任务系统（8 状态、互斥锁、重启恢复、日志脱敏）；迁移升至 v7；`ctest` 通过，`panel_smoke.sh` 43/43 通过 |
 | 2026-12-18 | P4 完成：统一 `DnsProvider` 层（四家 + 旧版 DNSPod / GoDaddy 完整分页、签名、权限与限流识别、解析记录与 DNS-01 验证记录）、域名同步（首次/6 小时/立即）、多账号归属冲突判定、`dns_zones` 落库；迁移升至 v8；新增 9 项 DNS 单元测试，`ctest` 通过，`panel_smoke.sh` 43/43 通过；四家真实凭据联调待用户提供 |
 | 2026-12-18 | P5 完成（后端）：`dns/catalog` + `ssl/cert` + `ssl/issue`；每个域名独立 `主域名 + 泛域名` 签发任务、acme.sh 固定版本与生产/测试隔离、有效证书跳过、任务锁与最多两个并行任务、重启恢复与中断证书修复、版本化目录与原子切换、精确部署匹配 + staging/配置测试/重载/回滚/实际指纹校验、自动续期 + systemd timer 兜底、14/7/3/1 告警、手动上传/下载/版本/回滚/批量操作、面板自身证书绑定；迁移升至 v9；新增 8 项 SSL 单元测试与任务限流测试，`ctest` 通过（单元 61 项中 59 通过、2 跳过），`panel_smoke.sh` 60/60 通过；实机验证覆盖手动上传、版本回滚、部署匹配规则、失败记录、acme.sh 3.1.0 自动安装、崩溃后任务恢复、面板证书绑定后实际提供的新指纹；真实 DNS 凭据与成功签发、真实站点部署仍待外部条件 |
+| 2026-12-18 | 检查点 `checkpoint/before-p6-continue`：接收并提交工作区已有并行改动（DNS 记录 WIP、面板安装/升级脚本、`health` 命令、`panel-web` 脚手架） |
+| 2026-12-18 | cnb 编译机（Debian 13，20 核 40G）安装构建依赖并跑通基线：Release 构建通过、`ctest` 通过、`panel_smoke.sh` 60/60；修复 Debian 13 / g++14 下 `api_terminal.cpp` 缺少 `<algorithm>` 的编译错误 |
+| 2026-12-18 | P6 完成（后端）：接入 DNS 解析记录模块（`dns/records`、`api_dns.cpp` 路由 + `create_dns` 建站联动、迁移 v10 `dns_record_history`）；新增 `dns/automation`（DDNS 公网/网卡地址检测、周期更新、解析验证、历史与失败告警日志；直连目标 IP 的健康检查含 Host/SNI；主备故障切换、冷却、回切、手动切换、手动模式、DDNS 与故障切换互斥）；`api_dns_auto.cpp` 提供 `/api/dns/records/*`、`/api/dns/ddns/*`、`/api/dns/health`、`/api/dns/failover/*`；迁移升至 v11（`ddns_rules`、`ddns_history`、`failover_rules`、`failover_history`、`health_checks`）；新增 8 项 DNS 单元测试（记录校验/冲突、CRUD/替换/历史、状态码匹配、地址检测、DDNS 变化才提交、故障切换/回切、冷却/手动/互斥、本地真实 HTTP/TCP 探测）；`unit` 69 项中 67 通过、2 跳过（原有跳过），`panel_smoke.sh` 80/80 通过；`docs/dns-automation.md` 说明接口与单机离线限制；四家真实凭据实机联调与 DNS 页面（P2 前端）仍待后续 |

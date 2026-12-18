@@ -171,6 +171,33 @@ else
   echo "  [SKIP] 证书中心（缺少 openssl 或 python3）"
 fi
 
+echo "== DNS 解析与自动化 =="
+api_post() { code -X POST -H "Authorization: Bearer ${2:-$TOKEN}" -H 'Content-Type: application/json' -H 'X-Wushang: 1' -d "$3" "$BASE/$ENTRY$1"; }
+check "记录列表缺少 zone_id" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/records")" "400"
+check "记录列表域名不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/records?zone_id=999999")" "404"
+check "记录导出域名不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/records/export?zone_id=999999")" "404"
+check "记录历史域名不存在" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/records/history?zone_id=999999")" "404"
+check "新增记录缺少 zone_id" "$(api_post /api/dns/records '' '{"name":"www","type":"A","value":"1.2.3.4"}')" "400"
+check "批量操作域名不存在" "$(api_post /api/dns/records/batch '' '{"zone_id":999999,"op":"delete","ids":[]}')" "404"
+check "替换 IP 缺少参数" "$(api_post /api/dns/records/replace-ip '' '{"zone_id":999999,"old_ip":"1.1.1.1","new_ip":"2.2.2.2"}')" "404"
+RESOLVE="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"domain":"localhost","type":"A"}' "$BASE/$ENTRY/api/dns/records/check")"
+printf '%s' "$RESOLVE" | grep -q '"domain":"localhost"' && ok "解析检测返回结果" || bad "解析检测异常: $RESOLVE"
+check "只读账号不能新增 DNS 记录" "$(api_post /api/dns/records "$RTOKEN" '{"zone_id":1,"name":"www","type":"A","value":"1.2.3.4"}')" "403"
+check "DDNS 规则列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/ddns")" "200"
+DDNSLIST="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/ddns")"
+printf '%s' "$DDNSLIST" | grep -q '单机模式限制' && ok "DDNS 列表包含离线限制说明" || bad "DDNS 列表缺少说明"
+check "DDNS 创建缺少 zone_id" "$(api_post /api/dns/ddns '' '{"name":"home","type":"A"}')" "400"
+check "DDNS 创建不存在的域名" "$(api_post /api/dns/ddns '' '{"zone_id":999999,"name":"home","type":"A"}')" "404"
+check "只读账号不能创建 DDNS 规则" "$(api_post /api/dns/ddns "$RTOKEN" '{"zone_id":1,"name":"home","type":"A"}')" "403"
+check "健康检查列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/health")" "200"
+check "故障切换策略列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/failover")" "200"
+FAILOVERLIST="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/dns/failover")"
+printf '%s' "$FAILOVERLIST" | grep -q '单机模式限制' && ok "故障切换列表包含离线限制说明" || bad "故障切换列表缺少说明"
+check "故障切换创建缺少 zone_id" "$(api_post /api/dns/failover '' '{"name":"www","type":"A","primary_ip":"1.1.1.1"}')" "400"
+check "故障切换策略不存在" "$(api_post /api/dns/failover/999999/check '' '{}')" "404"
+check "只读账号不能创建故障切换策略" "$(api_post /api/dns/failover "$RTOKEN" '{"zone_id":1}')" "403"
+
 echo "== 会话 =="
 check "列出会话" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")" "200"
 SESSIONS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")"

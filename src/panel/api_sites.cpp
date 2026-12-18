@@ -1,4 +1,6 @@
 #include "api.hpp"
+#include "core/audit.hpp"
+#include "dns/records.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -638,7 +640,44 @@ Response sitesCreate(Request &req) {
        std::to_string(s.created)});
   s.id = id;
   applySite(s, ws);
-  return Response::ok(siteJson(s));
+  Json j = siteJson(s);
+  // Optional DNS linkage: create A / AAAA records for every site domain that
+  // belongs to an authoritative hosted zone.
+  if (body.at("create_dns").asBool()) {
+    std::string ip = util::trim(body.at("dns_ip").str());
+    if (ip.empty()) ip = getSetting("server_ip");
+    Json created = Json::array(), errors = Json::array();
+    int count = 0, errorCount = 0;
+    std::set<std::string> seenZones;
+    for (auto &d : s.domains.arr()) {
+      std::string host, port;
+      splitDomain(d.str(), host, port);
+      if (host.rfind("*.", 0) == 0) continue;
+      dns::ZoneRef zone;
+      std::string err;
+      if (!dns::findZoneForHost(host, zone, err)) continue;
+      seenZones.insert(zone.id);
+      std::vector<std::string> one = {host};
+      std::vector<std::string> recErrors;
+      int n = dns::createSiteRecords(zone, one, ip, req.user, recErrors);
+      count += n;
+      if (n > 0) created.push(host);
+      for (auto &e : recErrors) {
+        errors.push(e);
+        errorCount++;
+      }
+    }
+    if (!seenZones.empty()) {
+      auditLog("dns.site-records", "site:" + std::to_string(s.id), errorCount == 0 ? "ok" : "warn",
+               "创建 " + std::to_string(count) + " 条解析记录，失败 " + std::to_string(errorCount), &req);
+    }
+    Json dnsInfo = Json::object();
+    dnsInfo["created"] = created;
+    dnsInfo["errors"] = errors;
+    dnsInfo["count"] = count;
+    j["dns"] = dnsInfo;
+  }
+  return Response::ok(j);
 }
 
 Response sitesDetail(Request &req) {

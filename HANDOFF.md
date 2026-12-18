@@ -6,10 +6,10 @@
 
 - 分支：`feat/server-panel`
 - 起点：`660a2bb`（`feat(panel): server panel subcommand with sites, files, security, docker, terminal and web UI`）
-- 检查点标签：`checkpoint/pre-server-panel-dev`
-- 当前阶段：**P5（后端）完成，下一步 P2 前端重构 / P6 DNS 解析、DDNS、故障切换**
-- 注意：同一工作区还有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 前端脚手架等），本次提交只纳入 P5 相关文件，其余保持未提交状态。
-- P5 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环、已安装 Web 服务器下的真实站点部署均未实机验证。
+- 检查点标签：`checkpoint/pre-server-panel-dev`、`checkpoint/before-p6-continue`（d7b495b+，接收工作区并行改动）
+- 当前阶段：**P6（后端）完成，下一步 P2 前端重构 / P7 Nginx、OpenResty 与网站管理**
+- 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
+- P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环、已安装 Web 服务器下的真实站点部署，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。
 
 
 ## 2. 环境与构建
@@ -17,8 +17,26 @@
 | 用途 | 主机 | 说明 |
 |---|---|---|
 | 开发 | 本地 Windows | `E:\code\multi-platform\wushang\agent` |
-| 编译/测试 | `ssh hs`（Ubuntu 24.04） | 源码同步到 `/root/ws-src`，构建目录 `/root/ws-src/build/linux` |
-| 多发行版验证 | `ssh cnb-e7d-…@cnb.space` | 无本地工具链，用 Docker 容器构建 |
+| **首选编译/测试** | `ssh cnb-e7d-…@cnb.space`（Debian 13，20 核 40G） | 源码同步到 `/root/ws-src`，构建目录 `/root/ws-src/build/linux`（Ninja）；已安装全部构建依赖，可直接实机运行冒烟测试 |
+| 兼容验证 | `ssh hs`（Ubuntu 24.04，2 核 2G） | 源码同步到 `/root/ws-src`，同样可构建（旧记录保留） |
+
+cnb 编译机已安装（2026-12-18）：
+```bash
+apt-get install -y build-essential cmake ninja-build pkg-config protobuf-compiler \
+  libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
+  libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
+  libargon2-dev libidn2-dev zip unzip tar curl wget ca-certificates git sqlite3 openssl
+```
+同步/构建（本地 Windows，先打包再 scp，避免管道 tar 在 Windows 下失败）：
+```powershell
+$t="$env:TEMP\ws-src.tgz"
+tar -czf $t --exclude=./.git --exclude=./build --exclude=./build-* --exclude=./dist `
+  --exclude=./vcpkg_installed --exclude=./nezha-agent-linux --exclude=./panel-web/node_modules `
+  --exclude=./宝塔面板页面 --exclude=./.signature -C E:\code\multi-platform\wushang\agent .
+scp $t cnb-…:/tmp/ws-src.tgz
+ssh cnb-… 'tar -xzf /tmp/ws-src.tgz -C /root/ws-src && cd /root/ws-src && cmake --build build/linux -j20'
+```
+首次配置：`cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`。测试二进制 `./build/linux/unit`（直接运行，ctest 也通过），冒烟 `bash tests/panel_smoke.sh ./build/linux/wushang-agent`（默认 18999 端口，独立临时 data-dir）。
 
 **2026-12-18 更新：`hs` 已被重置**（主机名 `huoshangz`，SSH 主机指纹已变更，本地 `known_hosts` 中该主机旧记录已替换）。
 重置后需要重新安装构建依赖（已执行）：
@@ -151,10 +169,29 @@ ctest --test-dir build/linux --output-on-failure
 - 错误消息求值顺序：`check(fn(err), "…" + err)` 可能在 `err` 填充前构造消息，实际返回空错误；改为先保存 bool 再构造消息。
 - 部署校验并发上限：原先任务线程一启动就标记 `running`，排队任务被显示为运行中；改为按 kind 限流，等待中的任务保持 `pending`。
 
-## 3.7 仍未完成
+## 3.7 P6 实现要点
+
+- 新增 `src/panel/api_dns_auto.{hpp,cpp}`：DDNS、健康检查、故障切换全部 HTTP 接口，并在 `registerDnsRoutes()` 末尾调用 `registerDnsAutomationRoutes()`。
+- 新增 `src/panel/dns/records.{hpp,cpp}`（来自并行 WIP，本次接入并补测试）：记录规范化/校验（A/AAAA/CNAME/MX/TXT/NS/SRV/CAA）、冲突检测（CNAME 互斥 / 重复）、缓存 `dns_records` 刷新、CRUD（华为云多值记录集按值合并/拆分）、`replaceAddress`、`createSiteRecords`、`findZoneForHost`、解析检测 `resolveCheck`（dig/nslookup 回退）、`dns_record_history` 历史。
+- `api_dns.cpp` 注册 `/api/dns/records`（GET/POST）、`/sync`、`/batch`、`/import`、`/export`、`/history`、`/check`、`/replace-ip`、`/:id`（POST/DELETE）；静态路径先于 `:id` 注册。
+- `api_sites.cpp` `sitesCreate` 支持 `create_dns: true`：对站点域名逐个匹配已同步托管域名（最长后缀、`authoritative=1`、`lost=0`）并创建 A/AAAA 记录（IP 取 `dns_ip`，否则取设置 `server_ip`），返回 `dns.created/errors/count`。
+- 新增 `src/panel/dns/automation.{hpp,cpp}`：
+  - 地址检测 `detectAddress`：`public4` / `public6` 通过可注入的 HTTP 获取器（默认 curl，多回显服务依次尝试，禁用代理）；`interface` 通过 `getifaddrs` 读取指定网卡或默认路由网卡（IPv6 跳过链路本地/回环）。
+  - DDNS `runDdnsRule`：检测地址 → 刷新记录 → 相同地址跳过不提交 → 变化则更新（不存在则创建）→ `resolveCheck` 验证 → `ddns_history` + `last_ip/last_change/last_result`；失败写 `logs/notifications.log`。
+  - 健康检查 `probeTarget`：HTTP/HTTPS 使用 curl `CURLOPT_RESOLVE` 把域名固定到目标 IP（保留 Host 与 TLS SNI），不跟随重定向、不校验证书，支持状态码（单值/范围/列表，空=2xx/3xx）与响应体包含匹配；TCP 为非阻塞 connect + poll；探测函数可注入以便测试。
+  - 故障切换 `evaluateFailoverRule`：始终探测主 IP；连续失败达 `fail_threshold` 且不在冷却期 → 自动切到第一个备用 IP；主服务器连续恢复达 `recover_threshold` 且开启 `auto_failback` → 自动回切；`manual` 模式只检测不改记录；`manualSwitchFailover` 手动切换；结果写入 `failover_history` 与 `health_checks`（每策略保留最近 1000 条）。
+  - 互斥 `checkRecordControlConflict`：同一（zone_id, name, type）不能同时存在 DDNS 规则与故障切换策略，创建时校验。
+  - 调度 `startAutomationScheduler()`：15 秒后开始，每 5 秒执行一次到期规则；已接入 `startDnsSchedulers()`。
+- 迁移 v10 `dns_record_history`、v11 `dns-automation`（`ddns_rules`、`ddns_history`、`failover_rules`、`failover_history`、`health_checks`）；`schemaVersion()` = 11。
+- 测试：`tests/panel.cpp` 新增 `PanelDnsRecords.*`（2 项）与 `PanelDnsAutomation.*`（6 项）；`tests/panel_smoke.sh` 新增 20 项 DNS 记录/DDNS/故障切换接口校验（总计 80 项）。`docs/dns-automation.md` 记录接口、字段默认值与单机离线限制。
+- 修复 Debian 13 / g++14 下 `api_terminal.cpp` 缺少 `<algorithm>` 的编译错误（`std::clamp`）。
+
+## 3.8 仍未完成
 
 - 已知问题 #13 / #14：见 `PLAN.md` 第三节（#1–#7、#12 在 P1/P3/P4 修复，#8–#11 在 P5 修复）。
 - 四家 DNS 真实凭据与授权测试域名仍未提供：真实域名自动发现、真实 DNS-01 验证、真实成功签发、主域名/泛域名同名 TXT 共存、续期闭环、站点部署后实际 HTTPS 指纹均未实机验证（当前只验证到 staging CA 的失败路径与固定版本安装）。
+- 真实服务商下的解析记录写入、DDNS 更新、故障切换切换均只用模拟 API 与本地探测验证；失败通知目前只写入 `logs/notifications.log`，SMTP / Webhook 告警渠道在 P13 实现后接入。
+- 域名同步、证书、DDNS、故障切换、证书中心的前端界面待 P2 实现。
 - 已安装 Web 服务器环境下的真实站点部署验收未完成（当前验证的是无 Web 服务器时的安全失败、锁定跳过与覆盖规则）。
 - systemd timer 兜底（`dnsRenewalInstall`）与 `renew.request` 触发路径未在 hs 上实机验证。
 - 证书中心前端界面待 P2 实现。
@@ -197,12 +234,12 @@ ctest --test-dir build/linux --output-on-failure
 
 ## 6. 下一个阶段
 
-P5 后端已完成。下一步 **P2 前端重构** 与 **P6 DNS 解析 / DDNS / 故障切换**；P5 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署）等待外部条件。
+P6 后端已完成。下一步 **P2 前端重构** 与 **P7 Nginx、OpenResty 及网站管理**；P5/P6 剩余的实机验收（四家真实凭据、成功签发与续期闭环、真实站点部署、真实记录写入/DDNS/故障切换）等待外部条件。
 
-1. P2：Vue 3 + Vite + Naive UI 重构，产物内嵌二进制；证书中心、DNS 账号等界面随前端一并落地。
-2. P6：DNS 解析记录管理（复用 `DnsProvider` 记录接口）、批量操作、DDNS、解析监控与故障切换。
-3. P5 补充验收：提供四家 DNS 真实凭据与授权测试域名后，完成真实签发、同名 TXT 共存、续期闭环与站点实际 HTTPS 验收；安装 Web 服务器后验证真实部署与回滚。
-4. 后续：P7 网站与 Web 服务器、P8 多语言项目、P9 文件与终端、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
+1. P2：Vue 3 + Vite + Naive UI 重构，产物内嵌二进制；DNS 账号、DNS 解析、DDNS、故障切换、证书中心等界面随前端一并落地。
+2. P7：Nginx/OpenResty 版本安装、切换、配置管理；网站管理完善。
+3. 后续：P8 多语言项目、P9 文件与终端、P10 Docker/软件商店/Redis、P11 安全与 WAF、P12 防篡改、P13 监控日志告警、P14 计划任务与备份、P15 设置与账号、P16 安装升级、P17 文档与发布。
+4. 补充验收：取得授权测试账号与域名后，完成真实签发/续期/同名 TXT 共存/真实站点 HTTPS，以及真实服务商下的解析记录写入、DDNS 与故障切换。
 
 ## 6.1 协作提醒
 

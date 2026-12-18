@@ -3,8 +3,10 @@
 #include "api.hpp"
 #include "auth.hpp"
 #include "crypto.hpp"
+#include "dns/automation.hpp"
 #include "dns/credentials.hpp"
 #include "dns/provider.hpp"
+#include "dns/records.hpp"
 #include "dns/sync.hpp"
 #include "migrations.hpp"
 #include "ssl/cert.hpp"
@@ -18,6 +20,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <set>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -928,6 +933,614 @@ TEST(PanelSsl, VersionedStoreInstallsActivatesAndPrunes) {
   EXPECT_TRUE(util::isDir(ssl::domainDir(domain) + "/" + v1));
   EXPECT_LE(ssl::listVersions(domain).size(), 3u);
   EXPECT_TRUE(ssl::readCertInfo(ssl::currentCertPath(domain)).valid);
+}
+
+// ------------------------- DNS records -------------------------
+
+TEST(PanelDnsRecords, NamesValidationAndConflicts) {
+  dns::ZoneRef zone;
+  zone.domain = "example.com";
+  zone.provider = "cloudflare";
+  std::string err;
+  EXPECT_EQ(dns::normalizeRecordName(zone, "@", err), "example.com");
+  EXPECT_EQ(dns::normalizeRecordName(zone, "www", err), "www.example.com");
+  EXPECT_EQ(dns::normalizeRecordName(zone, "API.Example.COM.", err), "api.example.com");
+  EXPECT_EQ(dns::normalizeRecordName(zone, "www.other.com", err), "");
+  EXPECT_FALSE(err.empty());
+
+  dns::Record a;
+  a.type = "A";
+  a.name = "www";
+  a.value = "1.2.3.4";
+  EXPECT_TRUE(dns::validateRecord(zone, a, err)) << err;
+  a.value = "999.1.1.1";
+  EXPECT_FALSE(dns::validateRecord(zone, a, err));
+  a.type = "AAAA";
+  a.value = "2001:db8::1";
+  EXPECT_TRUE(dns::validateRecord(zone, a, err)) << err;
+  a.value = "1.2.3.4";
+  EXPECT_FALSE(dns::validateRecord(zone, a, err));
+  dns::Record mx;
+  mx.type = "MX";
+  mx.name = "@";
+  mx.value = "mail.example.com";
+  EXPECT_TRUE(dns::validateRecord(zone, mx, err)) << err;
+  mx.value = "not a host";
+  EXPECT_FALSE(dns::validateRecord(zone, mx, err));
+  dns::Record txt;
+  txt.type = "TXT";
+  txt.name = "@";
+  txt.value = "v=spf1 -all";
+  txt.ttl = 5;
+  EXPECT_FALSE(dns::validateRecord(zone, txt, err));
+  txt.ttl = 300;
+  EXPECT_TRUE(dns::validateRecord(zone, txt, err)) << err;
+
+  std::vector<dns::Record> existing;
+  dns::Record cname;
+  cname.id = "r1";
+  cname.type = "CNAME";
+  cname.name = "www.example.com";
+  cname.value = "target.example.com";
+  existing.push_back(cname);
+  a.name = "www.example.com";
+  auto conflicts = dns::detectConflicts(existing, a, "");
+  ASSERT_EQ(conflicts.size(), 1u);
+  EXPECT_EQ(conflicts[0].kind, "cname");
+  // The record being edited is ignored, and an identical record is a duplicate.
+  dns::Record dup = cname;
+  dup.id = "r2";
+  auto dups = dns::detectConflicts(existing, dup, "");
+  ASSERT_EQ(dups.size(), 1u);
+  EXPECT_EQ(dups[0].kind, "duplicate");
+  EXPECT_TRUE(dns::detectConflicts(existing, dup, "r1").empty());
+}
+
+TEST(PanelDnsRecords, CrudReplaceAndHistory) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+  db().exec("DELETE FROM dns_record_history");
+  db().exec("DELETE FROM dns_records");
+  db().exec("DELETE FROM dns_zones");
+  db().exec("DELETE FROM dns_accounts");
+  int64_t acc = db().insert("INSERT INTO dns_accounts(name,type,credentials,remark,created) VALUES(?,?,?,?,?)",
+                            {"记录测试", "cloudflare", "", "", std::to_string(util::nowSec())});
+  Json cred = Json::object();
+  cred["api_token"] = "tok";
+  dns::storeCredentials(std::to_string(acc), cred);
+  int64_t zoneRow = db().insert(
+      "INSERT INTO dns_zones(account_id,domain,zone_id,provider,status,authoritative,auto_issue,lost,synced_at,created) "
+      "VALUES(?,?,?,?,?,1,1,0,0,0)",
+      {std::to_string(acc), "example.com", "zone-1", "cloudflare", "active"});
+
+  struct Rec {
+    std::string id, type, name, content;
+    int ttl = 300;
+  };
+  std::vector<Rec> store;
+  int nextId = 1;
+  StubHttp stub;
+  stub.handler = [&](const std::string &method, const std::string &url, const std::vector<std::string> &,
+                     const std::string &body) {
+    Json j = Json::object();
+    j["success"] = true;
+    auto recJson = [](const Rec &r) {
+      Json x = Json::object();
+      x["id"] = r.id;
+      x["type"] = r.type;
+      x["name"] = r.name;
+      x["content"] = r.content;
+      x["ttl"] = r.ttl;
+      x["priority"] = 0;
+      x["proxied"] = false;
+      return x;
+    };
+    if (url.find("/dns_records") != std::string::npos) {
+      if (method == "GET") {
+        Json arr = Json::array();
+        for (auto &r : store) arr.push(recJson(r));
+        j["result"] = arr;
+        Json info = Json::object();
+        info["total_pages"] = 1;
+        j["result_info"] = info;
+        return jsonResponse(j);
+      }
+      Json b = Json::parseOr(body, Json::object());
+      if (method == "POST") {
+        Rec r;
+        r.id = "rec-" + std::to_string(nextId++);
+        r.type = b.at("type").str();
+        r.name = b.at("name").str();
+        r.content = b.at("content").str();
+        r.ttl = int(b.at("ttl").asInt());
+        store.push_back(r);
+      } else if (method == "PUT") {
+        for (auto &r : store)
+          if (url.find("/" + r.id) != std::string::npos) {
+            r.type = b.at("type").str();
+            r.name = b.at("name").str();
+            r.content = b.at("content").str();
+          }
+      } else if (method == "DELETE") {
+        for (auto it = store.begin(); it != store.end(); ++it)
+          if (url.find("/" + it->id) != std::string::npos) {
+            store.erase(it);
+            break;
+          }
+      }
+      j["result"] = Json::object();
+      return jsonResponse(j);
+    }
+    dns::HttpResponse r;
+    r.code = 500;
+    r.body = "{}";
+    return r;
+  };
+  stub.install();
+
+  dns::ZoneRef zone;
+  std::string err;
+  ASSERT_TRUE(dns::loadZone(std::to_string(zoneRow), zone, err)) << err;
+  EXPECT_EQ(zone.domain, "example.com");
+  EXPECT_EQ(zone.provider, "cloudflare");
+
+  dns::Record rec;
+  rec.type = "A";
+  rec.name = "www";
+  rec.value = "1.2.3.4";
+  rec.ttl = 300;
+  ASSERT_TRUE(dns::createRecord(zone, rec, "admin", err)) << err;
+  ASSERT_EQ(store.size(), 1u);
+  EXPECT_EQ(store[0].name, "www.example.com");
+
+  std::vector<dns::Record> live;
+  ASSERT_TRUE(dns::refreshRecords(zone, live, err)) << err;
+  ASSERT_EQ(live.size(), 1u);
+  EXPECT_EQ(live[0].name, "www.example.com");
+  EXPECT_EQ(dns::cachedRecords(zone).size(), 1u);
+
+  dns::Record upd = live[0];
+  upd.value = "1.2.3.5";
+  ASSERT_TRUE(dns::updateRecord(zone, upd, "1.2.3.4", "admin", err)) << err;
+  EXPECT_EQ(store[0].content, "1.2.3.5");
+
+  // Replacing an address previews first and only changes on the real run.
+  dns::ReplaceSummary preview;
+  ASSERT_TRUE(dns::replaceAddress(zone, "1.2.3.5", "5.6.7.8", true, preview, err)) << err;
+  EXPECT_EQ(preview.matched, 1);
+  EXPECT_EQ(preview.changed, 0);
+  EXPECT_EQ(store[0].content, "1.2.3.5");
+  dns::ReplaceSummary applied;
+  ASSERT_TRUE(dns::replaceAddress(zone, "1.2.3.5", "5.6.7.8", false, applied, err)) << err;
+  EXPECT_EQ(applied.changed, 1);
+  EXPECT_EQ(store[0].content, "5.6.7.8");
+  EXPECT_FALSE(dns::replaceAddress(zone, "1.2.3.5", "not-an-ip", false, applied, err));
+
+  ASSERT_TRUE(dns::deleteRecord(zone, "rec-1", "", "admin", err)) << err;
+  EXPECT_TRUE(store.empty());
+
+  auto hist = db().query("SELECT action FROM dns_record_history WHERE zone_id=? ORDER BY id", {std::to_string(zoneRow)});
+  ASSERT_EQ(hist.size(), 4u);
+  EXPECT_EQ(hist[0].get("action"), "create");
+  EXPECT_EQ(hist[1].get("action"), "update");
+  EXPECT_EQ(hist[2].get("action"), "replace-ip");
+  EXPECT_EQ(hist[3].get("action"), "delete");
+}
+
+// ------------------------- DNS automation (DDNS / failover) -------------------------
+
+namespace {
+
+// Cloudflare record store shared by the DDNS and failover tests.
+struct CfRecord {
+  std::string id, type, name, content;
+  int ttl = 300;
+};
+
+struct CfRecordStub {
+  StubHttp http;
+  std::vector<CfRecord> store;
+  int nextId = 1;
+  int creates = 0, updates = 0, deletes = 0;
+
+  CfRecordStub() {
+    http.handler = [this](const std::string &method, const std::string &url, const std::vector<std::string> &,
+                          const std::string &body) {
+      Json j = Json::object();
+      j["success"] = true;
+      if (method == "GET") {
+        Json arr = Json::array();
+        for (auto &r : store) {
+          Json x = Json::object();
+          x["id"] = r.id;
+          x["type"] = r.type;
+          x["name"] = r.name;
+          x["content"] = r.content;
+          x["ttl"] = r.ttl;
+          x["priority"] = 0;
+          x["proxied"] = false;
+          arr.push(x);
+        }
+        j["result"] = arr;
+        Json info = Json::object();
+        info["total_pages"] = 1;
+        j["result_info"] = info;
+        return jsonResponse(j);
+      }
+      Json b = Json::parseOr(body, Json::object());
+      if (method == "POST") {
+        CfRecord r;
+        r.id = "rec-" + std::to_string(nextId++);
+        r.type = b.at("type").str();
+        r.name = b.at("name").str();
+        r.content = b.at("content").str();
+        r.ttl = 300;
+        store.push_back(r);
+        creates++;
+      } else if (method == "PUT") {
+        for (auto &r : store)
+          if (url.find("/" + r.id) != std::string::npos) {
+            r.type = b.at("type").str();
+            r.name = b.at("name").str();
+            r.content = b.at("content").str();
+          }
+        updates++;
+      } else if (method == "DELETE") {
+        for (auto it = store.begin(); it != store.end(); ++it)
+          if (url.find("/" + it->id) != std::string::npos) {
+            store.erase(it);
+            break;
+          }
+        deletes++;
+      }
+      j["result"] = Json::object();
+      return jsonResponse(j);
+    };
+    http.install();
+  }
+  ~CfRecordStub() {}
+};
+
+int64_t seedZone(const std::string &domain, const std::string &zoneKey) {
+  db().exec("DELETE FROM dns_record_history");
+  db().exec("DELETE FROM dns_records");
+  db().exec("DELETE FROM dns_zones");
+  db().exec("DELETE FROM dns_accounts");
+  db().exec("DELETE FROM ddns_rules");
+  db().exec("DELETE FROM ddns_history");
+  db().exec("DELETE FROM failover_rules");
+  db().exec("DELETE FROM failover_history");
+  db().exec("DELETE FROM health_checks");
+  int64_t acc = db().insert("INSERT INTO dns_accounts(name,type,credentials,remark,created) VALUES(?,?,?,?,?)",
+                            {"自动化测试", "cloudflare", "", "", std::to_string(util::nowSec())});
+  Json cred = Json::object();
+  cred["api_token"] = "tok";
+  dns::storeCredentials(std::to_string(acc), cred);
+  return db().insert("INSERT INTO dns_zones(account_id,domain,zone_id,provider,status,authoritative,auto_issue,lost,"
+                     "synced_at,created) VALUES(?,?,?,?,?,1,1,0,0,0)",
+                     {std::to_string(acc), domain, zoneKey, "cloudflare", "active"});
+}
+
+struct FetcherGuard {
+  ~FetcherGuard() { dns::setHttpFetcher(nullptr); }
+};
+struct ProbeGuard {
+  ~ProbeGuard() { dns::setProbe(nullptr); }
+};
+
+} // namespace
+
+TEST(PanelDnsAutomation, StatusMatching) {
+  EXPECT_TRUE(dns::statusMatches("", 200));
+  EXPECT_TRUE(dns::statusMatches("", 302));
+  EXPECT_FALSE(dns::statusMatches("", 404));
+  EXPECT_TRUE(dns::statusMatches("200", 200));
+  EXPECT_FALSE(dns::statusMatches("200", 201));
+  EXPECT_TRUE(dns::statusMatches("200-299", 204));
+  EXPECT_FALSE(dns::statusMatches("200-299", 302));
+  EXPECT_TRUE(dns::statusMatches("200, 204", 204));
+  EXPECT_FALSE(dns::statusMatches("200, 204", 500));
+}
+
+TEST(PanelDnsAutomation, AddressDetection) {
+  FetcherGuard guard;
+  std::string current = "203.0.113.10";
+  dns::setHttpFetcher([&](const std::string &, int, std::string &body, std::string &) {
+    body = current + "\n";
+    return true;
+  });
+  std::string err;
+  EXPECT_EQ(dns::detectAddress("public4", "", "A", err), "203.0.113.10");
+  // IPv4 source cannot feed an AAAA record and an invalid reply is rejected.
+  EXPECT_EQ(dns::detectAddress("public4", "", "AAAA", err), "");
+  EXPECT_FALSE(err.empty());
+  current = "not-an-ip";
+  EXPECT_EQ(dns::detectAddress("public4", "", "A", err), "");
+  EXPECT_FALSE(err.empty());
+  // Loopback interface lookup works without external services.
+  EXPECT_EQ(dns::detectAddress("interface", "lo", "A", err), "127.0.0.1");
+  EXPECT_EQ(dns::detectAddress("interface", "no-such-iface0", "A", err), "");
+  EXPECT_EQ(dns::detectAddress("bogus", "", "A", err), "");
+}
+
+TEST(PanelDnsAutomation, DdnsUpdatesOnlyWhenAddressChanges) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+  int64_t zoneId = seedZone("example.com", "zone-d");
+  CfRecordStub cf;
+  FetcherGuard guard;
+  std::string current = "203.0.113.10";
+  dns::setHttpFetcher([&](const std::string &, int, std::string &body, std::string &) {
+    body = current;
+    return true;
+  });
+  auto accRows = db().query("SELECT account_id FROM dns_zones WHERE id=?", {std::to_string(zoneId)});
+  ASSERT_FALSE(accRows.empty());
+  int64_t ruleId = db().insert(
+      "INSERT INTO ddns_rules(zone_id,account_id,record_id,name,type,source,iface,interval,enabled,created,updated) "
+      "VALUES(?,?,?,?,?,?,?,?,1,0,0)",
+      {std::to_string(zoneId), accRows[0].get("account_id"), "", "home.example.com", "A", "public4", "", "300"});
+
+  auto first = dns::runDdnsRule(ruleId);
+  EXPECT_TRUE(first.ok) << first.message;
+  EXPECT_TRUE(first.changed);
+  EXPECT_EQ(first.ip, "203.0.113.10");
+  ASSERT_EQ(cf.store.size(), 1u);
+  EXPECT_EQ(cf.store[0].name, "home.example.com");
+  EXPECT_EQ(cf.store[0].content, "203.0.113.10");
+  EXPECT_EQ(cf.creates, 1);
+
+  // Same address again: no write is sent.
+  auto second = dns::runDdnsRule(ruleId);
+  EXPECT_TRUE(second.ok) << second.message;
+  EXPECT_TRUE(second.skipped);
+  EXPECT_FALSE(second.changed);
+  EXPECT_EQ(cf.creates, 1);
+  EXPECT_EQ(cf.updates, 0);
+
+  // New address: the existing record is updated in place.
+  current = "203.0.113.20";
+  auto third = dns::runDdnsRule(ruleId);
+  EXPECT_TRUE(third.ok) << third.message;
+  EXPECT_TRUE(third.changed);
+  EXPECT_EQ(cf.updates, 1);
+  ASSERT_EQ(cf.store.size(), 1u);
+  EXPECT_EQ(cf.store[0].content, "203.0.113.20");
+
+  auto rule = db().query("SELECT last_ip,last_ok,record_id FROM ddns_rules WHERE id=?", {std::to_string(ruleId)});
+  ASSERT_EQ(rule.size(), 1u);
+  EXPECT_EQ(rule[0].get("last_ip"), "203.0.113.20");
+  EXPECT_EQ(rule[0].getInt("last_ok"), 1);
+  EXPECT_FALSE(rule[0].get("record_id").empty());
+  auto hist = db().query("SELECT ok,old_ip,new_ip FROM ddns_history WHERE rule_id=? ORDER BY id", {std::to_string(ruleId)});
+  ASSERT_EQ(hist.size(), 3u);
+  EXPECT_EQ(hist[0].get("new_ip"), "203.0.113.10");
+  EXPECT_EQ(hist[2].get("old_ip"), "203.0.113.10");
+  EXPECT_EQ(hist[2].get("new_ip"), "203.0.113.20");
+}
+
+TEST(PanelDnsAutomation, FailoverSwitchesToBackupAndFailsBack) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+  int64_t zoneId = seedZone("example.com", "zone-f");
+  CfRecordStub cf;
+  dns::Record rec;
+  rec.id = "rec-1";
+  rec.type = "A";
+  rec.name = "www.example.com";
+  rec.value = "1.1.1.1";
+  cf.store.push_back(CfRecord{"rec-1", "A", "www.example.com", "1.1.1.1", 300});
+  cf.nextId = 2;
+
+  ProbeGuard pguard;
+  bool up = false;
+  std::vector<std::string> probedIps, probedHosts, probedPaths;
+  dns::setProbe([&](const std::string &, const std::string &ip, int, const std::string &host, const std::string &path,
+                    const std::string &, const std::string &, int) {
+    probedIps.push_back(ip);
+    probedHosts.push_back(host);
+    probedPaths.push_back(path);
+    dns::HealthResult r;
+    r.ok = up;
+    if (!up) r.error = "连接被拒绝";
+    else r.latencyMs = 12;
+    return r;
+  });
+  auto accRows = db().query("SELECT account_id FROM dns_zones WHERE id=?", {std::to_string(zoneId)});
+  ASSERT_FALSE(accRows.empty());
+  int64_t ruleId = db().insert(
+      "INSERT INTO failover_rules(zone_id,account_id,record_id,name,type,primary_ip,backups,proto,port,path,"
+      "interval,timeout,fail_threshold,recover_threshold,cooldown,auto_failback,mode,enabled,active_ip,state,created,"
+      "updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)",
+      {std::to_string(zoneId), accRows[0].get("account_id"), "rec-1", "www.example.com", "A", "1.1.1.1",
+       "[\"2.2.2.2\"]", "http", "80", "/health", "60", "5", "3", "2", "0", "1", "auto", "1", "1.1.1.1", "unknown"});
+
+  int64_t now = 1000;
+  auto o1 = dns::evaluateFailoverRule(ruleId, now);
+  EXPECT_FALSE(o1.ok);
+  EXPECT_FALSE(o1.switched);
+  EXPECT_EQ(cf.updates, 0);
+  auto o2 = dns::evaluateFailoverRule(ruleId, now);
+  EXPECT_FALSE(o2.switched);
+  auto o3 = dns::evaluateFailoverRule(ruleId, now);
+  EXPECT_TRUE(o3.ok == false);
+  EXPECT_TRUE(o3.switched);
+  EXPECT_EQ(o3.event, "switch");
+  ASSERT_FALSE(cf.store.empty());
+  EXPECT_EQ(cf.store[0].content, "2.2.2.2");
+  const std::string primaryHost = probedHosts.back();
+  EXPECT_EQ(primaryHost, "www.example.com");
+  EXPECT_EQ(probedIps.back(), "1.1.1.1");
+  ASSERT_FALSE(probedPaths.empty());
+  EXPECT_EQ(probedPaths.back(), "/health");
+  auto rule = db().query("SELECT active_ip,state FROM failover_rules WHERE id=?", {std::to_string(ruleId)});
+  EXPECT_EQ(rule[0].get("active_ip"), "2.2.2.2");
+  EXPECT_EQ(rule[0].get("state"), "switched");
+
+  // Primary recovers: needs two consecutive successes before failing back.
+  up = true;
+  auto r1 = dns::evaluateFailoverRule(ruleId, now + 10);
+  EXPECT_TRUE(r1.ok);
+  EXPECT_FALSE(r1.switched);
+  EXPECT_EQ(cf.updates, 1);
+  auto r2 = dns::evaluateFailoverRule(ruleId, now + 20);
+  EXPECT_TRUE(r2.switched);
+  EXPECT_EQ(r2.event, "failback");
+  EXPECT_EQ(cf.store[0].content, "1.1.1.1");
+  rule = db().query("SELECT active_ip,state FROM failover_rules WHERE id=?", {std::to_string(ruleId)});
+  EXPECT_EQ(rule[0].get("active_ip"), "1.1.1.1");
+  EXPECT_EQ(rule[0].get("state"), "healthy");
+
+  auto hist = db().query("SELECT event FROM failover_history WHERE rule_id=? ORDER BY id", {std::to_string(ruleId)});
+  ASSERT_EQ(hist.size(), 2u);
+  EXPECT_EQ(hist[0].get("event"), "switch");
+  EXPECT_EQ(hist[1].get("event"), "failback");
+  EXPECT_GE(db().query("SELECT id FROM health_checks WHERE rule_id=?", {std::to_string(ruleId)}).size(), 5u);
+}
+
+TEST(PanelDnsAutomation, FailoverCooldownManualModeAndExclusion) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+  int64_t zoneId = seedZone("example.com", "zone-g");
+  CfRecordStub cf;
+  cf.store.push_back(CfRecord{"rec-1", "A", "www.example.com", "1.1.1.1", 300});
+  cf.store.push_back(CfRecord{"rec-2", "A", "cooldown.example.com", "1.1.1.1", 300});
+  cf.store.push_back(CfRecord{"rec-3", "A", "manual.example.com", "1.1.1.1", 300});
+  cf.nextId = 4;
+  ProbeGuard pguard;
+  bool up = false;
+  dns::setProbe([&](const std::string &, const std::string &, int, const std::string &, const std::string &,
+                    const std::string &, const std::string &, int) {
+    dns::HealthResult r;
+    r.ok = up;
+    r.error = up ? "" : "超时";
+    return r;
+  });
+  auto accRows = db().query("SELECT account_id FROM dns_zones WHERE id=?", {std::to_string(zoneId)});
+  ASSERT_FALSE(accRows.empty());
+  auto addRule = [&](const std::string &name, const std::string &recId, const std::string &mode, int cooldown,
+                     int recover) {
+    return db().insert(
+        "INSERT INTO failover_rules(zone_id,account_id,record_id,name,type,primary_ip,backups,proto,port,path,"
+        "interval,timeout,fail_threshold,recover_threshold,cooldown,auto_failback,mode,enabled,active_ip,state,created,"
+        "updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)",
+        {std::to_string(zoneId), accRows[0].get("account_id"), recId, name, "A", "1.1.1.1", "[\"2.2.2.2\"]", "http",
+         "80", "/", "60", "5", "3", std::to_string(recover), std::to_string(cooldown), "1", mode, "1", "1.1.1.1", "unknown"});
+  };
+
+  auto valueOf = [&](const std::string &recId) {
+    for (auto &r : cf.store)
+      if (r.id == recId) return r.content;
+    return std::string();
+  };
+
+  // Cooldown blocks both a switch right after a switch and a quick failback.
+  int64_t autoId = addRule("cooldown.example.com", "rec-2", "auto", 600, 1);
+  auto sw = dns::evaluateFailoverRule(autoId, 5000);
+  EXPECT_TRUE(sw.ok == false);
+  sw = dns::evaluateFailoverRule(autoId, 5000);
+  sw = dns::evaluateFailoverRule(autoId, 5000);
+  EXPECT_TRUE(sw.switched);
+  EXPECT_EQ(sw.event, "switch");
+  up = true;
+  auto early = dns::evaluateFailoverRule(autoId, 5100);
+  EXPECT_FALSE(early.switched); // inside cooldown
+  auto late = dns::evaluateFailoverRule(autoId, 5700);
+  EXPECT_TRUE(late.switched);
+  EXPECT_EQ(late.event, "failback");
+
+  // Manual mode never switches by itself.
+  up = false;
+  int64_t manualId = addRule("manual.example.com", "rec-3", "manual", 0, 1);
+  for (int i = 0; i < 4; ++i) {
+    auto o = dns::evaluateFailoverRule(manualId, 6000 + i);
+    EXPECT_FALSE(o.switched);
+  }
+  auto mrule = db().query("SELECT active_ip,mode,state FROM failover_rules WHERE id=?", {std::to_string(manualId)});
+  EXPECT_EQ(mrule[0].get("active_ip"), "1.1.1.1");
+  EXPECT_EQ(mrule[0].get("state"), "failing");
+
+  std::string err;
+  EXPECT_TRUE(dns::manualSwitchFailover(manualId, "2.2.2.2", "admin", err)) << err;
+  EXPECT_EQ(valueOf("rec-3"), "2.2.2.2");
+  mrule = db().query("SELECT active_ip,state FROM failover_rules WHERE id=?", {std::to_string(manualId)});
+  EXPECT_EQ(mrule[0].get("active_ip"), "2.2.2.2");
+  EXPECT_EQ(mrule[0].get("state"), "switched");
+  EXPECT_FALSE(dns::manualSwitchFailover(manualId, "9.9.9.9", "admin", err));
+  auto mh = db().query("SELECT event FROM failover_history WHERE rule_id=? ORDER BY id DESC LIMIT 1",
+                       {std::to_string(manualId)});
+  ASSERT_EQ(mh.size(), 1u);
+  EXPECT_EQ(mh[0].get("event"), "manual");
+
+  // A record controlled by failover cannot also get a DDNS rule, and vice versa.
+  EXPECT_FALSE(dns::checkRecordControlConflict(zoneId, "manual.example.com", "A", false, 0, err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_TRUE(dns::checkRecordControlConflict(zoneId, "manual.example.com", "A", true, 0, err));
+  EXPECT_TRUE(dns::checkRecordControlConflict(zoneId, "other.example.com", "A", false, 0, err));
+}
+
+TEST(PanelDnsAutomation, RealProbeUsesHostHeaderAndMatchesResponse) {
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(srv, 0);
+  int one = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(listen(srv, 8), 0);
+  socklen_t alen = sizeof(addr);
+  ASSERT_EQ(getsockname(srv, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+  int port = ntohs(addr.sin_port);
+  std::atomic_bool stop{false};
+  std::string lastRequest;
+  std::mutex mu;
+  std::thread th([&]() {
+    while (!stop) {
+      pollfd pfd{srv, POLLIN, 0};
+      if (poll(&pfd, 1, 50) <= 0) continue;
+      int c = accept(srv, nullptr, nullptr);
+      if (c < 0) continue;
+      char buf[2048] = {0};
+      ssize_t n = recv(c, buf, sizeof(buf) - 1, 0);
+      if (n > 0) {
+        std::lock_guard<std::mutex> lk(mu);
+        lastRequest = std::string(buf, size_t(n));
+      }
+      const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nok-marker";
+      send(c, resp, strlen(resp), 0);
+      close(c);
+    }
+  });
+  auto h = dns::probeTarget("http", "127.0.0.1", port, "check.example.com", "/health", "200", "ok-marker", 3);
+  EXPECT_TRUE(h.ok) << h.error;
+  EXPECT_EQ(h.statusCode, 200);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    EXPECT_NE(lastRequest.find("Host: check.example.com"), std::string::npos) << lastRequest;
+    EXPECT_NE(lastRequest.find("GET /health "), std::string::npos) << lastRequest;
+  }
+  auto badBody = dns::probeTarget("http", "127.0.0.1", port, "check.example.com", "/health", "200", "missing", 3);
+  EXPECT_FALSE(badBody.ok);
+  auto badStatus = dns::probeTarget("http", "127.0.0.1", port, "check.example.com", "/health", "500", "", 3);
+  EXPECT_FALSE(badStatus.ok);
+  auto tcp = dns::probeTarget("tcp", "127.0.0.1", port, "", "", "", "", 3);
+  EXPECT_TRUE(tcp.ok) << tcp.error;
+  stop = true;
+  th.join();
+  close(srv);
+  auto closed = dns::probeTarget("tcp", "127.0.0.1", port, "", "", "", "", 1);
+  EXPECT_FALSE(closed.ok);
+  EXPECT_FALSE(closed.error.empty());
 }
 
 

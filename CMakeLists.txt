@@ -119,6 +119,7 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/api_software.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
     src/panel/api_dns.cpp
     src/panel/dns/provider.cpp src/panel/dns/credentials.cpp src/panel/dns/sync.cpp src/panel/dns/catalog.cpp
+    src/panel/dns/records.cpp src/panel/dns/automation.cpp src/panel/api_dns_auto.cpp
     src/panel/ssl/cert.cpp src/panel/ssl/issue.cpp
     src/panel/core/crypto.cpp src/panel/core/migrations.cpp src/panel/core/audit.cpp src/panel/core/selfcert.cpp
     src/panel/auth/auth.cpp src/panel/tasks/tasks.cpp
