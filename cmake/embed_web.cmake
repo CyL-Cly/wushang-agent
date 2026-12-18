@@ -16,7 +16,10 @@ foreach(rel ${ASSET_FILES})
   if(IS_DIRECTORY "${SRC_DIR}/dist/${rel}")
     continue()
   endif()
-  get_filename_component(ext "${rel}" EXT)
+  # 注意：get_filename_component(... EXT) 返回的是"最长扩展名"（从第一个点开始），
+  # 像 TrendChart.vue_vue_type_script_setup_true_lang-xxx.js 这种带多个点的产物会被误判；
+  # 这里只取最后一个点之后的后缀。
+  string(REGEX MATCH "\\.[^./]*$" ext "${rel}")
   string(TOLOWER "${ext}" ext)
   set(mime "application/octet-stream")
   set(compressible 0)
