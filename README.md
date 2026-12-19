@@ -246,6 +246,14 @@ sh build.sh
 
 脚本会校验协议摘要、运行 CTest、检查安装后的程序并生成 `dist/wushang-agent-linux-amd64.tar.gz`。
 
+### OpenWrt 快捷远程开机
+
+升级 Dashboard 和 OpenWrt Agent 后，管理员在节点详情的「仪表盘 → 快捷远程开机」打开配置教程，选择有线设备或手填网卡 MAC。电脑需保持供电，并在固件和网卡设置中开启魔术包唤醒。先测试睡眠唤醒，再根据硬件支持测试关机唤醒。
+
+配对即允许该面板管理员唤醒主 LAN 设备，无需开启远程控制。只配对可信面板。快捷方式按节点保存在 Dashboard，路由器无需安装 etherwake 或开放公网端口。Agent 通过 ubus 解析逻辑网络 `lan`，在对应接口发送二层广播，需要原始套接字权限。无法识别主 LAN 时停止发送。
+
+魔术包发出后，Agent 最多等待 90 秒，在主 LAN 内用已知 IPv4 和 MAC 核对 ARP 应答。没有可用 IPv4 时仍能发送，在线状态可参考设备列表。局域网在线可能有缓存延迟，不能证明操作系统已启动。重复发送需间隔 10 秒。
+
 ### OpenWrt ARM64
 
 准备 ARM64 musl SDK、目标依赖和与目标 Protobuf 匹配的宿主 `protoc`，设置 `STAGING_DIR`、`TARGET_STAGING`、`OPENWRT_CC`、`OPENWRT_CXX` 与 `HOST_PROTOC`。
@@ -295,7 +303,7 @@ Agent 从 `assets.qwenwork.cn` 的固定地址下载最新版 x64 安装包，�
 
 ## 本地安全边界
 
-- `management = false` 为默认值，此模式下所有管理操作均不可用。
+- `management = false` 为默认值，禁用进程、服务、自启动管理和远程安装。OpenWrt 主 LAN 唤醒单独授权给已配对面板的管理员。
 - `management = true` 允许管理进程、服务和服务自启动，无需逐项授权。Agent 自身、系统关键进程和受保护服务仍保留保护。执行前会复核会话和目标身份，实际操作取决于系统权限及对象状态。
 - Windows 的注册表 Run 项、启动文件夹和计划任务仅供查看。已禁用的服务可在「启动」页启用后再启动。
 - `private_targets` 只接受完整的 URL、TCP 主机与端口或 ICMP 主机，不支持网段和通配符；默认不允许访问私网与特殊地址。

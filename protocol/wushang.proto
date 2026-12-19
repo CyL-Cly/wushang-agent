@@ -60,8 +60,8 @@ message Subscription { repeated string topics=1; uint32 seconds=2; }
 // A stable row is keyed by an instance, never a PID alone. Absent metrics are unavailable.
 message Row { string key=1; map<string,string> labels=2; map<string,double> metrics=3; repeated Action allowed=4; }
 message Snapshot { string topic=1; repeated Row rows=2; repeated string removed=3; bool delta=4; string unavailable=5; uint64 revision=6; bool more=7; }
-enum Action { INVALID=0; TERMINATE=1; START=2; STOP=3; RESTART=4; ENABLE=5; DISABLE=6; INSTALL_QWENWORK=7; }
-message ManagementAction { string id=1; Action action=2; string key=3; string session=4; }
+enum Action { INVALID=0; TERMINATE=1; START=2; STOP=3; RESTART=4; ENABLE=5; DISABLE=6; INSTALL_QWENWORK=7; WAKE_ON_LAN=8; }
+message ManagementAction { string id=1; Action action=2; string key=3; string session=4; string wol_ipv4=5; }
 message ManagementResult { string id=1; string status=2; }
 message Probe { uint64 id=1; uint64 type=2; string target=3; }
 message ProbeResult { uint64 id=1; uint64 type=2; float delay=3; string data=4; bool successful=5; }

@@ -12,6 +12,7 @@
 #include <istream>
 #include <ostream>
 #include <sstream>
+#include <stop_token>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -347,6 +348,9 @@ int menu(const fs::path &file, std::istream &input, std::ostream &output) {
         output << "（当前：" << controlMode(servers.front().management) << "）";
       else if (servers.size() > 1)
         output << "（按服务器编号切换）";
+#ifdef OPENWRT
+      output << "\n已配对的面板管理员可唤醒主 LAN 设备，此功能不受远程控制开关影响。";
+#endif
       output << "\nU 卸载软件\n状态自动更新，回车刷新，Q 退出\n请选择： " << std::flush;
     };
     show();
