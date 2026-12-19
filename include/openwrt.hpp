@@ -29,11 +29,13 @@ public:
   uint64_t head() const { return head_; }
   // Oldest retained event time, 0 when the queue is empty.
   int64_t oldest() const { return events_.empty() ? 0 : events_.front().at(); }
+  int64_t floor(int64_t now) const { return std::max(evicted_, now - retention); }
   bool empty() const { return events_.empty(); }
 
 private:
   std::deque<OpenWrtEvent> events_;
   uint64_t head_ = 0;
+  int64_t evicted_ = 0;
 };
 
 // One remembered device. Identity is the normalized MAC, so a device keeps a
@@ -74,6 +76,7 @@ struct Channel {
   std::optional<Frame> pending;
   Clock::time_point sent{};
   std::optional<Frame> take();
+  void resume(bool active);
   void ack(const OpenWrtAck &msg);
 };
 

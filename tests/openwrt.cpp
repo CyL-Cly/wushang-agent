@@ -121,9 +121,38 @@ TEST(OpenWrt, IncompleteRoundChangesNothing) {
 TEST(OpenWrt, UnknownAndInvalidMacsAreIgnored) {
   Tracker tracker;
   EventQueue queue;
-  tracker.observe(round({{"not-a-mac", true, "5g", "192.168.1.10"},
-                        {"aa:bb:cc:dd:ee:01", true, "5g", "192.168.1.11"}}),
-                  true, 100, queue);
+  tracker.observe(
+      round({{"not-a-mac", true, "5g", "192.168.1.10"}, {"aa:bb:cc:dd:ee:01", true, "5g", "192.168.1.11"}}),
+      true, 100, queue);
   EXPECT_EQ(tracker.size(), 1u);
   EXPECT_EQ(queue.head(), 1u);
+}
+
+TEST(OpenWrt, WindowSurvivesReconnectAndExpiresWithoutTransitions) {
+  EventQueue events;
+  Tracker devices;
+  auto active = round({{"aa:bb:cc:dd:ee:ff", true, "5g", "192.168.1.12"}});
+  devices.observe(active, true, 100, events);
+  Channel c;
+  // A dropped transport leaves the paired dashboard enabled.
+  c.enabled = true;
+  c.acked = 1;
+  c.pending.emplace();
+  c.resume(true);
+  EXPECT_FALSE(c.pending);
+  EXPECT_EQ(c.acked, 1u);
+  devices.observe(round({}), true, 150, events);
+  std::vector<OpenWrtEvent> replay;
+  events.after(c.acked, 500, replay);
+  ASSERT_EQ(replay.size(), 1u);
+  EXPECT_FALSE(replay.front().online());
+  devices.observe(round({}), true, 3800, events);
+  events.prune(3800);
+  EXPECT_TRUE(events.empty());
+  EXPECT_EQ(events.floor(3800), 200);
+  EXPECT_EQ(devices.size(), 0u);
+  // An explicit disable can restart the collector with a new sequence.
+  c.resume(false);
+  c.resume(true);
+  EXPECT_EQ(c.acked, 0u);
 }

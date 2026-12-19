@@ -18,7 +18,7 @@ struct Shared {
   bool sampling = false;
   string error;
   string boot;
-  int64_t coverageFrom = 0;
+  int64_t coverageFrom = 0, lastGood = 0;
   Clock::time_point nextSample{};
   std::vector<std::weak_ptr<Channel>> channels;
 };
@@ -54,6 +54,17 @@ std::shared_ptr<Channel> connect(bool enabled) {
   s.channels.push_back(channel);
   s.changed.notify_all();
   return channel;
+}
+
+void Channel::resume(bool active) {
+  auto &s = shared();
+  std::lock_guard lock(s.mutex);
+  if (!enabled)
+    acked = 0;
+  enabled = active;
+  pending.reset();
+  sent = {};
+  s.changed.notify_all();
 }
 
 std::optional<Frame> Channel::take() {
@@ -106,6 +117,14 @@ void run(std::stop_token stop) {
     if (!wanted) {
       // Nobody is listening: stop sampling and drop the coverage claim, so the
       // time until the next run is reported as unknown instead of invented.
+      if (s.sampling) {
+        s.queue = {};
+        s.tracker = {};
+        s.latest.Clear();
+        s.have = false;
+        s.boot = newBoot();
+        s.lastGood = 0;
+      }
       s.sampling = false;
       s.coverageFrom = 0;
       s.changed.wait_for(lock, 250ms);
@@ -127,6 +146,13 @@ void run(std::stop_token stop) {
     int64_t now = static_cast<int64_t>(epoch());
     lock.lock();
     if (ok) {
+      if (s.lastGood && (!s.error.empty() || now - s.lastGood > 15)) {
+        OpenWrtEvent gap;
+        gap.set_gap_from(std::max(s.lastGood, now - EventQueue::retention));
+        gap.set_at(now);
+        s.queue.push(std::move(gap));
+      }
+      s.lastGood = now;
       s.tracker.observe(net, true, now, s.queue);
       s.tracker.fill(net);
       s.latest = std::move(net);
@@ -143,14 +169,21 @@ void run(std::stop_token stop) {
     s.nextSample = Clock::now() + sampleInterval;
     for (const auto &weak : s.channels) {
       auto channel = weak.lock();
-      if (!channel || !channel->enabled || channel->pending)
+      if (!channel || !channel->enabled)
         continue;
+      if (channel->pending) {
+        const auto &old = channel->pending->openwrt_report();
+        if (old.at() >= s.queue.floor(now) &&
+            (!old.events_size() || old.events(0).at() >= s.queue.floor(now)))
+          continue;
+        channel->pending.reset();
+      }
       Frame frame;
       auto *report = frame.mutable_openwrt_report();
       report->set_boot(s.boot);
       report->set_seq(s.queue.head());
       report->set_at(now);
-      report->set_coverage_from(s.coverageFrom);
+      report->set_coverage_from(std::max(s.coverageFrom, s.queue.floor(now)));
       report->set_queue_from(s.queue.oldest());
       report->set_complete(ok && s.have);
       report->set_error(s.error);
@@ -158,8 +191,11 @@ void run(std::stop_token stop) {
         *report->mutable_network() = s.latest;
       std::vector<OpenWrtEvent> events;
       s.queue.after(channel->acked, eventsPerReport, events);
-      for (auto &event : events)
+      for (auto &event : events) {
+        if (event.gap_from())
+          event.set_gap_from(std::max(event.gap_from(), report->coverage_from()));
         *report->add_events() = std::move(event);
+      }
       channel->pending = std::move(frame);
       channel->sent = {};
     }
