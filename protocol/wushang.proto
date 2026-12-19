@@ -132,6 +132,8 @@ message OpenWrtEvent {
   string kind = 5; string name = 6; string ip = 7;
   string radio = 8; string band = 9; string ssid = 10; string port = 11;
   optional int32 signal = 12;
+  // If nonzero this is a missing collection interval [gap_from, at), without a MAC.
+  int64 gap_from = 13;
 }
 message OpenWrtNetwork {
   OpenWrtSystem system = 1;

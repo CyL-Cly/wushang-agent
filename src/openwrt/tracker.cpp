@@ -42,8 +42,10 @@ string normalizeMac(const string &input) {
 uint64_t EventQueue::push(OpenWrtEvent event) {
   event.set_seq(++head_);
   events_.push_back(std::move(event));
-  if (events_.size() > capacity)
+  if (events_.size() > capacity) {
+    evicted_ = events_.front().at();
     events_.pop_front();
+  }
   return head_;
 }
 
@@ -73,6 +75,19 @@ void Tracker::observe(const OpenWrtNetwork &net, bool complete, int64_t at, Even
     seen.insert(mac);
     auto &profile = devices_[mac];
     bool wasOnline = profile.online;
+    if (client.online()) {
+      profile.signal.reset();
+      profile.noise.reset();
+      profile.retries.reset();
+      profile.quality.reset();
+      profile.rxRate.reset();
+      profile.txRate.reset();
+      profile.linkRate.reset();
+      profile.port = client.port();
+      profile.ssid = client.ssid();
+      profile.band = client.band();
+      profile.radio = client.radio();
+    }
     if (!profile.firstSeen) {
       profile.mac = mac;
       profile.firstSeen = at;
@@ -129,6 +144,10 @@ void Tracker::observe(const OpenWrtNetwork &net, bool complete, int64_t at, Even
     if (profile.online)
       profile.lastSeen = at;
   }
+  // Long-term archives live on the Dashboard, not in the router's heap.
+  std::erase_if(devices_, [&](const auto &item) {
+    return !item.second.online && item.second.lastSeen + EventQueue::retention < at;
+  });
   // A complete round proves absence: a device that vanished went offline.
   for (auto &[mac, profile] : devices_) {
     if (seen.contains(mac) || !profile.online)

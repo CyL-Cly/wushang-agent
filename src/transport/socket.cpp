@@ -11,6 +11,11 @@
 #include <iostream>
 #include <random>
 namespace agent {
+#ifdef OPENWRT
+// A paired dashboard's cursor survives WebSocket reconnects. Its worker owns
+// this reference, so removing the pairing releases it automatically.
+static thread_local std::shared_ptr<openwrt::Channel> pairedLan;
+#endif
 struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
@@ -185,7 +190,11 @@ struct Connection {
         access->ack(f.access_ack());
     } else if (f.has_openwrt_settings()) {
 #ifdef OPENWRT
-      lan = openwrt::connect(f.openwrt_settings().enabled());
+      if (!pairedLan)
+        pairedLan = openwrt::connect(f.openwrt_settings().enabled());
+      else
+        pairedLan->resume(f.openwrt_settings().enabled());
+      lan = f.openwrt_settings().enabled() ? pairedLan : nullptr;
 #else
       lan.reset();
 #endif

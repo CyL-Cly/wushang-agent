@@ -130,6 +130,8 @@ bool dumpNeighbours(int family, std::vector<Neighbour> &out) {
   int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (fd < 0)
     return false;
+  timeval timeout{2, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
   struct {
     nlmsghdr header;
     ndmsg body;
@@ -154,6 +156,10 @@ bool dumpNeighbours(int family, std::vector<Neighbour> &out) {
     auto length = static_cast<unsigned int>(received);
     for (auto *header = reinterpret_cast<nlmsghdr *>(buffer.data()); NLMSG_OK(header, length);
          header = NLMSG_NEXT(header, length)) {
+      if (header->nlmsg_flags & NLM_F_DUMP_INTR) {
+        close(fd);
+        return false;
+      }
       if (header->nlmsg_type == NLMSG_DONE) {
         close(fd);
         return true;
@@ -187,7 +193,7 @@ bool dumpNeighbours(int family, std::vector<Neighbour> &out) {
     }
   }
   close(fd);
-  return true;
+  return false;
 }
 
 struct Observed {
@@ -196,6 +202,7 @@ struct Observed {
   bool online = false;
   std::optional<int> signal, noise;
   std::optional<uint64_t> linkRate, rxTotal, txTotal;
+  std::optional<uint32_t> retries;
 };
 
 string bandOf(json_object *info) {
@@ -249,7 +256,30 @@ int widthOf(json_object *info) {
         return number;
     }
   }
-  return 0;
+  auto mode = text(info, "htmode");
+  auto pos = mode.find_first_of("0123456789");
+  return pos == string::npos ? 0 : std::atoi(mode.c_str() + pos);
+}
+
+void surveyRadio(OpenWrtRadio &radio, int64_t frequency, int64_t now) {
+  Ubus survey;
+  blobmsg_add_string(&survey.msg, "device", radio.name().c_str());
+  if (!survey.call("iwinfo", "survey"))
+    return;
+  auto *rows = field(survey.reply, "results");
+  if (!rows || !json_object_is_type(rows, json_type_array))
+    return;
+  for (size_t i = 0; i < json_object_array_length(rows); ++i) {
+    auto *row = json_object_array_get_idx(rows, i);
+    if (integer(row, "mhz") != frequency || !present(row, "busy_time"))
+      continue;
+    auto &base = previousCounters["survey:" + radio.name() + ":" + std::to_string(frequency)];
+    uint64_t active = integer(row, "active_time"), busy = integer(row, "busy_time");
+    if (base.at && active > base.rx && busy >= base.tx && busy - base.tx <= active - base.rx)
+      radio.set_airtime(100.0 * (busy - base.tx) / (active - base.rx));
+    base = {active, busy, now};
+    break;
+  }
 }
 
 void readSystem(OpenWrtNetwork &net) {
@@ -278,7 +308,7 @@ void readSystem(OpenWrtNetwork &net) {
       else if (key == "DISTRIB_DESCRIPTION")
         description = value;
     }
-    if (system->firmware().empty())
+    if (!description.empty())
       system->set_firmware(description);
   }
   auto uptime = readFile("/proc/uptime");
@@ -314,8 +344,7 @@ void readSystem(OpenWrtNetwork &net) {
       auto &previous = previousCpu[name];
       double usage = 0;
       if (previous.total && total > previous.total)
-        usage = 100. - 100. * double(idle - std::min(idle, previous.idle)) /
-                          double(total - previous.total);
+        usage = 100. - 100. * double(idle - std::min(idle, previous.idle)) / double(total - previous.total);
       previous = CpuTimes{total, idle};
       if (name == "cpu") {
         system->set_cpu(usage);
@@ -391,7 +420,8 @@ void readSystem(OpenWrtNetwork &net) {
       string device, path, type;
       if (!(stream >> device >> path >> type))
         continue;
-      if (!device.starts_with("/dev/") && path != "/" && path != "/overlay")
+      if (path == "/rom" || (path == "/" && exists("/overlay/upper")) ||
+          (!device.starts_with("/dev/") && path != "/" && path != "/overlay" && path != "/tmp"))
         continue;
       struct stat st{};
       struct statvfs fs{};
@@ -417,10 +447,10 @@ Route defaultRoute() {
   std::ifstream table("/proc/net/route");
   for (string line; std::getline(table, line);) {
     std::istringstream stream(line);
-    string device, destination, gateway, flags, mask;
-    if (!(stream >> device >> destination >> gateway >> flags >> mask))
+    string device, destination, gateway, flags, refs, use, metric, mask;
+    if (!(stream >> device >> destination >> gateway >> flags >> refs >> use >> metric >> mask))
       continue;
-    if (destination != "00000000" || mask != "00000000" || gateway == "00000000")
+    if (destination != "00000000" || mask != "00000000" || !(strtoul(flags.c_str(), nullptr, 16) & 1))
       continue;
     unsigned parts[4]{};
     if (sscanf(gateway.c_str(), "%2x%2x%2x%2x", &parts[3], &parts[2], &parts[1], &parts[0]) != 4)
@@ -428,7 +458,8 @@ Route defaultRoute() {
     char address[INET_ADDRSTRLEN]{};
     snprintf(address, sizeof address, "%u.%u.%u.%u", parts[0], parts[1], parts[2], parts[3]);
     route.device = device;
-    route.gateway = address;
+    if (gateway != "00000000")
+      route.gateway = address;
     return route;
   }
   return route;
@@ -449,8 +480,10 @@ std::map<string, Address> interfaceAddresses() {
     if (family != AF_INET && family != AF_INET6)
       continue;
     char buffer[INET6_ADDRSTRLEN]{};
-    const void *raw = family == AF_INET ? static_cast<const void *>(&reinterpret_cast<sockaddr_in *>(it->ifa_addr)->sin_addr)
-                                        : static_cast<const void *>(&reinterpret_cast<sockaddr_in6 *>(it->ifa_addr)->sin6_addr);
+    const void *raw =
+        family == AF_INET
+            ? static_cast<const void *>(&reinterpret_cast<sockaddr_in *>(it->ifa_addr)->sin_addr)
+            : static_cast<const void *>(&reinterpret_cast<sockaddr_in6 *>(it->ifa_addr)->sin6_addr);
     if (!inet_ntop(family, raw, buffer, sizeof buffer))
       continue;
     (family == AF_INET ? out[it->ifa_name].ipv4 : out[it->ifa_name].ipv6).push_back(buffer);
@@ -459,8 +492,11 @@ std::map<string, Address> interfaceAddresses() {
   return out;
 }
 
-std::map<string, string> dhcpLeases() {
-  std::map<string, string> names;
+struct Lease {
+  string name, ip;
+};
+std::map<string, Lease> dhcpLeases() {
+  std::map<string, Lease> names;
   for (const auto &path : {string("/tmp/dhcp.leases"), string("/tmp/leases")}) {
     std::ifstream leases(path);
     for (string line; std::getline(leases, line);) {
@@ -469,8 +505,9 @@ std::map<string, string> dhcpLeases() {
       if (!(stream >> expiry >> mac >> ip >> hostname))
         continue;
       auto key = normalizeMac(mac);
-      if (!key.empty() && hostname != "*")
-        names[key] = hostname;
+      auto expires = strtoull(expiry.c_str(), nullptr, 10);
+      if (!key.empty() && (!expires || expires > epoch()))
+        names[key] = {hostname == "*" ? "" : hostname, ip};
     }
   }
   return names;
@@ -501,7 +538,8 @@ string mainLanDevice() {
       !if_nametoindex(name.c_str()))
     return {};
   for (const auto *obj : {"network.interface.wan", "network.interface.wan6"})
-    if (bus.call(obj, "status") && (text(bus.reply, "l3_device") == name || text(bus.reply, "device") == name))
+    if (bus.call(obj, "status") &&
+        (text(bus.reply, "l3_device") == name || text(bus.reply, "device") == name))
       return {};
   return name;
 }
@@ -514,9 +552,11 @@ bool sample(OpenWrtNetwork &net, string &error) {
   auto route = defaultRoute();
   auto addresses = interfaceAddresses();
   auto leases = dhcpLeases();
-  std::set<string> ownMacs;
+  std::set<string> ownMacs, wireless;
   std::map<string, string> bridgeOf; // port -> bridge
   forEachEntry("/sys/class/net", [&](const string &name) {
+    if (exists("/sys/class/net/" + name + "/phy80211"))
+      wireless.insert(name);
     auto mac = normalizeMac(readFile("/sys/class/net/" + name + "/address"));
     if (!mac.empty())
       ownMacs.insert(mac);
@@ -537,11 +577,19 @@ bool sample(OpenWrtNetwork &net, string &error) {
   int64_t now = static_cast<int64_t>(epoch());
   std::map<string, Observed> devices;
 
+  auto missingWifi = [&] {
+    error = "无线关联表不可用";
+    return false;
+  };
+  std::erase_if(previousCounters, [&](const auto &entry) { return entry.second.at < now - 3600; });
   // Wireless clients come from the actual association list.
   {
     std::lock_guard lock(ubusMutex());
     Ubus list;
     auto *names = list.call("iwinfo", "devices") ? field(list.reply, "devices") : nullptr;
+    if (!wireless.empty() &&
+        (!names || !json_object_is_type(names, json_type_array) || !json_object_array_length(names)))
+      return missingWifi();
     if (names && json_object_is_type(names, json_type_array)) {
       size_t count = json_object_array_length(names);
       for (size_t i = 0; i < count; ++i) {
@@ -550,7 +598,13 @@ bool sample(OpenWrtNetwork &net, string &error) {
           continue;
         Ubus info;
         blobmsg_add_string(&info.msg, "device", name.c_str());
-        if (!info.call("iwinfo", "info") || !info.reply)
+        wireless.insert(name);
+        if (!info.call("iwinfo", "info") || !info.reply) {
+          if (isUp(name))
+            return missingWifi();
+          continue;
+        }
+        if (text(info.reply, "mode") != "Master")
           continue;
         auto *radio = net.add_radios();
         radio->set_name(name);
@@ -561,25 +615,28 @@ bool sample(OpenWrtNetwork &net, string &error) {
         radio->set_channel(static_cast<int32_t>(integer(info.reply, "channel")));
         radio->set_width(widthOf(info.reply));
         radio->set_tx_power(static_cast<int32_t>(integer(info.reply, "txpower")));
-        radio->set_standard(text(info.reply, "hwmodes"));
+        radio->set_standard(text(info.reply, "hwmode"));
+        surveyRadio(*radio, integer(info.reply, "frequency"), now);
         if (present(info.reply, "noise"))
           radio->set_noise(static_cast<int32_t>(integer(info.reply, "noise")));
         auto base = "/sys/class/net/" + name + "/statistics/";
         uint64_t rx = readNumber(base + "rx_bytes"), tx = readNumber(base + "tx_bytes");
         uint64_t rxRate = 0, txRate = 0;
         rates("radio:" + name, rx, tx, now, rxRate, txRate);
-        radio->set_rx_total(rx);
-        radio->set_tx_total(tx);
-        radio->set_rx_rate(rxRate);
-        radio->set_tx_rate(txRate);
+        radio->set_rx_total(tx);
+        radio->set_tx_total(rx);
+        radio->set_rx_rate(txRate);
+        radio->set_tx_rate(rxRate);
 
+        if (!radio->up())
+          continue;
         Ubus assoc;
         blobmsg_add_string(&assoc.msg, "device", name.c_str());
         if (!assoc.call("iwinfo", "assoclist") || !assoc.reply)
-          continue;
+          return missingWifi();
         auto *results = field(assoc.reply, "results");
         if (!results || !json_object_is_type(results, json_type_array))
-          continue;
+          return missingWifi();
         size_t clients = json_object_array_length(results);
         radio->set_clients(static_cast<uint32_t>(clients));
         for (size_t c = 0; c < clients; ++c) {
@@ -605,10 +662,13 @@ bool sample(OpenWrtNetwork &net, string &error) {
           auto rate = std::max(integer(rxInfo, "rate"), integer(txInfo, "rate"));
           if (rate > 0)
             device.linkRate = uint64_t(rate) * 1000;
-          if (present(entry, "rx_bytes"))
-            device.rxTotal = uint64_t(integer(entry, "rx_bytes"));
-          if (present(entry, "tx_bytes"))
-            device.txTotal = uint64_t(integer(entry, "tx_bytes"));
+          // rx/tx on the AP are the reverse of download/upload on the client.
+          if (present(txInfo, "bytes") || present(entry, "tx_bytes"))
+            device.rxTotal = present(txInfo, "bytes") ? integer(txInfo, "bytes") : integer(entry, "tx_bytes");
+          if (present(rxInfo, "bytes") || present(entry, "rx_bytes"))
+            device.txTotal = present(rxInfo, "bytes") ? integer(rxInfo, "bytes") : integer(entry, "rx_bytes");
+          if (present(txInfo, "retries"))
+            device.retries = integer(txInfo, "retries");
         }
       }
     }
@@ -624,15 +684,24 @@ bool sample(OpenWrtNetwork &net, string &error) {
     char name[IF_NAMESIZE]{};
     if (!if_indextoname(entry.ifindex, name))
       continue;
+    if (!bridgeOf.contains(name) || bridgeOf.at(name) == route.device || wireless.contains(name) ||
+        (entry.state & (NUD_NOARP | NUD_PERMANENT)) || (std::strtoul(entry.mac.c_str(), nullptr, 16) & 1))
+      continue;
     portOf[entry.mac] = name;
     portUp[name] = isUp(name);
   }
   for (const auto &entry : neighbours) {
     if (ownMacs.contains(entry.mac) || entry.state == NUD_FAILED || entry.state == NUD_INCOMPLETE)
       continue;
+    char iface[IF_NAMESIZE]{};
+    if (!if_indextoname(entry.ifindex, iface) || route.device == iface || entry.ip == route.gateway)
+      continue;
     auto port = portOf.find(entry.mac);
-    bool active = port != portOf.end() ? portUp[port->second]
-                                       : (entry.state & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE | NUD_STALE)) != 0;
+    bool active = devices.contains(entry.mac) ||
+                  (port != portOf.end() ? portUp[port->second]
+                                        : !wireless.contains(iface) &&
+                                              !exists("/sys/class/net/" + string(iface) + "/bridge") &&
+                                              (entry.state & (NUD_REACHABLE | NUD_DELAY | NUD_PROBE)) != 0);
     if (!active)
       continue;
     auto &device = devices[entry.mac];
@@ -662,10 +731,22 @@ bool sample(OpenWrtNetwork &net, string &error) {
     }
   }
 
+  for (const auto &[mac, port] : portOf) {
+    if (!portUp[port] || devices.contains(mac))
+      continue;
+    auto &device = devices[mac];
+    device.kind = "wired";
+    device.online = true;
+    device.port = port;
+    device.connection = "有线 · " + port;
+  }
   for (auto &[mac, device] : devices) {
     auto lease = leases.find(mac);
-    if (lease != leases.end())
-      device.name = lease->second;
+    if (lease != leases.end()) {
+      device.name = lease->second.name;
+      if (device.ip.empty())
+        device.ip = lease->second.ip;
+    }
     if (device.ip.empty()) {
       for (const auto &entry : neighbours)
         if (entry.mac == mac && !entry.ip.empty() && entry.ip.find(':') == string::npos)
@@ -688,6 +769,8 @@ bool sample(OpenWrtNetwork &net, string &error) {
       client->set_signal(*device.signal);
     if (device.noise)
       client->set_noise(*device.noise);
+    if (device.retries)
+      client->set_retries(*device.retries);
     if (device.linkRate)
       client->set_link_rate(*device.linkRate);
     if (device.rxTotal && device.txTotal) {
@@ -703,7 +786,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
   // Path nodes: WAN, gateway, LAN bridge and every wired port.
   uint64_t totalRx = 0, totalTx = 0;
   forEachEntry("/sys/class/net", [&](const string &name) {
-    if (name == "lo")
+    if (name == "lo" || wireless.contains(name))
       return;
     auto base = "/sys/class/net/" + name + "/";
     bool bridge = exists(base + "bridge");
@@ -711,7 +794,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
     bool wan = name == route.device || name.starts_with("wan") || name.starts_with("pppoe-wan");
     if (bridge && !member && !wan && name != "br-lan" && !name.starts_with("br-"))
       return;
-    if (!bridge && !member && !wan && !exists(base + "device"))
+    if (!bridge && !member && !wan && (!exists(base + "device") || !addresses.contains(name)))
       return;
     auto *node = net.add_interfaces();
     node->set_name(name);
