@@ -369,3 +369,66 @@ git -C $repo fetch cnb ci/logs; git -C $repo show FETCH_HEAD:openwrt-image.log
 | CNB 远端 `ci/openwrt-image` 分支 | 已删除（需要重建镜像时 `git push cnb main:refs/heads/ci/openwrt-image` 重新创建） |
 | CNB 远端 `tmp/openwrt-build-test` 分支、`ci-openwrt-image-log`/`ci-openwrt-build-log` 标签 | 已删除 |
 | vm `/home/user/Doubao/chats/38461170588137986/` | OpenWrt SDK 原型现场（约 1.5GB），可删 |
+
+
+---
+
+## 11. 2026-12-19 流水线优化与一键发布脚本
+
+### 11.1 构建与发布流水线优化
+
+1. **GitHub Actions `release.yml` 重构**：
+   - 将原来的 `setup` → `windows` → `publish` 三个 job 合并为单个 `windows-release` job，消除两次 VM 启动与产物中转耗时；
+   - 移除 Windows 侧用不到的 Node.js 安装与 `panel-web` 构建（`CMakeLists.txt` 仅在 Linux 构建前端）；
+   - 新增 `vcpkg` 二进制缓存（`actions/cache@v4`，目录 `${{ runner.temp }}\vcpkg-cache`，与 `test.yml` 共用同一份缓存 key）；
+   - 增加前置 fail-fast 校验：构建前立即验证 SemVer、`RELEASE_ED25519_KEY`/`CNB_TOKEN` 是否存在以及 `CMakeLists.txt` 版本是否匹配 tag；
+   - 修复 `workflow_dispatch` 指定 `tag` 时检出分支错误的问题（`checkout` 显式传入 `ref: ${{ steps.meta.outputs.tag }}`）；
+   - 签名临时私钥使用 `try ... finally` 确保及时清理；发布 CNB 时若 tag 为附注标签且有正文，自动通过 `--body-file` 传入。
+2. **GitHub Actions `test.yml` 优化**：
+   - `linux` 启用 `setup-node` 的 npm 缓存；
+   - `windows` 移除无用的 `panel-web` 构建，并复用 `vcpkg` 二进制缓存。
+3. **CNB `.cnb.yml` 优化**：
+   - `.linux-build` 改为 `JOBS="${JOBS:-$(nproc)}"` 充分利用 runner 核数；
+   - `.release-linux` 与 `.release-openwrt` 前置 `preflight` 阶段，在构建前 fail-fast 校验版本/tag 一致性与签名私钥；
+   - 移除 `.release-linux` 中无用的 `apt-get install python3` 兜底；发布阶段自动读取附注 tag 正文作为 Release 说明。
+4. **`packaging/cnb-release.py` 加固**：
+   - `call()` 增加对网络错误及 `429/500/502/503/504` 的指数退避重试；
+   - 新增 `ensure_release()`，处理 `release-linux` 与 `release-openwrt` 并发创建草稿 Release 时的 `400/409/422` 竞态并自动回查复用；
+   - `sync_checksums()` 增加随机抖动退避，重试耗尽后仍有缺失条目时显式报错退出；
+   - `PATCH` 发布为正式版时保留已有自定义 Release `body`（避免被默认占位文案覆盖）。
+5. **本地构建与签名脚本**：
+   - `build.cmd` 默认使用 `JOBS=%NUMBER_OF_PROCESSORS%`，安装前清理旧的 `dist\windows-amd64` 暂存目录；
+   - `packaging/sign-release.ps1` 用 `try ... finally` 自动清理 `build\sign-<guid>` 临时目录。
+
+### 11.2 一键发布脚本（`release.ps1` / `packaging/release.py`）
+
+仓库根目录新增纯 ASCII 入口脚本 `release.ps1`（封装 `packaging/release.py`，仅依赖 Python 3 标准库），支持：
+- 发布前预检（分支、未提交修改、双端 `origin`/`cnb` 同步、tag 冲突、token 与签名环境）；
+- 自动更新并**仅提交** `CMakeLists.txt`（不会带入其他未提交文件）；
+- 从上一版 tag 自动生成 changelog 并写入附注 tag；
+- 推送 `main` 与 tag 到 `cnb` 和 `origin`；
+- 可选 `-LocalWindows`：本地构建、签名并上传 `windows-amd64` 到 CNB 与 GitHub Release（加速发布，无需等待 GitHub Actions）；
+- 实时轮询 CNB（OpenAPI `/-/build/logs` + `/-/build/status/{sn}`）、GitHub Actions 与 CNB Release 状态；
+- 端到端自动验收（资产完整性、`SHA256SUMS`、Ed25519 `.manifest` 验签、`latest/download` 可达性）。
+
+常用命令示例：
+
+```powershell
+# 交互式发布（默认建议当前未打 tag 的版本或下一个 patch）
+.\release.ps1
+
+# 自动递增 patch 并跳过确认，等待双端 CI 与验签完成
+.\release.ps1 patch -Yes
+
+# 发布指定版本，并在本地构建签名上传 Windows 包加速发布
+.\release.ps1 2.2.1 -LocalWindows
+
+# 仅执行预检和发布计划预览（不做任何修改或推送）
+.\release.ps1 2.2.1 -DryRun
+
+# 接管监控已推送 tag 的 CI 进度并验收
+.\release.ps1 -Watch v2.2.0
+
+# 对已有 Release 做端到端资产与 Ed25519 验签检查
+.\release.ps1 -Verify v2.2.0
+```

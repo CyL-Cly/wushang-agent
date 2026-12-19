@@ -56,6 +56,10 @@ Router &router();
 void applyWebServerSwitch(const std::string &target);
 std::atomic_bool &rebindRequested();
 std::atomic_bool &restartRequested();
+// Set while the database file is being replaced (backup restore): new requests
+// are refused and the connection is closed, so nothing can write through a
+// handle that still points at the old file.
+std::atomic_bool &maintenanceMode();
 
 // Layout
 constexpr const char *kServerDir = "/www/server";
@@ -78,6 +82,14 @@ void registerCoreRoutes();
 void registerSiteRoutes();
 void registerFileRoutes();
 void registerSoftwareRoutes();
+// Remote app store helpers (exported for unit tests).
+constexpr const char *kDefaultAppStoreUrl = "https://wushang.dagongren.tech/app-store/apps.json";
+bool validStoreSourceUrl(const std::string &url);
+bool validStoreAppId(const std::string &id);
+bool validStoreCheckPath(const std::string &path);
+bool validStoreServiceName(const std::string &unit);
+std::string currentHostArch();
+bool parseAppStoreCatalog(const std::string &body, Json &appsOut, std::string &storeNameOut, std::string &err);
 void registerWebServerRoutes();
 void registerDockerRoutes();
 void registerSecurityRoutes();

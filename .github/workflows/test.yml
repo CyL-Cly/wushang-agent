@@ -10,6 +10,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'npm'
+          cache-dependency-path: panel-web/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev libargon2-dev
       - run: npm ci
         working-directory: panel-web
@@ -26,13 +28,19 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: cache vcpkg binaries
+        uses: actions/cache@v4
         with:
-          node-version: 22
-      - run: npm ci
-        working-directory: panel-web
-      - run: npm run build
-        working-directory: panel-web
-      - run: |
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: vcpkg-x64-windows-static-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-x64-windows-static-${{ runner.os }}-
+      - name: build windows package
+        shell: pwsh
+        run: |
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-cache'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$cacheDir,readwrite"
           ./build.cmd
+          if ($LASTEXITCODE) { throw "build.cmd failed with exit code $LASTEXITCODE" }

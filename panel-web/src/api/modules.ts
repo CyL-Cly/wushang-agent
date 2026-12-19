@@ -527,6 +527,58 @@ export const softwareApi = {
   setWebServer: (id: string) => post<{ webserver: string }>('/api/software/webserver', { id }),
 }
 
+export interface AppStoreSource extends Row {
+  id: number
+  name: string
+  url: string
+  enabled: boolean
+  builtin: boolean
+  last_sync: number
+  last_error: string
+  created: number
+}
+
+export interface AppStoreItem extends Row {
+  id: string
+  name: string
+  version: string
+  category: string
+  description: string
+  homepage: string
+  arch: string[]
+  install_type: string
+  install_command: string
+  install_script_url: string
+  uninstall_command: string
+  check_path: string
+  service_name: string
+  source_id: number
+  source_name: string
+  arch_supported: boolean
+  installed: boolean
+  installed_version: string
+  update_available: boolean
+  running: boolean
+}
+
+export const softwareStoreApi = {
+  list: (refresh = false) =>
+    get<{ host_arch: string; default_source_url: string; sources: AppStoreSource[]; apps: AppStoreItem[] }>(
+      '/api/software/store',
+      refresh ? { refresh: 1 } : undefined,
+    ),
+  sync: (sourceId?: number) => post<Array<{ id: number; name: string; ok: boolean; error: string }>>('/api/software/store/sync', sourceId ? { source_id: sourceId } : {}),
+  sources: () => get<AppStoreSource[]>('/api/software/store/sources'),
+  addSource: (body: { name: string; url: string; enabled?: boolean }) => post<AppStoreSource>('/api/software/store/sources', body),
+  updateSource: (id: number | string, body: { name?: string; url?: string; enabled?: boolean }) =>
+    post<AppStoreSource>(`/api/software/store/sources/${id}`, body),
+  deleteSource: (id: number | string) => del<Row>(`/api/software/store/sources/${id}`),
+  install: (id: string, sourceId?: number) =>
+    post<Row>('/api/software/store/install', sourceId ? { id, source_id: sourceId } : { id }),
+  uninstall: (id: string) => post<Row>('/api/software/store/uninstall', { id }),
+  action: (id: string, action: string) => post<{ output: string; ok: boolean }>('/api/software/store/action', { id, action }),
+}
+
 export const serviceApi = {
   list: () => get<Row[]>('/api/services'),
   action: (unit: string, action: string) => post<{ output: string; ok: boolean }>('/api/services/action', { unit, action }),

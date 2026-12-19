@@ -27,7 +27,20 @@ std::string panelKeyFile();
 // Ensures a usable certificate/key pair exists; generates a self-signed one.
 bool ensurePanelTls(std::string &err);
 
-std::string panelUrl(const std::string &bind, int port, bool https);
+// Extracts an address from a https://lite.ipcheck.ing/ response body. The
+// endpoint answers with a bare address or with `{"ip":"..."}` depending on the
+// client, so both shapes are accepted; anything else yields an empty string.
+std::string parsePublicIpBody(const std::string &body);
+
+// Public IP of this host as seen from the internet (https://lite.ipcheck.ing/).
+// Empty when detection has never succeeded. A detected address is reused for an
+// hour and persisted in the panel settings, and a throttled endpoint (HTTP 429)
+// is not queried again for an hour. `allowNetwork = false` never performs a
+// request and only returns the stored value.
+std::string publicIp(bool allowNetwork = true);
+
+// `allowNetwork = false` keeps the call non-blocking for request handlers.
+std::string panelUrl(const std::string &bind, int port, bool https, bool allowNetwork = true);
 void printPanelInfo(const PanelInfo &info);
 
 } // namespace panel

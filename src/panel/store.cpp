@@ -22,8 +22,18 @@ bool Db::open(const std::string &path, std::string &err) {
   return true;
 }
 
+void Db::close() {
+  std::lock_guard lock(mu_);
+  if (!db_) return;
+  // Closing checkpoints the WAL and removes the -wal/-shm files; close_v2 only
+  // defers the release if a statement somehow outlived its call site.
+  if (sqlite3_close(db_) != SQLITE_OK) sqlite3_close_v2(db_);
+  db_ = nullptr;
+}
+
 void Db::exec(const std::string &sql) {
   std::lock_guard lock(mu_);
+  if (!db_) throw std::runtime_error("数据库连接已关闭");
   char *msg = nullptr;
   int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &msg);
   if (rc != SQLITE_OK) {
@@ -35,6 +45,7 @@ void Db::exec(const std::string &sql) {
 
 std::vector<Db::Row> Db::query(const std::string &sql, const std::vector<std::string> &params) {
   std::lock_guard lock(mu_);
+  if (!db_) throw std::runtime_error("数据库连接已关闭");
   std::vector<Row> rows;
   sqlite3_stmt *stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
@@ -69,6 +80,7 @@ std::vector<Db::Row> Db::query(const std::string &sql, const std::vector<std::st
 
 int64_t Db::insert(const std::string &sql, const std::vector<std::string> &params) {
   std::lock_guard lock(mu_);
+  if (!db_) throw std::runtime_error("数据库连接已关闭");
   sqlite3_stmt *stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
     throw std::runtime_error(sqlite3_errmsg(db_));
@@ -85,8 +97,14 @@ int64_t Db::insert(const std::string &sql, const std::vector<std::string> &param
   return sqlite3_last_insert_rowid(db_);
 }
 
-int Db::changes() { return sqlite3_changes(db_); }
-int64_t Db::lastInsertId() { return sqlite3_last_insert_rowid(db_); }
+int Db::changes() {
+  std::lock_guard lock(mu_);
+  return db_ ? sqlite3_changes(db_) : 0;
+}
+int64_t Db::lastInsertId() {
+  std::lock_guard lock(mu_);
+  return db_ ? sqlite3_last_insert_rowid(db_) : 0;
+}
 
 Db &db() {
   static Db instance;

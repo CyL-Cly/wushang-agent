@@ -127,6 +127,7 @@ if(NOT WIN32 AND NOT OPENWRT)
     DEPENDS ${PANEL_WEB_DIST_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake
       ${CMAKE_CURRENT_SOURCE_DIR}/src/panel/app/web_assets.hpp
     COMMENT "Embedding panel web assets")
+  set_source_files_properties(${PANEL_WEB_EMBED} PROPERTIES COMPILE_OPTIONS "-O0")
   target_sources(core PRIVATE
     src/panel/json.hpp src/panel/util.cpp src/panel/store.cpp src/panel/http.cpp src/panel/api_common.cpp
     src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp

@@ -118,6 +118,10 @@ std::shared_ptr<Task> taskFromRow(const Db::Row &r) {
   t->finished = r.getInt("finished");
   t->resumable = r.getInt("resumable") == 1;
   t->log = r.get("log");
+  // A task restored as paused must still carry the pause flag: runTaskBody
+  // reads pauseRequested to decide whether it may take a concurrency slot,
+  // and a row recovered without it would grab and hand back a slot forever.
+  t->pauseRequested = (t->state == TaskState::Paused);
   return t;
 }
 
@@ -135,18 +139,25 @@ std::map<std::string, int> g_kindLimits;
 std::map<std::string, int> g_kindRunning;
 
 // Returns false when the task was cancelled while waiting for a slot.
+// A paused task does not take a slot: it stays queued until it is resumed, so
+// pausing a queued task can never starve the other tasks of its kind. Kinds
+// without a limit go through the same wait, so a pause landing in the window
+// around the state flip can never make a thread spin on a slot it keeps
+// handing back.
 bool acquireKindSlot(const std::shared_ptr<Task> &task) {
-  int limit = 0;
-  {
-    std::lock_guard lk(g_limitMu);
-    auto it = g_kindLimits.find(task->kind);
-    if (it == g_kindLimits.end()) return true; // unlimited kind
-    limit = it->second;
-  }
   std::unique_lock lk(g_limitMu);
-  g_limitCv.wait(lk, [&] { return g_kindRunning[task->kind] < limit || task->cancel.load(); });
+  bool limited = false;
+  g_limitCv.wait(lk, [&] {
+    if (task->cancel.load()) return true;
+    if (task->pauseRequested.load()) return false;
+    // The limit is read inside the predicate so a change made by
+    // setKindConcurrencyLimit() is picked up by the waiters.
+    auto it = g_kindLimits.find(task->kind);
+    limited = it != g_kindLimits.end();
+    return !limited || g_kindRunning[task->kind] < it->second;
+  });
   if (task->cancel.load()) return false;
-  ++g_kindRunning[task->kind];
+  if (limited) ++g_kindRunning[task->kind];
   return true;
 }
 
@@ -178,135 +189,164 @@ void releaseTaskLock(const std::shared_ptr<Task> &task) {
 }
 
 // Runs fn in a detached thread, driving the persisted state machine.
+void spawn(const std::shared_ptr<Task> &task, TaskFn fn);
+
+// Body of one task thread: waits for a concurrency slot, runs fn and records
+// the outcome.
+void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
+  if (!acquireKindSlot(task)) {
+    int64_t now = util::nowSec();
+    {
+      std::lock_guard lock(task->mu);
+      if (task->state != TaskState::Cancelled) {
+        task->state = TaskState::Cancelled;
+        task->status = taskLegacyStatus(task->state);
+        task->finished = now;
+        task->append("[" + util::formatLocal(now) + "] 任务已取消");
+      }
+      syncTask(task);
+    }
+    releaseTaskLock(task);
+    return;
+  }
+  KindSlotGuard slotGuard{task->kind, true};
+  int rc = -1;
+  bool cancelledEarly = false;
+  for (;;) {
+    bool pausedNow = false;
+    {
+      std::lock_guard lock(task->mu);
+      if (task->cancel.load() || task->state == TaskState::Cancelled) {
+        cancelledEarly = true;
+        break;
+      }
+      if (task->state == TaskState::Paused) {
+        pausedNow = true;
+      } else {
+        task->state = TaskState::Running;
+        task->status = taskLegacyStatus(task->state);
+        task->started = util::nowSec();
+        task->finished = 0;
+        task->attempts += 1;
+        break;
+      }
+    }
+    if (pausedNow) {
+      // A pause can land in the tiny window between taking a slot and
+      // flipping the state: hand the slot back and queue again, so a paused
+      // task never idles on a concurrency slot.
+      slotGuard.held = false;
+      releaseKindSlot(task->kind);
+      if (!acquireKindSlot(task)) {
+        cancelledEarly = true;
+        break;
+      }
+      slotGuard.held = true;
+    }
+  }
+  if (cancelledEarly) {
+    releaseTaskLock(task);
+    return;
+  }
+  try {
+    task->runId = db().insert("INSERT INTO task_runs(task_id,started,status,exit_code) VALUES(?,?,?,?)",
+                              {task->id, std::to_string(task->started), "running", "0"});
+  } catch (...) {
+  }
+  task->append("[" + util::formatLocal(task->started) + "] 开始任务：" + task->name);
+  syncTask(task);
+  try {
+    rc = fn(*task);
+  } catch (const std::exception &e) {
+    task->append(std::string("异常：") + e.what());
+    rc = 1;
+  } catch (...) {
+    task->append("未知异常");
+    rc = 1;
+  }
+  int64_t now = util::nowSec();
+  TaskState finalState;
+  if (task->cancel.load()) {
+    finalState = TaskState::Cancelled;
+  } else if (rc == 0) {
+    finalState = TaskState::Success;
+  } else if (task->maxAttempts > 0 && task->attempts < task->maxAttempts) {
+    finalState = TaskState::RetryWait;
+  } else {
+    finalState = TaskState::Failed;
+  }
+  {
+    std::lock_guard lock(task->mu);
+    task->state = finalState;
+    task->status = taskLegacyStatus(finalState);
+    if (finalState == TaskState::RetryWait) {
+      task->retryAt = now + backoffSeconds(task->attempts);
+      task->finished = 0;
+    } else {
+      task->finished = now;
+      task->retryAt = 0;
+    }
+    if (finalState == TaskState::Success) task->progress = 100;
+  }
+  std::string tail;
+  if (finalState == TaskState::Success)
+    tail = "任务完成";
+  else if (finalState == TaskState::Cancelled)
+    tail = "任务已取消";
+  else if (finalState == TaskState::RetryWait)
+    tail = "任务失败，将于 " + util::formatLocal(now + backoffSeconds(task->attempts)) + " 重试（退出码 " +
+           std::to_string(rc) + "）";
+  else
+    tail = "任务失败，退出码 " + std::to_string(rc);
+  task->append("[" + util::formatLocal(now) + "] " + tail);
+  try {
+    if (task->runId > 0)
+      db().insert("UPDATE task_runs SET finished=?,status=?,exit_code=? WHERE id=?",
+                  {std::to_string(now), taskStateName(finalState), std::to_string(rc),
+                   std::to_string(task->runId)});
+  } catch (...) {
+  }
+  syncTask(task);
+  if (finalState == TaskState::RetryWait) {
+    // Keep the lock while waiting so a duplicate submission stays blocked.
+    std::this_thread::sleep_for(std::chrono::seconds(backoffSeconds(task->attempts)));
+    if (task->cancel.load()) {
+      {
+        std::lock_guard lock(task->mu);
+        if (task->state != TaskState::Cancelled) {
+          task->state = TaskState::Cancelled;
+          task->status = taskLegacyStatus(task->state);
+          task->finished = util::nowSec();
+          task->retryAt = 0;
+          task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
+          syncTask(task);
+        }
+      }
+      releaseTaskLock(task);
+      return;
+    }
+    task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
+                 " 次）");
+    spawn(task, fn);
+    return;
+  }
+  releaseTaskLock(task);
+}
+
+// Runs fn in a detached thread, driving the persisted state machine.
 void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
   try {
     std::thread([task, fn]() {
-      if (!acquireKindSlot(task)) {
-        int64_t now = util::nowSec();
-        {
-          std::lock_guard lock(task->mu);
-          if (task->state != TaskState::Cancelled) {
-            task->state = TaskState::Cancelled;
-            task->status = taskLegacyStatus(task->state);
-            task->finished = now;
-            task->append("[" + util::formatLocal(now) + "] 任务已取消");
-          }
-          syncTask(task);
-        }
-        releaseTaskLock(task);
-        return;
-      }
-      KindSlotGuard slotGuard{task->kind, true};
-      int rc = -1;
-      bool cancelledEarly = false;
-      for (;;) {
-        bool pausedNow = false;
-        {
-          std::lock_guard lock(task->mu);
-          if (task->cancel.load() || task->state == TaskState::Cancelled) {
-            cancelledEarly = true;
-            break;
-          }
-          if (task->state == TaskState::Paused) {
-            pausedNow = true;
-          } else {
-            task->state = TaskState::Running;
-            task->status = taskLegacyStatus(task->state);
-            task->started = util::nowSec();
-            task->finished = 0;
-            task->attempts += 1;
-            break;
-          }
-        }
-        if (pausedNow) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-      if (cancelledEarly) {
-        releaseTaskLock(task);
-        return;
-      }
+      // The database connection is closed on purpose while a backup is being
+      // restored: an escaping exception must end this task, not the process.
       try {
-        task->runId = db().insert("INSERT INTO task_runs(task_id,started,status,exit_code) VALUES(?,?,?,?)",
-                                  {task->id, std::to_string(task->started), "running", "0"});
+        runTaskBody(task, fn);
       } catch (...) {
-      }
-      task->append("[" + util::formatLocal(task->started) + "] 开始任务：" + task->name);
-      syncTask(task);
-      try {
-        rc = fn(*task);
-      } catch (const std::exception &e) {
-        task->append(std::string("异常：") + e.what());
-        rc = 1;
-      } catch (...) {
-        task->append("未知异常");
-        rc = 1;
-      }
-      int64_t now = util::nowSec();
-      TaskState finalState;
-      if (task->cancel.load()) {
-        finalState = TaskState::Cancelled;
-      } else if (rc == 0) {
-        finalState = TaskState::Success;
-      } else if (task->maxAttempts > 0 && task->attempts < task->maxAttempts) {
-        finalState = TaskState::RetryWait;
-      } else {
-        finalState = TaskState::Failed;
-      }
-      {
-        std::lock_guard lock(task->mu);
-        task->state = finalState;
-        task->status = taskLegacyStatus(finalState);
-        if (finalState == TaskState::RetryWait) {
-          task->retryAt = now + backoffSeconds(task->attempts);
-          task->finished = 0;
-        } else {
-          task->finished = now;
-          task->retryAt = 0;
-        }
-        if (finalState == TaskState::Success) task->progress = 100;
-      }
-      std::string tail;
-      if (finalState == TaskState::Success)
-        tail = "任务完成";
-      else if (finalState == TaskState::Cancelled)
-        tail = "任务已取消";
-      else if (finalState == TaskState::RetryWait)
-        tail = "任务失败，将于 " + util::formatLocal(now + backoffSeconds(task->attempts)) + " 重试（退出码 " +
-               std::to_string(rc) + "）";
-      else
-        tail = "任务失败，退出码 " + std::to_string(rc);
-      task->append("[" + util::formatLocal(now) + "] " + tail);
-      try {
-        if (task->runId > 0)
-          db().insert("UPDATE task_runs SET finished=?,status=?,exit_code=? WHERE id=?",
-                      {std::to_string(now), taskStateName(finalState), std::to_string(rc),
-                       std::to_string(task->runId)});
-      } catch (...) {
-      }
-      syncTask(task);
-      if (finalState == TaskState::RetryWait) {
-        // Keep the lock while waiting so a duplicate submission stays blocked.
-        std::this_thread::sleep_for(std::chrono::seconds(backoffSeconds(task->attempts)));
-        if (task->cancel.load()) {
-          {
-            std::lock_guard lock(task->mu);
-            if (task->state != TaskState::Cancelled) {
-              task->state = TaskState::Cancelled;
-              task->status = taskLegacyStatus(task->state);
-              task->finished = util::nowSec();
-              task->retryAt = 0;
-              task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
-              syncTask(task);
-            }
-          }
+        try {
           releaseTaskLock(task);
-          return;
+        } catch (...) {
         }
-        task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
-                     " 次）");
-        spawn(task, fn);
-        return;
       }
-      releaseTaskLock(task);
     }).detach();
   } catch (const std::exception &e) {
     {
@@ -565,7 +605,14 @@ Json taskDetailJson(const std::string &id) {
 void cancelTask(const std::string &id) {
   auto t = findTask(id);
   if (!t) return;
-  t->cancel = true;
+  {
+    // The flag has to change under g_limitMu: a thread that just evaluated the
+    // acquireKindSlot predicate still holds the mutex until it blocks inside
+    // wait(), so a flag written outside the lock can be missed by a notify
+    // that lands before the waiter is queued.
+    std::lock_guard lk(g_limitMu);
+    t->cancel = true;
+  }
   int pid = t->pid->load();
   if (pid > 0) ::kill(-pid, SIGTERM);
   bool released = false;
@@ -584,6 +631,8 @@ void cancelTask(const std::string &id) {
     }
   }
   if (released) releaseTaskLock(t);
+  // Wake tasks queued on a concurrency slot so they observe the cancellation.
+  g_limitCv.notify_all();
 }
 
 void retryTask(const std::string &id) {
@@ -629,9 +678,16 @@ void pauseTask(const std::string &id) {
     throw std::runtime_error("只有等待中的任务可以暂停");
   t->state = TaskState::Paused;
   t->status = taskLegacyStatus(t->state);
-  t->pauseRequested = true;
+  {
+    // Changed under g_limitMu so a waiter that is about to block in
+    // acquireKindSlot cannot miss the notification below.
+    std::lock_guard lk(g_limitMu);
+    t->pauseRequested = true;
+  }
   t->append("[" + util::formatLocal(util::nowSec()) + "] 任务已暂停");
   syncTask(t);
+  // The task may be queued on a concurrency slot: re-evaluate the waiters.
+  g_limitCv.notify_all();
 }
 
 void resumeTask(const std::string &id) {
@@ -641,9 +697,16 @@ void resumeTask(const std::string &id) {
   if (t->state != TaskState::Paused) throw std::runtime_error("任务未处于暂停状态");
   t->state = TaskState::Pending;
   t->status = taskLegacyStatus(t->state);
-  t->pauseRequested = false;
+  {
+    // Same reason as in pauseTask(): flag and condition variable must be
+    // synchronised on g_limitMu, otherwise the resume can be lost.
+    std::lock_guard lk(g_limitMu);
+    t->pauseRequested = false;
+  }
   t->append("[" + util::formatLocal(util::nowSec()) + "] 任务已恢复排队");
   syncTask(t);
+  // A resumed task may be able to take a slot now.
+  g_limitCv.notify_all();
 }
 
 int taskRun(Task &task, const std::string &cmd, int timeoutSec) {

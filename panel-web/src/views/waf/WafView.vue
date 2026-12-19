@@ -28,6 +28,7 @@ const data = ref<Row | null>(null)
 const saving = ref(false)
 const rules = reactive<Record<string, boolean>>({})
 const custom = ref('')
+const disabledRules = ref('')
 const ip = reactive({ ip: '', mode: 'block', remark: '' })
 const logs = ref<Row[]>([])
 
@@ -38,6 +39,7 @@ async function load() {
     d.cc_rate = Number(d.cc_rate || 120)
     for (const r of d.rules || []) rules[r.id] = !!r.enabled
     custom.value = (d.custom || []).join('\n')
+    disabledRules.value = (d.disabled_rules || []).join('\n')
     logs.value = (d.attacks || []).map((a: Row, i: number) => ({ ...a, _k: i }))
   } catch (e) {
     message.error('读取 WAF 配置失败：' + errorMessage(e))
@@ -53,6 +55,10 @@ async function save() {
       cc_rate: Number(data.value?.cc_rate || 120),
       rules: { ...rules },
       custom: custom.value
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean),
+      disabled_rules: disabledRules.value
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean),
@@ -140,7 +146,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">WAF</h1>
-        <div class="ws-muted head-sub">基于 OpenResty Lua 的请求防护：规则开关、CC 限速、IP 黑白名单与拦截日志。</div>
+        <div class="ws-muted head-sub">基于 OpenResty Lua 的请求防护：规则开关（含 SafeLine 通用规则集与站点拦截链）、CC 限速、IP 黑白名单与拦截日志。</div>
       </div>
       <n-space>
         <n-button secondary @click="load">
@@ -177,6 +183,9 @@ onMounted(load)
       <n-form label-placement="top" style="margin-top: 10px">
         <n-form-item label="自定义拦截规则（每行一条 Lua 表达式，命中即拦截）">
           <n-input v-model:value="custom" type="textarea" :rows="4" class="ws-mono" placeholder="例如 ngx.var.uri:find('/admin') and ngx.var.remote_addr ~= '1.2.3.4'" />
+        </n-form-item>
+        <n-form-item label="禁用规则 ID（每行一个，命中后不再拦截该条规则，用于消除误报）">
+          <n-input v-model:value="disabledRules" type="textarea" :rows="3" class="ws-mono" placeholder="例如 65718" />
         </n-form-item>
       </n-form>
     </n-card>

@@ -80,6 +80,18 @@ Response webAction(Request &req) {
   std::string unit = ws.isOpenResty ? "openresty" : "wushang-nginx";
   // Without systemd as init (containers) the binary is controlled directly.
   bool hasUnit = util::isDir("/run/systemd/system") && util::exists("/etc/systemd/system/" + unit + ".service");
+  // Already running: starting a second master would fail to bind the listening
+  // ports, and stopping a server that is not running only yields a stray error.
+  if (action == "start" && webPid(ws) > 0) {
+    data["output"] = "Web 服务器已在运行";
+    data["running"] = true;
+    return Response::ok(data);
+  }
+  if (action == "stop" && webPid(ws) == 0) {
+    data["output"] = "Web 服务器未在运行";
+    data["running"] = false;
+    return Response::ok(data);
+  }
   if (action == "start") {
     r = hasUnit ? util::execArgs({"systemctl", "start", unit}, 30) : util::execArgs({ws.bin, "-c", ws.confPath}, 20);
   } else if (action == "stop") {

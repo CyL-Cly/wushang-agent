@@ -82,7 +82,15 @@ int cmdInfo(const std::string &root) {
     port = std::stoi(getSetting("panel_port", "8888"));
   } catch (...) {
   }
-  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, https) << "\n";
+  const std::string bind = getSetting("panel_bind", "0.0.0.0");
+  std::cout << "面板地址：" << panelUrl(bind, port, https) << "\n";
+  if (bind.empty() || bind == "0.0.0.0" || bind == "::") {
+    const std::string ip = publicIp(false); // already resolved by panelUrl above
+    if (ip.empty())
+      std::cout << "提示：未能探测公网 IP，请将 <服务器IP> 替换为服务器公网地址\n";
+    else
+      std::cout << "公网 IP：" << ip << "\n";
+  }
   std::cout << "安全入口：" << auth::entry() << "\n";
   std::cout << "用户名：admin\n";
   std::cout << "数据目录：" << panelRoot() << "\n";

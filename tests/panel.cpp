@@ -2,6 +2,7 @@
 #include "audit.hpp"
 #include "api.hpp"
 #include "auth.hpp"
+#include "bootstrap.hpp"
 #include "crypto.hpp"
 #include "dns/automation.hpp"
 #include "dns/credentials.hpp"
@@ -2397,4 +2398,170 @@ TEST(PanelSites, WebCapsFromConfigureOutput) {
   EXPECT_FALSE(empty.brotli);
   EXPECT_FALSE(empty.http3);
   EXPECT_TRUE(empty.http2Directive);
+}
+
+TEST(PanelAppStore, DefaultSourceSeededByMigration) {
+  ensureDb();
+  auto rows = db().query("SELECT name, url, enabled, builtin FROM app_store_sources WHERE url=?",
+                         {kDefaultAppStoreUrl});
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows[0].getInt("enabled"), 1);
+  EXPECT_EQ(rows[0].getInt("builtin"), 1);
+  EXPECT_FALSE(rows[0].get("name").empty());
+}
+
+TEST(PanelAppStore, ValidatorsRejectUnsafeInputs) {
+  EXPECT_TRUE(validStoreSourceUrl("https://wushang.dagongren.tech/app-store/apps.json"));
+  EXPECT_TRUE(validStoreSourceUrl("http://127.0.0.1:5500/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl(""));
+  EXPECT_FALSE(validStoreSourceUrl("file:///etc/passwd"));
+  EXPECT_FALSE(validStoreSourceUrl("ftp://example.com/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl("https://example.com/apps.json\nrm -rf /"));
+  EXPECT_FALSE(validStoreSourceUrl("https://"));
+
+  EXPECT_TRUE(validStoreAppId("codexrm-server"));
+  EXPECT_TRUE(validStoreAppId("codexrm_agent.1"));
+  EXPECT_FALSE(validStoreAppId(""));
+  EXPECT_FALSE(validStoreAppId("-bad"));
+  EXPECT_FALSE(validStoreAppId("../evil"));
+  EXPECT_FALSE(validStoreAppId("bad id"));
+
+  EXPECT_TRUE(validStoreCheckPath(""));
+  EXPECT_TRUE(validStoreCheckPath("/opt/codexrm/bin/codexrm-server"));
+  EXPECT_FALSE(validStoreCheckPath("relative/bin"));
+  EXPECT_FALSE(validStoreCheckPath("/opt/../etc/passwd"));
+  EXPECT_FALSE(validStoreCheckPath("/opt/bin;id"));
+
+  EXPECT_TRUE(validStoreServiceName(""));
+  EXPECT_TRUE(validStoreServiceName("codexrm-agent"));
+  EXPECT_TRUE(validStoreServiceName("codexrm.service"));
+  EXPECT_FALSE(validStoreServiceName("-restart"));
+  EXPECT_FALSE(validStoreServiceName("codexrm;id"));
+}
+
+TEST(PanelAppStore, ParseCatalogValidAndInvalid) {
+  std::string err;
+  std::string storeName;
+  Json apps;
+
+  const std::string wrapped = R"JSON({
+    "schema_version": 1,
+    "name": "Wushang Store",
+    "apps": [
+      {
+        "id": "codexrm-server",
+        "name": "CodexRM Server",
+        "version": "1.7.0",
+        "category": "CodexRM",
+        "arch": ["amd64"],
+        "install_command": "echo install-server",
+        "install_script_url": "https://wushang.dagongren.tech/app-store/scripts/codexrm-server.sh",
+        "check_path": "/opt/codexrm/bin/codexrm-server",
+        "service_name": "codexrm"
+      },
+      {
+        "id": "missing-version",
+        "name": "No Ver",
+        "install_command": "echo x"
+      },
+      {
+        "id": "../bad",
+        "name": "Bad Id",
+        "version": "1.0",
+        "install_command": "echo x"
+      },
+      {
+        "id": "remote-only",
+        "name": "Remote Only",
+        "version": "2.0.0",
+        "arch": "amd64,arm64",
+        "install_script_url": "https://example.com/install.sh",
+        "check_path": "/opt/../etc/shadow",
+        "service_name": "bad;unit"
+      }
+    ]
+  })JSON";
+
+  ASSERT_TRUE(parseAppStoreCatalog(wrapped, apps, storeName, err)) << err;
+  EXPECT_EQ(storeName, "Wushang Store");
+  ASSERT_EQ(apps.arr().size(), 2u);
+  EXPECT_EQ(apps.arr()[0].at("id").str(), "codexrm-server");
+  EXPECT_EQ(apps.arr()[0].at("check_path").str(), "/opt/codexrm/bin/codexrm-server");
+  EXPECT_EQ(apps.arr()[1].at("id").str(), "remote-only");
+  EXPECT_EQ(apps.arr()[1].at("arch").arr().size(), 2u);
+  EXPECT_TRUE(apps.arr()[1].at("check_path").str().empty());
+  EXPECT_TRUE(apps.arr()[1].at("service_name").str().empty());
+
+  const std::string bareArray = R"JSON([{"id":"tool1","name":"Tool 1","version":"0.1","install_command":"echo ok"}])JSON";
+  ASSERT_TRUE(parseAppStoreCatalog(bareArray, apps, storeName, err)) << err;
+  ASSERT_EQ(apps.arr().size(), 1u);
+  EXPECT_EQ(apps.arr()[0].at("id").str(), "tool1");
+
+  EXPECT_FALSE(parseAppStoreCatalog("{not-json", apps, storeName, err));
+  EXPECT_FALSE(parseAppStoreCatalog("{\"foo\":\"bar\"}", apps, storeName, err));
+}
+
+TEST(PanelAppStore, StoreRoutesServeCachedCatalogAndManageSources) {
+  ensureDb();
+  static bool routesReady = [] {
+    registerSoftwareRoutes();
+    return true;
+  }();
+  ASSERT_TRUE(routesReady);
+
+  auto dispatch = [](const std::string &method, const std::string &path, const std::string &body = "") {
+    Request req;
+    req.method = method;
+    req.path = path;
+    req.body = body;
+    req.user = "test-admin";
+    Response resp;
+    bool matched = false;
+    bool ok = router().dispatch(req, resp, matched);
+    EXPECT_TRUE(matched) << method << " " << path;
+    (void)ok;
+    return resp;
+  };
+
+  // Seed cache on the default source so GET /api/software/store does not hit the network.
+  const std::string cached =
+      R"JSON({"schema_version":1,"name":"Test Store","apps":[{"id":"codexrm-agent","name":"CodexRM Agent","version":"1.7.0","install_command":"echo ok","arch":["amd64","arm64"]}]})JSON";
+  db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE url=?",
+              {cached, std::to_string(util::nowSec()), kDefaultAppStoreUrl});
+
+  auto listResp = dispatch("GET", "/api/software/store");
+  ASSERT_EQ(listResp.status, 200) << listResp.body;
+  auto listJson = Json::parse(listResp.body);
+  ASSERT_TRUE(listJson.at("ok").asBool());
+  EXPECT_EQ(listJson.at("data").at("default_source_url").str(), kDefaultAppStoreUrl);
+  EXPECT_GE(listJson.at("data").at("apps").arr().size(), 1u);
+
+  // Add a disabled custom source (avoids outbound network).
+  auto addResp = dispatch("POST", "/api/software/store/sources",
+                          R"({"name":"Custom Source","url":"https://example.com/custom.json","enabled":false})");
+  ASSERT_EQ(addResp.status, 200) << addResp.body;
+  auto addJson = Json::parse(addResp.body);
+  ASSERT_TRUE(addJson.at("ok").asBool());
+  int64_t customId = addJson.at("data").at("id").asInt(0);
+  ASSERT_GT(customId, 0);
+
+  // Builtin source cannot be deleted.
+  auto builtinRows = db().query("SELECT id FROM app_store_sources WHERE url=?", {kDefaultAppStoreUrl});
+  ASSERT_EQ(builtinRows.size(), 1u);
+  EXPECT_THROW(dispatch("DELETE", "/api/software/store/sources/" + builtinRows[0].get("id")), ApiError);
+
+  // Custom source can be deleted cleanly.
+  auto delCustom = dispatch("DELETE", "/api/software/store/sources/" + std::to_string(customId));
+  ASSERT_EQ(delCustom.status, 200) << delCustom.body;
+}
+
+TEST(PanelPublicIp, ParsesPlainAndJsonBodies) {
+  EXPECT_EQ(parsePublicIpBody("42.193.175.155\n"), "42.193.175.155");
+  EXPECT_EQ(parsePublicIpBody("  42.193.175.155  "), "42.193.175.155");
+  EXPECT_EQ(parsePublicIpBody(R"({"ip":"42.193.175.155"})"), "42.193.175.155");
+  EXPECT_EQ(parsePublicIpBody(R"({"ip": "2001:db8::1", "country": "CN"})"), "2001:db8::1");
+  EXPECT_EQ(parsePublicIpBody(R"({"ip":"not-an-ip"})"), "");
+  EXPECT_EQ(parsePublicIpBody("You are going to slow down for 1 hour."), "");
+  EXPECT_EQ(parsePublicIpBody("<html><body>ip</body></html>"), "");
+  EXPECT_EQ(parsePublicIpBody(""), "");
 }

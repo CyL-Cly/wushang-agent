@@ -7,12 +7,58 @@
 #include "util.hpp"
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <curl/curl.h>
 
 namespace fs = std::filesystem;
 
 namespace panel {
+
+namespace {
+
+std::mutex g_publicIpMutex;
+std::string g_publicIp;
+int64_t g_publicIpAt = 0;      // epoch seconds of the last successful detection
+int64_t g_publicIpRetryAt = 0; // no request before this moment
+bool g_publicIpLoaded = false;
+
+constexpr int64_t kPublicIpFreshSec = 3600;    // reuse a detected address for an hour
+constexpr int64_t kPublicIpRetrySec = 300;     // transport or parse failure
+constexpr int64_t kPublicIpThrottleSec = 3600; // the endpoint answers 429 when queried too often
+
+size_t publicIpSink(char *data, size_t size, size_t count, void *arg) {
+  auto &out = *static_cast<std::string *>(arg);
+  const size_t bytes = size * count;
+  if (out.size() + bytes > 4096) return 0; // an address never needs more than a few bytes
+  out.append(data, bytes);
+  return bytes;
+}
+
+bool validIpLiteral(const std::string &ip) {
+  unsigned char buf[16];
+  return inet_pton(AF_INET, ip.c_str(), buf) == 1 || inet_pton(AF_INET6, ip.c_str(), buf) == 1;
+}
+
+} // namespace
+
+std::string parsePublicIpBody(const std::string &body) {
+  const std::string s = util::trim(body);
+  if (validIpLiteral(s)) return s;
+  // JSON shape: {"ip":"1.2.3.4", ...}
+  const auto key = s.find("\"ip\"");
+  if (key == std::string::npos) return "";
+  const auto colon = s.find(':', key + 4);
+  if (colon == std::string::npos) return "";
+  const auto open = s.find('"', colon + 1);
+  if (open == std::string::npos) return "";
+  const auto close = s.find('"', open + 1);
+  if (close == std::string::npos) return "";
+  const std::string candidate = s.substr(open + 1, close - open - 1);
+  return validIpLiteral(candidate) ? candidate : "";
+}
 
 std::string defaultRoot() { return geteuid() == 0 ? "/var/lib/wushang/panel" : "./wushang-panel-data"; }
 
@@ -67,8 +113,67 @@ bool ensurePanelTls(std::string &err) {
   return true;
 }
 
-std::string panelUrl(const std::string &bind, int port, bool https) {
-  std::string host = bind.empty() || bind == "0.0.0.0" || bind == "::" ? std::string("<服务器IP>") : bind;
+std::string publicIp(bool allowNetwork) {
+  std::lock_guard<std::mutex> lock(g_publicIpMutex);
+  const int64_t now = util::nowSec();
+  if (!g_publicIpLoaded) {
+    g_publicIpLoaded = true;
+    try {
+      g_publicIp = getSetting("public_ip");
+      const std::string at = getSetting("public_ip_at");
+      if (!at.empty()) g_publicIpAt = std::stoll(at);
+    } catch (...) {
+      // Storage is unavailable here; fall back to a live lookup only.
+    }
+  }
+  if (!g_publicIp.empty() && now - g_publicIpAt < kPublicIpFreshSec) return g_publicIp;
+  if (!allowNetwork) return g_publicIp;   // never block a request handler
+  if (now < g_publicIpRetryAt) return g_publicIp;
+
+  std::string body;
+  CURL *c = curl_easy_init();
+  if (!c) return g_publicIp;
+  curl_easy_setopt(c, CURLOPT_URL, "https://lite.ipcheck.ing/");
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 2L);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 5L);
+  curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "wushang-agent");
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, publicIpSink);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+  long status = 0;
+  const bool ok = curl_easy_perform(c) == CURLE_OK &&
+                  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK;
+  curl_easy_cleanup(c);
+
+  const std::string ip = ok && status == 200 ? parsePublicIpBody(body) : "";
+  if (!ip.empty()) {
+    g_publicIp = ip;
+    g_publicIpAt = now;
+    g_publicIpRetryAt = 0;
+    try {
+      setSetting("public_ip", ip);
+      setSetting("public_ip_at", std::to_string(now));
+    } catch (...) {
+      // Keep the in-memory value when the settings table cannot be written.
+    }
+    return g_publicIp;
+  }
+  // Keep the previous address; a throttled endpoint must not be queried again.
+  g_publicIpRetryAt = now + (status == 429 ? kPublicIpThrottleSec : kPublicIpRetrySec);
+  return g_publicIp;
+}
+
+std::string panelUrl(const std::string &bind, int port, bool https, bool allowNetwork) {
+  std::string host = bind;
+  if (host.empty() || host == "0.0.0.0" || host == "::") {
+    host = publicIp(allowNetwork);
+    if (host.empty()) host = "<服务器IP>";
+  }
   if (host.find(':') != std::string::npos) host = "[" + host + "]";
   std::string base = std::string(https ? "https" : "http") + "://" + host + ":" + std::to_string(port);
   std::string prefix = auth::entryPrefix();
@@ -98,6 +203,8 @@ void printPanelInfo(const PanelInfo &info) {
   std::cout << "Wushang 服务器面板\n";
   std::cout << "  数据目录：" << info.root << "\n";
   std::cout << "  访问地址：" << info.url << "\n";
+  if (info.url.find("<服务器IP>") != std::string::npos)
+    std::cout << "  提示：未能探测公网 IP，请将 <服务器IP> 替换为服务器公网地址\n";
   std::cout << "  用户名：" << info.username << "\n";
   if (!info.initialPassword.empty())
     std::cout << "  初始密码：" << info.initialPassword << "\n"

@@ -75,6 +75,10 @@ std::atomic_bool &restartRequested() {
   static std::atomic_bool flag{false};
   return flag;
 }
+std::atomic_bool &maintenanceMode() {
+  static std::atomic_bool flag{false};
+  return flag;
+}
 
 void setPanelRoot(const std::string &dir) { g_panelRoot = dir; }
 std::string panelRoot() { return g_panelRoot; }

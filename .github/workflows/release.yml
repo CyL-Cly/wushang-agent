@@ -4,9 +4,11 @@ name: release
 #
 # Linux / OpenWrt 包由 CNB 流水线（.cnb.yml 的 v* tag_push）构建；本工作流只负责
 # Windows 这一端：
-#   1. 构建 + 签名（secrets.RELEASE_ED25519_KEY，.signature/update-ed25519.pem 的 base64）
-#   2. 发布到 GitHub Release
-#   3. 调用 packaging/cnb-release.py 同步到 CNB Release（secrets.CNB_TOKEN）
+#   1. 校验版本与密钥（fail-fast，避免构建 30 分钟后才失败）
+#   2. 构建 Windows 包（使用 vcpkg 二进制缓存，不构建 Windows 用不到的 panel-web）
+#   3. 签名（secrets.RELEASE_ED25519_KEY，.signature/update-ed25519.pem 的 base64）
+#   4. 发布到 GitHub Release
+#   5. 调用 packaging/cnb-release.py 同步到 CNB Release（secrets.CNB_TOKEN）
 # CNB Release 由两侧共同完成：packaging/release-platforms.txt 列出的平台全部齐全后，
 # 由最后完成的一方把草稿发布为正式版。
 on:
@@ -15,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要发布的 tag（例如 v2.1.6）
+        description: 要发布的 tag（例如 v2.2.0）
         required: true
         type: string
 
@@ -23,97 +25,110 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  setup:
-    runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-    steps:
-      - name: resolve version
-        id: v
-        shell: bash
-        run: |
-          set -eu
-          ref="${{ github.event.inputs.tag || github.ref_name }}"
-          version="${ref#v}"
-          if ! printf '%s' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "unexpected version: $version" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "resolved version: $version"
-
-  windows:
-    needs: setup
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: build panel-web
-        working-directory: panel-web
-        run: |
-          npm ci
-          npm run build
-      - name: build package
-        run: |
-          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          ./build.cmd
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-amd64
-          path: dist/wushang-agent-windows-amd64.zip
-          if-no-files-found: error
-
-  publish:
-    needs: [setup, windows]
+  windows-release:
     runs-on: windows-2022
     env:
-      VERSION: ${{ needs.setup.outputs.version }}
       SIGNING_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
       CNB_API_TOKEN: ${{ secrets.CNB_TOKEN }}
       CNB_REPO_SLUG: runner_action/wushang-agent
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-amd64
-          path: dist/v${{ needs.setup.outputs.version }}
-      - name: require secrets
+      - name: resolve version and require secrets
+        id: meta
         shell: pwsh
         run: |
+          $ref = '${{ github.event.inputs.tag }}'
+          if (-not $ref) { $ref = '${{ github.ref_name }}' }
+          $version = $ref -replace '^v', ''
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "unexpected version: $version (from ref: $ref)"
+          }
           if (-not $env:SIGNING_KEY) { throw 'secret RELEASE_ED25519_KEY is not configured' }
           if (-not $env:CNB_API_TOKEN) { throw 'secret CNB_TOKEN is not configured' }
+          $tag = "v$version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "resolved tag: $tag (version: $version)"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: verify CMakeLists version matches tag
+        shell: pwsh
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          if (-not (Select-String -LiteralPath 'CMakeLists.txt' -SimpleMatch "VERSION $version LANGUAGES" -Quiet)) {
+            throw "CMakeLists.txt version does not match tag v$version"
+          }
+
+      - name: cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: vcpkg-x64-windows-static-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-x64-windows-static-${{ runner.os }}-
+
+      - name: build windows package
+        shell: pwsh
+        run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-cache'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$cacheDir,readwrite"
+          ./build.cmd
+          if ($LASTEXITCODE) { throw "build.cmd failed with exit code $LASTEXITCODE" }
+          $outDir = "dist/v$version"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item -LiteralPath 'dist/wushang-agent-windows-amd64.zip' -Destination "$outDir/" -Force
+
       - name: sign release
         shell: pwsh
         run: |
+          $version = '${{ steps.meta.outputs.version }}'
           $key = Join-Path $env:RUNNER_TEMP 'update-ed25519.pem'
-          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:SIGNING_KEY.Trim()))
-          $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
-          if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
-          ./packaging/sign-release.ps1 -Version $env:VERSION -Platforms @('windows-amd64') -KeyPath $key -OpenSSL $openssl
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:SIGNING_KEY.Trim()))
+            $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+            if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
+            ./packaging/sign-release.ps1 -Version $version -Platforms @('windows-amd64') -KeyPath $key -OpenSSL $openssl
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+
       - name: verify assets
         shell: pwsh
-        run: Get-ChildItem "dist/v$env:VERSION" -File | Select-Object Name, Length
+        run: Get-ChildItem "dist/v${{ steps.meta.outputs.version }}" -File | Select-Object Name, Length
+
       - name: publish github release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.setup.outputs.version }}
-          name: v${{ needs.setup.outputs.version }}
-          files: dist/v${{ needs.setup.outputs.version }}/*
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          files: dist/v${{ steps.meta.outputs.version }}/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+
       - name: publish cnb release
         shell: pwsh
         run: |
+          $version = '${{ steps.meta.outputs.version }}'
+          $tag = "v$version"
           $py = (Get-Command python -ErrorAction SilentlyContinue).Source
           if (-not $py) { $py = (Get-Command py -ErrorAction SilentlyContinue).Source }
           if (-not $py) { throw 'python not found on runner' }
           $expect = (Get-Content packaging/release-platforms.txt -Raw).Trim()
-          & $py packaging/cnb-release.py --tag "v$env:VERSION" --dir "dist/v$env:VERSION" `
-            --expect $expect --body "Wushang Agent v$env:VERSION"
+          $argsList = @('packaging/cnb-release.py', '--tag', $tag, '--dir', "dist/v$version", '--expect', $expect)
+          $tagBody = (git tag -l --format='%(contents)' $tag) -join "`n"
+          if ($tagBody -and $tagBody.Trim()) {
+            $bodyFile = Join-Path $env:RUNNER_TEMP 'release-body.md'
+            [IO.File]::WriteAllText($bodyFile, $tagBody.Trim() + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            $argsList += @('--body-file', $bodyFile)
+          }
+          & $py @argsList
           if ($LASTEXITCODE) { throw "cnb-release.py failed with exit code $LASTEXITCODE" }

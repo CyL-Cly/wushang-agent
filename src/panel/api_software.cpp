@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "audit.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
 #include <cctype>
@@ -11,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -694,7 +696,653 @@ Response servicesLogs(Request &req) {
   return Response::ok(j);
 }
 
+// ------------------------- remote app store -------------------------
+
+constexpr size_t kMaxStoreCatalogBytes = 2u * 1024 * 1024;
+constexpr size_t kMaxStoreScriptBytes = 256u * 1024;
+constexpr int64_t kStoreCacheTtlSec = 300;
+
+struct CurlLimitedBuf {
+  std::string data;
+  size_t limit = kMaxStoreCatalogBytes;
+  bool overflow = false;
+};
+
+size_t curlWriteLimited(char *ptr, size_t size, size_t nmemb, void *userdata) {
+  auto *buf = static_cast<CurlLimitedBuf *>(userdata);
+  size_t bytes = size * nmemb;
+  if (bytes > buf->limit || buf->data.size() + bytes > buf->limit) {
+    buf->overflow = true;
+    return 0;
+  }
+  buf->data.append(ptr, bytes);
+  return bytes;
+}
+
+std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxBytes, long *status = nullptr,
+                           std::string *errOut = nullptr) {
+  CurlLimitedBuf buf;
+  buf.limit = maxBytes;
+  CURL *c = curl_easy_init();
+  if (!c) {
+    if (errOut) *errOut = "无法初始化 HTTP 客户端";
+    return "";
+  }
+  char errBuf[CURL_ERROR_SIZE] = {};
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curlWriteLimited);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &buf);
+  curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errBuf);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, long(timeoutSec));
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "wushang-agent-appstore/1.0");
+  CURLcode rc = curl_easy_perform(c);
+  long code = 0;
+  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+  if (status) *status = code;
+  curl_easy_cleanup(c);
+  if (buf.overflow) {
+    if (errOut) *errOut = "响应内容超出大小限制";
+    return "";
+  }
+  if (rc != CURLE_OK) {
+    if (errOut) *errOut = errBuf[0] ? std::string(errBuf) : curl_easy_strerror(rc);
+    return "";
+  }
+  if (code < 200 || code >= 300) {
+    if (errOut) *errOut = "HTTP 状态码 " + std::to_string(code);
+    return "";
+  }
+  return buf.data;
+}
+
+bool validStoreArchToken(const std::string &tok) {
+  if (tok.empty() || tok.size() > 32) return false;
+  for (unsigned char c : tok) {
+    if (!(std::isalnum(c) || c == '_' || c == '+' || c == '-')) return false;
+  }
+  return true;
+}
+
+bool isArchSupported(const Json &archArr, const std::string &hostArch) {
+  if (!archArr.isArray() || archArr.arr().empty() || hostArch.empty()) return true;
+  for (const auto &item : archArr.arr()) {
+    std::string a = util::lower(util::trim(item.str()));
+    if (a.empty() || a == "all" || a == "any" || a == hostArch) return true;
+    if (a == "x86_64" && hostArch == "amd64") return true;
+    if (a == "aarch64" && hostArch == "arm64") return true;
+  }
+  return false;
+}
+
+std::string syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
+  std::string id = row.get("id");
+  std::string url = row.get("url");
+  int64_t now = util::nowSec();
+  // Every outcome stamps last_sync: a source that keeps failing must not be
+  // retried on every single list request, which would block the whole page on
+  // the HTTP timeout until the cache TTL expires.
+  auto markFailed = [&](const std::string &err) {
+    errOut = err;
+    db().insert("UPDATE app_store_sources SET last_error=?, last_sync=? WHERE id=?", {errOut, std::to_string(now), id});
+    return row.get("cached_json");
+  };
+  if (!validStoreSourceUrl(url)) return markFailed("应用商店源地址无效");
+  long status = 0;
+  std::string fetchErr;
+  std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr);
+  if (body.empty()) return markFailed(fetchErr.empty() ? "获取应用商店源失败" : fetchErr);
+  Json apps;
+  std::string storeName;
+  std::string parseErr;
+  if (!parseAppStoreCatalog(body, apps, storeName, parseErr))
+    return markFailed(parseErr.empty() ? "应用商店 JSON 格式无效" : parseErr);
+  errOut.clear();
+  db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE id=?",
+              {body, std::to_string(now), id});
+  return body;
+}
+
+// True when a source is due for a refresh: never synced, or the cache TTL has
+// expired. A failed attempt counts as an attempt, so an unreachable source is
+// retried on the TTL instead of on every request.
+bool storeSourceDue(const Db::Row &row, int64_t now, bool refresh) {
+  if (refresh) return true;
+  int64_t lastSync = row.getInt("last_sync");
+  return lastSync <= 0 || now - lastSync >= kStoreCacheTtlSec;
+}
+
+Json sourceRowToJson(const Db::Row &r) {
+  Json j = Json::object();
+  j["id"] = r.getInt("id");
+  j["name"] = r.get("name");
+  j["url"] = r.get("url");
+  j["enabled"] = r.getInt("enabled") == 1;
+  j["builtin"] = r.getInt("builtin") == 1;
+  j["last_sync"] = r.getInt("last_sync");
+  j["last_error"] = r.get("last_error");
+  j["created"] = r.getInt("created");
+  return j;
+}
+
+struct ResolvedStoreApp {
+  int64_t sourceId = 0;
+  std::string sourceName;
+  std::string id;
+  std::string name;
+  std::string version;
+  std::string installType;
+  std::string installCommand;
+  std::string installScriptUrl;
+  std::string uninstallCommand;
+  std::string checkPath;
+  std::string serviceName;
+  Json arch = Json::array();
+};
+
+bool resolveStoreApp(const std::string &appId, int64_t sourceIdFilter, bool refresh, ResolvedStoreApp &out,
+                     std::string &errOut) {
+  std::vector<Db::Row> sources = sourceIdFilter > 0
+                                     ? db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(sourceIdFilter)})
+                                     : db().query("SELECT * FROM app_store_sources WHERE enabled=1 ORDER BY builtin DESC, id ASC");
+  int64_t now = util::nowSec();
+  for (const auto &s : sources) {
+    std::string body = s.get("cached_json");
+    if (storeSourceDue(s, now, refresh)) {
+      std::string syncErr;
+      body = syncStoreSourceRow(s, syncErr);
+    }
+    if (body.empty()) continue;
+    Json apps;
+    std::string storeName, parseErr;
+    if (!parseAppStoreCatalog(body, apps, storeName, parseErr)) continue;
+    for (const auto &a : apps.arr()) {
+      if (a.at("id").str() != appId) continue;
+      out.sourceId = s.getInt("id");
+      out.sourceName = s.get("name");
+      out.id = a.at("id").str();
+      out.name = a.at("name").str();
+      out.version = a.at("version").str();
+      out.installType = a.at("install_type").str("script");
+      out.installCommand = a.at("install_command").str();
+      out.installScriptUrl = a.at("install_script_url").str();
+      out.uninstallCommand = a.at("uninstall_command").str();
+      out.checkPath = a.at("check_path").str();
+      out.serviceName = a.at("service_name").str();
+      out.arch = a.at("arch");
+      return true;
+    }
+  }
+  errOut = "在已启用的应用商店源中未找到软件：" + appId;
+  return false;
+}
+
+struct TempScriptGuard {
+  std::string path;
+  ~TempScriptGuard() {
+    if (!path.empty()) ::unlink(path.c_str());
+  }
+};
+
+std::string normalizeScriptBody(std::string script) {
+  script = util::replaceAll(script, "\r\n", "\n");
+  script = util::replaceAll(script, "\r", "\n");
+  if (!util::startsWith(script, "#!")) {
+    script = "#!/usr/bin/env bash\nset -euo pipefail\n" + script;
+  }
+  if (!script.empty() && script.back() != '\n') script.push_back('\n');
+  return script;
+}
+
+int runTempStoreScript(Task &t, const std::string &script, const std::string &label) {
+  std::string path = "/tmp/wushang-store-" + util::randomHex(12) + ".sh";
+  TempScriptGuard guard{path};
+  std::string err;
+  if (!util::writeFileAtomic(path, normalizeScriptBody(script), 0700, &err)) {
+    t.append("写入临时脚本失败：" + err);
+    return 1;
+  }
+  t.append("开始执行" + label + "脚本...");
+  std::string cmd = "bash " + util::shellEscapeArg(path);
+  return taskRun(t, cmd);
+}
+
+Response softwareStoreList(Request &req) {
+  bool refresh = req.queryParam("refresh") == "1" || req.queryParam("refresh") == "true";
+  int64_t now = util::nowSec();
+  std::string hostArch = currentHostArch();
+
+  std::map<std::string, Db::Row> installedMap;
+  for (const auto &r : db().query("SELECT * FROM app_store_installed")) {
+    installedMap[r.get("app_id")] = r;
+  }
+
+  Json sourcesOut = Json::array();
+  Json appsOut = Json::array();
+  std::set<std::string> seenAppIds;
+
+  auto rows = db().query("SELECT * FROM app_store_sources ORDER BY builtin DESC, id ASC");
+  for (const auto &r : rows) {
+    bool enabled = r.getInt("enabled") == 1;
+    std::string cached = r.get("cached_json");
+    int64_t lastSync = r.getInt("last_sync");
+    std::string lastErr = r.get("last_error");
+    if (enabled && storeSourceDue(r, now, refresh)) {
+      cached = syncStoreSourceRow(r, lastErr);
+      auto updated = db().query("SELECT last_sync, last_error FROM app_store_sources WHERE id=?", {r.get("id")});
+      if (!updated.empty()) {
+        lastSync = updated[0].getInt("last_sync");
+        lastErr = updated[0].get("last_error");
+      }
+    }
+    Json sj = sourceRowToJson(r);
+    sj["last_sync"] = lastSync;
+    sj["last_error"] = lastErr;
+    sourcesOut.push(sj);
+
+    if (!enabled || cached.empty()) continue;
+    Json parsedApps;
+    std::string storeName, parseErr;
+    if (!parseAppStoreCatalog(cached, parsedApps, storeName, parseErr)) continue;
+
+    for (auto &a : parsedApps.arr()) {
+      std::string appId = a.at("id").str();
+      std::string dedupKey = r.get("id") + ":" + appId;
+      if (seenAppIds.count(dedupKey)) continue;
+      seenAppIds.insert(dedupKey);
+
+      Json item = a;
+      item["source_id"] = r.getInt("id");
+      item["source_name"] = r.get("name");
+      item["arch_supported"] = isArchSupported(a.at("arch"), hostArch);
+
+      std::string checkPath = a.at("check_path").str();
+      std::string serviceName = a.at("service_name").str();
+      bool hasDbRecord = installedMap.count(appId) > 0;
+      std::string installedVer;
+      if (hasDbRecord) {
+        const auto &ir = installedMap[appId];
+        installedVer = ir.get("version");
+        if (checkPath.empty()) checkPath = ir.get("check_path");
+        if (serviceName.empty()) serviceName = ir.get("service_name");
+        if (item.at("uninstall_command").str().empty() && !ir.get("uninstall_command").empty()) {
+          item["uninstall_command"] = ir.get("uninstall_command");
+        }
+      }
+      bool pathOk = !checkPath.empty() && pathExecutable(checkPath);
+      bool installed = hasDbRecord || pathOk;
+      bool running = !serviceName.empty() && systemdActive(serviceName);
+      bool updateAvail = installed && !installedVer.empty() && installedVer != a.at("version").str();
+
+      item["installed"] = installed;
+      item["installed_version"] = installedVer;
+      item["update_available"] = updateAvail;
+      item["running"] = running;
+      item["check_path"] = checkPath;
+      item["service_name"] = serviceName;
+      appsOut.push(item);
+    }
+  }
+
+  Json out = Json::object();
+  out["host_arch"] = hostArch;
+  out["default_source_url"] = kDefaultAppStoreUrl;
+  out["sources"] = sourcesOut;
+  out["apps"] = appsOut;
+  return Response::ok(out);
+}
+
+Response softwareStoreSync(Request &req) {
+  int64_t sourceId = 0;
+  if (!req.body.empty()) {
+    try {
+      auto body = req.json();
+      if (body.contains("source_id")) sourceId = body.at("source_id").asInt(0);
+    } catch (...) {
+      fail("参数格式错误");
+    }
+  }
+  auto rows = sourceId > 0 ? db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(sourceId)})
+                           : db().query("SELECT * FROM app_store_sources WHERE enabled=1 ORDER BY builtin DESC, id ASC");
+  if (sourceId > 0) check(!rows.empty(), "应用商店源不存在", 404);
+  Json results = Json::array();
+  for (const auto &r : rows) {
+    std::string err;
+    syncStoreSourceRow(r, err);
+    Json item = Json::object();
+    item["id"] = r.getInt("id");
+    item["name"] = r.get("name");
+    item["ok"] = err.empty();
+    item["error"] = err;
+    results.push(item);
+  }
+  return Response::ok(results);
+}
+
+Response softwareStoreSourcesList(Request &req) {
+  (void)req;
+  Json arr = Json::array();
+  for (const auto &r : db().query("SELECT * FROM app_store_sources ORDER BY builtin DESC, id ASC")) {
+    arr.push(sourceRowToJson(r));
+  }
+  return Response::ok(arr);
+}
+
+Response softwareStoreSourcesAdd(Request &req) {
+  auto body = req.json();
+  std::string name = util::trim(body.at("name").str());
+  std::string url = util::trim(body.at("url").str());
+  bool enabled = body.contains("enabled") ? body.at("enabled").asBool(true) : true;
+  check(!name.empty() && name.size() <= 128, "请填写商店源名称（1-128 字节）");
+  checkNoNewline(name, "商店源名称不能包含换行符");
+  check(validStoreSourceUrl(url), "商店源地址必须是有效的 http:// 或 https:// URL");
+  check(db().query("SELECT id FROM app_store_sources WHERE url=?", {url}).empty(), "该商店源地址已存在");
+  int64_t now = util::nowSec();
+  int64_t id = db().insert("INSERT INTO app_store_sources(name,url,enabled,builtin,created) VALUES(?,?,?,0,?)",
+                           {name, url, enabled ? "1" : "0", std::to_string(now)});
+  auto rows = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  if (enabled && !rows.empty()) {
+    std::string syncErr;
+    syncStoreSourceRow(rows[0], syncErr);
+    rows = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  }
+  auditLog("software.store.source.add", name, "ok", url, &req);
+  return Response::ok(rows.empty() ? Json::object() : sourceRowToJson(rows[0]));
+}
+
+Response softwareStoreSourcesUpdate(Request &req) {
+  int64_t id = 0;
+  try {
+    id = std::stoll(req.param("id"));
+  } catch (...) {
+    fail("无效的商店源 ID");
+  }
+  auto rows = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  check(!rows.empty(), "应用商店源不存在", 404);
+  auto body = req.json();
+  std::string name = body.contains("name") ? util::trim(body.at("name").str()) : rows[0].get("name");
+  std::string url = body.contains("url") ? util::trim(body.at("url").str()) : rows[0].get("url");
+  bool enabled = body.contains("enabled") ? body.at("enabled").asBool() : (rows[0].getInt("enabled") == 1);
+  check(!name.empty() && name.size() <= 128, "请填写商店源名称（1-128 字节）");
+  checkNoNewline(name, "商店源名称不能包含换行符");
+  check(validStoreSourceUrl(url), "商店源地址必须是有效的 http:// 或 https:// URL");
+  auto dup = db().query("SELECT id FROM app_store_sources WHERE url=? AND id<>?", {url, std::to_string(id)});
+  check(dup.empty(), "该商店源地址已被其他源使用");
+  bool urlChanged = url != rows[0].get("url");
+  if (urlChanged) {
+    db().insert("UPDATE app_store_sources SET name=?,url=?,enabled=?,cached_json='',last_sync=0,last_error='' WHERE id=?",
+                {name, url, enabled ? "1" : "0", std::to_string(id)});
+  } else {
+    db().insert("UPDATE app_store_sources SET name=?,enabled=? WHERE id=?",
+                {name, enabled ? "1" : "0", std::to_string(id)});
+  }
+  auto updated = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  if (urlChanged && enabled && !updated.empty()) {
+    std::string syncErr;
+    syncStoreSourceRow(updated[0], syncErr);
+    updated = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  }
+  auditLog("software.store.source.update", name, "ok", url, &req);
+  return Response::ok(updated.empty() ? Json::object() : sourceRowToJson(updated[0]));
+}
+
+Response softwareStoreSourcesDelete(Request &req) {
+  int64_t id = 0;
+  try {
+    id = std::stoll(req.param("id"));
+  } catch (...) {
+    fail("无效的商店源 ID");
+  }
+  auto rows = db().query("SELECT * FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  check(!rows.empty(), "应用商店源不存在", 404);
+  check(rows[0].getInt("builtin") != 1, "默认内置商店源不允许删除，可选择停用");
+  db().insert("DELETE FROM app_store_sources WHERE id=?", {std::to_string(id)});
+  auditLog("software.store.source.delete", rows[0].get("name"), "ok", rows[0].get("url"), &req);
+  Json j = Json::object();
+  j["deleted"] = true;
+  return Response::ok(j);
+}
+
+Response softwareStoreInstall(Request &req) {
+  auto body = req.json();
+  std::string appId = util::trim(body.at("id").str());
+  int64_t sourceId = body.contains("source_id") ? body.at("source_id").asInt(0) : 0;
+  check(validStoreAppId(appId), "软件标识无效");
+
+  ResolvedStoreApp app;
+  std::string err;
+  if (!resolveStoreApp(appId, sourceId, false, app, err)) fail(err, 404);
+  std::string hostArch = currentHostArch();
+  check(isArchSupported(app.arch, hostArch), "当前系统架构（" + hostArch + "）不在该软件支持范围内");
+
+  std::string script = app.installCommand;
+  if (script.empty() && !app.installScriptUrl.empty()) {
+    check(validStoreSourceUrl(app.installScriptUrl), "安装脚本 URL 无效");
+    long status = 0;
+    std::string fetchErr;
+    script = httpGetLimited(app.installScriptUrl, 20, kMaxStoreScriptBytes, &status, &fetchErr);
+    check(!script.empty(), "获取远程安装脚本失败：" + fetchErr);
+  }
+  check(!script.empty(), "该软件未提供安装脚本或命令");
+  check(script.size() <= kMaxStoreScriptBytes, "安装脚本过大");
+
+  TaskOptions opt;
+  opt.lockKey = "store:" + app.id;
+  opt.user = req.user;
+  auto task = startTask("安装 " + app.name + " v" + app.version, "install",
+                        [app, script](Task &t) {
+                          int rc = runTempStoreScript(t, script, "安装");
+                          if (rc == 0) {
+                            int64_t now = util::nowSec();
+                            db().insert(
+                                "INSERT INTO app_store_installed(app_id,source_id,name,version,service_name,check_path,"
+                                "uninstall_command,installed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                                "ON CONFLICT(app_id) DO UPDATE SET source_id=excluded.source_id,"
+                                "name=excluded.name,version=excluded.version,service_name=excluded.service_name,"
+                                "check_path=excluded.check_path,uninstall_command=excluded.uninstall_command,"
+                                "updated_at=excluded.updated_at",
+                                {app.id, std::to_string(app.sourceId), app.name, app.version, app.serviceName,
+                                 app.checkPath, app.uninstallCommand, std::to_string(now), std::to_string(now)});
+                          }
+                          return rc;
+                        },
+                        opt);
+  check(task != nullptr, "该软件已有安装任务正在执行，请等待其完成");
+  auditLog("software.store.install", app.id, "ok", "v" + app.version, &req);
+  return Response::ok(taskToJson(*task));
+}
+
+Response softwareStoreUninstall(Request &req) {
+  auto body = req.json();
+  std::string appId = util::trim(body.at("id").str());
+  check(validStoreAppId(appId), "软件标识无效");
+
+  std::string appName = appId;
+  std::string uninstallCmd;
+  auto installedRows = db().query("SELECT * FROM app_store_installed WHERE app_id=?", {appId});
+  if (!installedRows.empty()) {
+    appName = installedRows[0].get("name", appId);
+    uninstallCmd = installedRows[0].get("uninstall_command");
+  }
+  if (uninstallCmd.empty()) {
+    ResolvedStoreApp app;
+    std::string err;
+    if (resolveStoreApp(appId, 0, false, app, err)) {
+      appName = app.name;
+      uninstallCmd = app.uninstallCommand;
+    }
+  }
+  check(!uninstallCmd.empty(), "该软件未提供卸载脚本或命令");
+  check(uninstallCmd.size() <= kMaxStoreScriptBytes, "卸载脚本过大");
+
+  TaskOptions opt;
+  opt.lockKey = "store:" + appId;
+  opt.user = req.user;
+  auto task = startTask("卸载 " + appName, "uninstall",
+                        [appId, uninstallCmd](Task &t) {
+                          int rc = runTempStoreScript(t, uninstallCmd, "卸载");
+                          if (rc == 0) {
+                            db().insert("DELETE FROM app_store_installed WHERE app_id=?", {appId});
+                          }
+                          return rc;
+                        },
+                        opt);
+  check(task != nullptr, "该软件已有任务正在执行，请等待其完成");
+  auditLog("software.store.uninstall", appId, "ok", "", &req);
+  return Response::ok(taskToJson(*task));
+}
+
+Response softwareStoreAction(Request &req) {
+  auto body = req.json();
+  std::string appId = util::trim(body.at("id").str());
+  std::string action = util::trim(body.at("action").str());
+  check(validStoreAppId(appId), "软件标识无效");
+  check(action == "start" || action == "stop" || action == "restart" || action == "reload", "未知操作");
+
+  std::string serviceName;
+  auto installedRows = db().query("SELECT service_name FROM app_store_installed WHERE app_id=?", {appId});
+  if (!installedRows.empty()) serviceName = installedRows[0].get("service_name");
+  if (serviceName.empty()) {
+    ResolvedStoreApp app;
+    std::string err;
+    if (resolveStoreApp(appId, 0, false, app, err)) serviceName = app.serviceName;
+  }
+  check(!serviceName.empty() && validStoreServiceName(serviceName), "该软件未配置可管理的 systemd 服务");
+  auto r = util::execArgs({"systemctl", action, serviceName}, 30);
+  auditLog("software.store.action", appId, r.code == 0 ? "ok" : "error", action + " " + serviceName, &req);
+  Json j = Json::object();
+  j["output"] = r.out;
+  j["ok"] = r.code == 0;
+  return Response::ok(j);
+}
+
 } // namespace
+
+bool validStoreSourceUrl(const std::string &url) {
+  if (url.empty() || url.size() > 512) return false;
+  if (!(util::startsWith(url, "https://") || util::startsWith(url, "http://"))) return false;
+  for (unsigned char c : url) {
+    if (c <= 0x20 || c == 0x7f) return false;
+  }
+  size_t schemeEnd = url.find("://") + 3;
+  size_t hostEnd = url.find_first_of("/?#", schemeEnd);
+  std::string host = hostEnd == std::string::npos ? url.substr(schemeEnd) : url.substr(schemeEnd, hostEnd - schemeEnd);
+  return !host.empty();
+}
+
+bool validStoreAppId(const std::string &id) {
+  if (id.empty() || id.size() > 64) return false;
+  if (!std::isalnum(static_cast<unsigned char>(id[0]))) return false;
+  for (unsigned char c : id) {
+    if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
+  }
+  return true;
+}
+
+bool validStoreCheckPath(const std::string &path) {
+  if (path.empty()) return true;
+  if (path.size() > 256 || path[0] != '/') return false;
+  if (path.find("..") != std::string::npos) return false;
+  for (unsigned char c : path) {
+    if (!(std::isalnum(c) || c == '/' || c == '.' || c == '_' || c == '@' || c == '+' || c == '-')) return false;
+  }
+  return true;
+}
+
+bool validStoreServiceName(const std::string &unit) {
+  if (unit.empty()) return true;
+  if (unit.size() > 128 || unit[0] == '-') return false;
+  for (unsigned char c : unit) {
+    if (!(std::isalnum(c) || c == '@' || c == '.' || c == '_' || c == '-')) return false;
+  }
+  return true;
+}
+
+std::string currentHostArch() {
+  struct utsname uts {};
+  if (::uname(&uts) != 0) return "";
+  std::string m = util::lower(uts.machine);
+  if (m == "x86_64" || m == "amd64") return "amd64";
+  if (m == "aarch64" || m == "arm64") return "arm64";
+  if (util::startsWith(m, "armv7")) return "armv7";
+  return m;
+}
+
+bool parseAppStoreCatalog(const std::string &body, Json &appsOut, std::string &storeNameOut, std::string &err) {
+  appsOut = Json::array();
+  storeNameOut.clear();
+  Json root;
+  try {
+    root = Json::parse(body);
+  } catch (const std::exception &e) {
+    err = std::string("JSON 解析失败：") + e.what();
+    return false;
+  }
+  const Json *arr = nullptr;
+  if (root.isObject() && root.contains("apps") && root.at("apps").isArray()) {
+    arr = &root.at("apps");
+    storeNameOut = root.at("name").str();
+  } else if (root.isArray()) {
+    arr = &root;
+  } else {
+    err = "应用商店 JSON 必须是包含 apps 数组的对象或数组";
+    return false;
+  }
+
+  for (const auto &raw : arr->arr()) {
+    if (!raw.isObject()) continue;
+    std::string id = util::trim(raw.at("id").str());
+    std::string name = util::trim(raw.at("name").str());
+    std::string version = util::trim(raw.at("version").str());
+    std::string installCmd = raw.at("install_command").str();
+    std::string scriptUrl = util::trim(raw.at("install_script_url").str());
+    if (!validStoreAppId(id) || name.empty() || version.empty()) continue;
+    if (installCmd.empty() && !validStoreSourceUrl(scriptUrl)) continue;
+
+    std::string checkPath = util::trim(raw.at("check_path").str());
+    if (!validStoreCheckPath(checkPath)) checkPath.clear();
+    std::string serviceName = util::trim(raw.at("service_name").str());
+    if (!validStoreServiceName(serviceName)) serviceName.clear();
+    std::string homepage = util::trim(raw.at("homepage").str());
+    if (!homepage.empty() && !validStoreSourceUrl(homepage)) homepage.clear();
+    std::string installType = util::lower(util::trim(raw.at("install_type").str("script")));
+    if (installType != "command" && installType != "script") installType = "script";
+
+    Json arch = Json::array();
+    if (raw.at("arch").isArray()) {
+      for (const auto &a : raw.at("arch").arr()) {
+        std::string tok = util::lower(util::trim(a.str()));
+        if (validStoreArchToken(tok)) arch.push(tok);
+      }
+    } else if (raw.at("arch").isString()) {
+      for (const auto &part : util::split(raw.at("arch").str(), ',')) {
+        std::string tok = util::lower(util::trim(part));
+        if (validStoreArchToken(tok)) arch.push(tok);
+      }
+    }
+
+    Json item = Json::object();
+    item["id"] = id;
+    item["name"] = name;
+    item["version"] = version;
+    item["category"] = raw.at("category").str("通用");
+    item["description"] = raw.at("description").str();
+    item["homepage"] = homepage;
+    item["arch"] = arch;
+    item["install_type"] = installType;
+    item["install_command"] = installCmd;
+    item["install_script_url"] = validStoreSourceUrl(scriptUrl) ? scriptUrl : "";
+    item["uninstall_command"] = raw.at("uninstall_command").str();
+    item["check_path"] = checkPath;
+    item["service_name"] = serviceName;
+    item["updated_at"] = raw.at("updated_at").str();
+    appsOut.push(item);
+  }
+  err.clear();
+  return true;
+}
 
 void registerSoftwareRoutes() {
   auto &r = router();
@@ -704,6 +1352,15 @@ void registerSoftwareRoutes() {
   r.add("POST", "/api/software/action", softwareAction);
   r.add("POST", "/api/software/uninstall", softwareUninstall);
   r.add("POST", "/api/software/webserver", softwareSetWebServer);
+  r.add("GET", "/api/software/store", softwareStoreList);
+  r.add("POST", "/api/software/store/sync", softwareStoreSync);
+  r.add("GET", "/api/software/store/sources", softwareStoreSourcesList);
+  r.add("POST", "/api/software/store/sources", softwareStoreSourcesAdd);
+  r.add("POST", "/api/software/store/sources/:id", softwareStoreSourcesUpdate);
+  r.add("DELETE", "/api/software/store/sources/:id", softwareStoreSourcesDelete);
+  r.add("POST", "/api/software/store/install", softwareStoreInstall);
+  r.add("POST", "/api/software/store/uninstall", softwareStoreUninstall);
+  r.add("POST", "/api/software/store/action", softwareStoreAction);
   r.add("GET", "/api/tasks", tasksList);
   r.add("GET", "/api/tasks/:id", taskDetail);
   r.add("POST", "/api/tasks/:id/cancel", taskCancel);

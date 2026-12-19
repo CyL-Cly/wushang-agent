@@ -310,6 +310,30 @@ CREATE TABLE IF NOT EXISTS site_versions(
   created INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_site_versions_site ON site_versions(site_id, id);
 )SQL"},
+
+    {13, "app-store-sources",
+     R"SQL(
+CREATE TABLE IF NOT EXISTS app_store_sources(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT '',
+  url TEXT UNIQUE NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  builtin INTEGER NOT NULL DEFAULT 0,
+  last_sync INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  cached_json TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS app_store_installed(
+  app_id TEXT PRIMARY KEY,
+  source_id INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  service_name TEXT NOT NULL DEFAULT '',
+  check_path TEXT NOT NULL DEFAULT '',
+  uninstall_command TEXT NOT NULL DEFAULT '',
+  installed_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0);
+)SQL"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -418,6 +442,10 @@ void runMigrations() {
         addColumnIfMissing("sites", "default_site", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing("sites", "expires_at", "INTEGER NOT NULL DEFAULT 0");
         sites::backfillSiteModel();
+      } else if (m.version == 13) {
+        db().insert("INSERT OR IGNORE INTO app_store_sources(name,url,enabled,builtin,created) VALUES(?,?,1,1,?)",
+                    {"Wushang 官方应用商店", "https://wushang.dagongren.tech/app-store/apps.json",
+                     std::to_string(util::nowSec())});
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

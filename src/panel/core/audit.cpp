@@ -131,14 +131,22 @@ void auditLog(const std::string &action, const std::string &target, const std::s
               const std::string &detail, const Request *req) {
   std::string user = req ? req->user : "";
   std::string ip = req ? req->remote_ip : "";
-  db().insert("INSERT INTO audit_logs(t,user,ip,action,target,result,detail) VALUES(?,?,?,?,?,?,?)",
-              {std::to_string(util::nowSec()), user, ip, action, target, result, redactSecrets(detail)});
+  // Auditing must never break the caller: while a backup is being restored the
+  // connection is closed on purpose, and background threads must survive that.
+  try {
+    db().insert("INSERT INTO audit_logs(t,user,ip,action,target,result,detail) VALUES(?,?,?,?,?,?,?)",
+                {std::to_string(util::nowSec()), user, ip, action, target, result, redactSecrets(detail)});
+  } catch (...) {
+  }
 }
 
 void auditLogSystem(const std::string &action, const std::string &target, const std::string &result,
                     const std::string &detail) {
-  db().insert("INSERT INTO audit_logs(t,user,ip,action,target,result,detail) VALUES(?,?,?,?,?,?,?)",
-              {std::to_string(util::nowSec()), "system", "", action, target, result, redactSecrets(detail)});
+  try {
+    db().insert("INSERT INTO audit_logs(t,user,ip,action,target,result,detail) VALUES(?,?,?,?,?,?,?)",
+                {std::to_string(util::nowSec()), "system", "", action, target, result, redactSecrets(detail)});
+  } catch (...) {
+  }
 }
 
 } // namespace panel

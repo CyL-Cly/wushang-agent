@@ -196,7 +196,7 @@ Response settingsSet(Request &req) {
     portNum = std::stoi(port);
   } catch (...) {
   }
-  data["url"] = panelUrl(bind, portNum, getSetting("panel_https", "1") != "0");
+  data["url"] = panelUrl(bind, portNum, getSetting("panel_https", "1") != "0", false);
   auditLog("settings.update", "panel", "ok", "", &req);
   return Response::ok(data);
 }
@@ -334,11 +334,37 @@ Response backupRestore(Request &req) {
     util::execArgs({"rm", "-rf", tmp}, 30);
     fail("备份文件无法解压或内容无效");
   }
+  // Stage the restored database beside the live one so the final swap is an
+  // atomic rename: an in-place cp keeps the old inode and lets every handle
+  // that is still open on it write into the freshly restored file.
+  std::string staged = dataDir() + "/panel.db.restore-" + util::randomHex(4);
+  auto c = util::execArgs({"cp", tmp + "/panel.db", staged}, 30);
+  util::execArgs({"rm", "-rf", tmp}, 30);
+  check(c.code == 0 && util::exists(staged), "恢复失败：" + c.out);
+
+  // Nothing may touch the database from here on: refuse new requests and drop
+  // the connection (which checkpoints and removes the WAL) before the file is
+  // replaced, otherwise request threads and the DDNS / certificate schedulers
+  // keep writing through the old handle and corrupt what was just restored.
+  maintenanceMode() = true;
+  db().close();
   ::unlink((dataDir() + "/panel.db-wal").c_str());
   ::unlink((dataDir() + "/panel.db-shm").c_str());
-  auto c = util::execArgs({"cp", tmp + "/panel.db", dataDir() + "/panel.db"}, 30);
-  util::execArgs({"rm", "-rf", tmp}, 30);
-  check(c.code == 0, "恢复失败：" + c.out);
+  std::error_code ec;
+  fs::rename(staged, dataDir() + "/panel.db", ec);
+  if (ec) {
+    ::unlink(staged.c_str());
+    // The live file is untouched, so the panel can keep serving on it.
+    std::string reopenErr;
+    if (!db().open(dataDir() + "/panel.db", reopenErr)) {
+      // Nothing usable is left: restart into a clean process instead of serving
+      // requests against a closed connection.
+      restartRequested() = true;
+      fail("恢复失败：" + ec.message() + "；数据库重开失败：" + reopenErr);
+    }
+    maintenanceMode() = false;
+    fail("恢复失败：" + ec.message());
+  }
   restartRequested() = true;
   Json j = Json::object();
   j["restart"] = true;
