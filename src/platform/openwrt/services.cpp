@@ -1,4 +1,5 @@
 #include "service_policy.hpp"
+#include "openwrt.hpp"
 extern "C" {
 #include <libubus.h>
 #include <libubox/blobmsg_json.h>
@@ -6,8 +7,6 @@ extern "C" {
 }
 namespace agent {
 namespace {
-// libubus uses process-wide message buffers.
-std::mutex busMutex;
 struct Request {
   ubus_context *ctx = ubus_connect(nullptr);
   blob_buf msg{};
@@ -38,7 +37,7 @@ struct Request {
 };
 } // namespace
 Rows services(bool startup) {
-  std::lock_guard lock(busMutex);
+  std::lock_guard lock(openwrt::ubusMutex());
   Rows rows;
   Request rc, procd;
   blobmsg_add_u8(&rc.msg, "skip_running_check", 1);
@@ -88,7 +87,7 @@ string control(const Row &r, Action a) {
   if (!unchanged(r, a))
     return "changed";
   {
-    std::lock_guard lock(busMutex);
+    std::lock_guard lock(openwrt::ubusMutex());
     Request q;
     const char *action = nullptr;
     switch (a) {

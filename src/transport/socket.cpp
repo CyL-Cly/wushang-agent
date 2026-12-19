@@ -5,6 +5,7 @@
 #endif
 #include "access_ip.hpp"
 #include "ssh.hpp"
+#include "openwrt.hpp"
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
@@ -14,6 +15,7 @@ struct Connection {
   Collector collector;
   std::shared_ptr<accessip::Channel> access;
   std::unique_ptr<ssh::Channel> logins;
+  std::shared_ptr<openwrt::Channel> lan;
   std::shared_ptr<void> online;
   std::shared_ptr<ProbeBudget> probeBudget;
   std::deque<string> queue;
@@ -69,6 +71,10 @@ struct Connection {
     }
     if (access && queue.empty()) {
       if (auto frame = access->take())
+        enqueue(*frame);
+    }
+    if (lan && queue.empty()) {
+      if (auto frame = lan->take())
         enqueue(*frame);
     }
     while (!probes.empty()) {
@@ -146,6 +152,15 @@ struct Connection {
     } else if (f.has_access_ack()) {
       if (access)
         access->ack(f.access_ack());
+    } else if (f.has_openwrt_settings()) {
+#ifdef OPENWRT
+      lan = openwrt::connect(f.openwrt_settings().enabled());
+#else
+      lan.reset();
+#endif
+    } else if (f.has_openwrt_ack()) {
+      if (lan)
+        lan->ack(f.openwrt_ack());
     } else if (!f.has_heartbeat())
       return -1;
     return 0;
@@ -182,6 +197,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
 #endif
 #elif defined(OPENWRT)
       h->set_platform("openwrt");
+      h->add_capabilities("openwrt-dashboard-v1");
 #else
       h->set_platform("linux");
 #endif
@@ -340,6 +356,10 @@ void run(const std::vector<Config> &servers) {
     throw std::runtime_error("TLS initialization failed");
   auto budget = std::make_shared<ProbeBudget>();
   std::jthread accessWorker(accessip::run);
+#ifdef OPENWRT
+  // One collection run is shared by every dashboard that enables the feature.
+  std::jthread openwrtWorker(openwrt::run);
+#endif
   std::map<string, std::pair<Config, std::jthread>> workers;
   auto apply = [&](const std::vector<Config> &next) {
     accessip::configure(next);
