@@ -11,8 +11,8 @@
 - **Linux 发布链路**：已在 CNB 上实跑通过（`v*` tag_push → 构建 → 签名 → 创建/上传草稿 Release），耗时约 1 分 37 秒。
 - **Windows 发布链路**：GitHub Actions 已改为「只构建 Windows + 签名 + 发 GitHub Release + 调 `cnb-release.py` 同步到 CNB Release」，**尚未用真实 tag 跑过一次**。
 - **OpenWrt ARM64 交叉构建**：✅ 通了。镜像 `openwrt-sdk:latest` 已构建并推送（build `cnb-6mk-1ka50otmo`，11m11s，digest `sha256:7fe31e560962a70215c6d2931edf14ed0886608f3ccb3b6c86312210433615ce`）；OpenWrt 包已在 CNB 该镜像内编译通过（测试流水线 build `cnb-61s-1ka51sisn`，49.7s），产物经 `readelf` 确认为 AArch64 musl ELF、动态依赖齐全（见 §2.5）。`.cnb.yml` 的 `release-openwrt`（签名+发布）还没有用真实 tag 跑过。
-- **签名密钥**：GitHub 仓库 secret 已配好；**CNB 密钥仓库 `runner_action/key` 里的 `wushang-agent.yml` 仍需用户在 CNB Web UI 创建**（令牌无法访问 secret 仓库；内置浏览器会话未登录 CNB，桌面自动化调用超时，助手无法代操作），否则 CNB 发布流水线会因为 `imports`/缺 `RELEASE_ED25519_KEY` 失败。
-- **主要剩余工作**：配置 CNB 密钥仓库 → 用真实 tag（如 `v2.1.7`，需先把 `CMakeLists.txt` 的 `project(... VERSION 2.1.6)` 升到 `2.1.7`）做三端端到端发布验证（§4）。临时分支/占位标签已清理（§4 第 5 步）。
+- **签名密钥**：GitHub 仓库 secret 已配好；**CNB 密钥仓库 `runner_action/key` 的 `main` 分支 `wushang-agent.yml` 已于 2026-12-19 通过 Ego 浏览器（已登录 CNB 的 `ego-browser` CLI）创建并提交**（commit `243e74f1`，`ci: add release signing key for wushang-agent`；文件内容为 `RELEASE_ED25519_KEY: <164 字符 base64>`，已回读校验与本地 `.signature/update-ed25519.pem` 的 base64 完全一致）。
+- **主要剩余工作**：用真实 tag（如 `v2.1.7`，需先把 `CMakeLists.txt` 的 `project(... VERSION 2.1.6)` 升到 `2.1.7`）做三端端到端发布验证（§4 第 4 步）。临时分支/占位标签已清理（§4 第 5 步）。
 - **⚠️ 一件必须向用户交代的事故**：清理临时分支时执行 `git reset --hard origin/main`，覆盖了本地 9 个未提交的修改文件且无备份，见 §5。
 - 另有其他并发会话在本地工作区留下的 31 个未提交 `src/**` 修改（2026-12-19 00:30–00:34 出现），本次工作**未触碰、未提交**，详见 §6 第 11 条。
 
@@ -180,7 +180,7 @@
 
 1. ~~修 `tar --no-same-owner` 并重建镜像~~ ✅ 已完成（`39d0858`…`3d1af6f`，镜像已推送，见 §2.5）。
 2. ~~验证 OpenWrt 包编译~~ ✅ 已完成（`cnb-61s-1ka51sisn`，见 §2.5；原测试流水线 `openwrt-build-test.cnb.yml` 已并入临时分支，分支已删）。
-3. **配置 CNB 密钥仓库（需用户）**：见 §7。没有它，`release-linux`、`release-openwrt` 会在 imports/sign 阶段失败。
+3. ~~**配置 CNB 密钥仓库**~~ ✅ 已完成（2026-12-19，经 Ego 浏览器提交 `243e74f1`）：`runner_action/key` 的 `main` 分支已有 `wushang-agent.yml`，内容 `RELEASE_ED25519_KEY: <164 字符 base64>`，回读与本地 PEM 的 base64 一致（详见 §7）。
 4. **端到端 tag 发布验证**（真实发布，如 v2.1.7）：
    - 先把 `CMakeLists.txt` 的 `project(wushang_agent VERSION 2.1.6 ...)` 升到 `2.1.7`（`packaging/release-version.sh` 要求 tag 与工程版本一致，否则流水线直接失败），确认无其他需同步的版本号后提交；**注意本地工作区还有另一会话的 31 个未提交 `src/**` 修改（§6 第 11 条），打 tag 前先确认要不要一并提交**。
    - 推 main 到两侧后打 tag：`git tag v2.1.7 && git push cnb v2.1.7 && git push origin v2.1.7`。
@@ -248,7 +248,11 @@ RELEASE_ED25519_KEY: <`.signature/update-ed25519.pem` 的 base64，单行 164 �
 - 获取该 base64 的方法（PowerShell）：`[Convert]::ToBase64String([IO.File]::ReadAllBytes("E:\code\multi-platform\wushang\agent\.signature\update-ed25519.pem"))`（与 GitHub secret `RELEASE_ED25519_KEY` 的值完全相同）。
 - 本地 `.signature/update-ed25519.pem` 存在（122 字节），已被 `.gitignore` 排除（`/.signature/`、`*.pem`），**不要提交**。
 - 未配置前：`.cnb.yml` 中 `release-linux`、`release-openwrt` 的 `imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml` 会导致流水线 prepare/import 失败；`sign` 阶段也会因 `RELEASE_ED25519_KEY` 为空主动报错退出。
-- **2026-12-19 01:10 状态**：仍未配置/未验证。匿名请求 `https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml` 返回 404（secret 仓库对匿名本就不可见，无法据此判断）；助手的内置浏览器（`bib`）打开 CNB 显示未登录（用户所说已登录的 Ego 浏览器不在该会话里），桌面自动化调用（`listApps`/`switchDesktop('main')`）两次均 60s 超时，无法代用户操作 Web UI。请用户自行完成上面步骤，或提供可用的登录态入口。
+- **2026-12-19 01:35 状态：已配置并校验通过**（经 Ego 浏览器 `ego-browser` CLI，用户已登录 CNB）：
+  - `https://cnb.cool/runner_action/key` 仓库已存在（Secret「密钥」仓库），`main` 分支原有 `README.md`，本次新建 `wushang-agent.yml` 并直接提交到 `main`，commit `243e74f1`（`ci: add release signing key for wushang-agent`）。仓库文件列表现为 `README.md`、`wushang-agent.yml`。
+  - 回读 `https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml`：正文匹配 `RELEASE_ED25519_KEY: <key>`，key 长度 164，与 `[Convert]::ToBase64String([IO.File]::ReadAllBytes(...update-ed25519.pem))` 完全一致。
+  - 说明：令牌/匿名仍无法访问 Secret 仓库（OpenAPI `errcode:7` / 匿名 404 属正常）；后续需要修改密钥仓库内容时：用已登录 CNB 的 `ego-browser`（`ego-browser skill` 看用法），流程：`createTaskSpace` → `task.newPage()` 打开 `https://cnb.cool/runner_action/key/-/new/main` → 填文件名 `input[placeholder="输入文件名称"]` → `page.focus("textarea.inputarea")` + `keyboard.insertText(内容)`（Monaco 编辑器，直接 click 会被遮罩拦截）→ 点 `button.t-button--theme-primary:has-text("提交")` → 保持默认单选「直接提交到 main 分支」→ 点最后一个同文案按钮提交。注意 `p1`（初始 `chrome://newtab/`）上所有操作都会报 `Not allowed`，必须 `task.newPage()` 新建页再 `goto`。
+  - 用 `ego-browser` CLI 跑脚本的方式：脚本写成 `.mjs` 后用 `ego-browser nodejs -e "await import('file:///E:/.../round-NN.mjs')"` 运行；Node 脚本无法读环境变量，但可用 `await import("node:fs/promises")` 读本地 PEM 再 `toString("base64")`，避免在脚本/输出里明文出现密钥。
 
 ---
 
