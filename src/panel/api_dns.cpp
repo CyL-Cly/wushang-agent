@@ -11,6 +11,7 @@
 #include "dns/sync.hpp"
 #include "ssl/cert.hpp"
 #include "ssl/issue.hpp"
+#include "sites/web.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <map>
@@ -1057,8 +1058,8 @@ Response dnsCertsApply(Request &req) {
   // unspecified, so reading `err` inside the same call can see it still empty.
   std::string err;
   std::string backupCert, backupKey;
-  bool hadCert = util::readFile(certPath(siteId), backupCert, 4 << 20);
-  bool hadKey = util::readFile(keyPath(siteId), backupKey, 4 << 20);
+  bool hadCert = util::readFile(sites::certPath(siteId), backupCert, 4 << 20);
+  bool hadKey = util::readFile(sites::keyPath(siteId), backupKey, 4 << 20);
   bool staged = stageSiteCertFiles(siteId, certFile, keyFile, err);
   check(staged, "套用失败：" + err);
   std::string out;
@@ -1066,8 +1067,8 @@ Response dnsCertsApply(Request &req) {
   if (!configOk) {
     // stageSiteCertFiles already replaced the site certificate files; put the
     // previous pair back so the running site keeps a matching cert/key.
-    if (hadCert) util::writeFileAtomic(certPath(siteId), backupCert, 0644);
-    if (hadKey) util::writeFileAtomic(keyPath(siteId), backupKey, 0600);
+    if (hadCert) util::writeFileAtomic(sites::certPath(siteId), backupCert, 0644);
+    if (hadKey) util::writeFileAtomic(sites::keyPath(siteId), backupKey, 0600);
     fail("配置测试失败：" + out);
   }
   bool reloaded = reloadWebServer(err);
