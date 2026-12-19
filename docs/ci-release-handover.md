@@ -1,6 +1,6 @@
 # 交接文档：发布流水线迁移（CNB 构建 Linux + OpenWrt，GitHub Actions 构建 Windows）
 
-> 编写时间：2026-12-19（Asia/Shanghai）；最后更新：2026-12-19 01:15（Asia/Shanghai）
+> 编写时间：2026-12-19（Asia/Shanghai）；最后更新：2026-12-19 09:15（Asia/Shanghai）
 > 适用仓库：本地 `E:\code\multi-platform\wushang\agent`；CNB `https://cnb.cool/runner_action/agent.git`（remote `cnb`）；GitHub `https://github.com/CyL-Cly/wushang-agent.git`（remote `origin`，public，默认分支 `main`）
 > 相关既有文档：根目录 `HANDOFF.md`（面板功能开发交接，与本篇无关）；`docs/openwrt-validation.md`（2026-12-14 ImmortalWrt 实机记录）
 
@@ -9,12 +9,11 @@
 ## 0. 一句话现状
 
 - **Linux 发布链路**：已在 CNB 上实跑通过（`v*` tag_push → 构建 → 签名 → 创建/上传草稿 Release），耗时约 1 分 37 秒。
-- **Windows 发布链路**：GitHub Actions 已改为「只构建 Windows + 签名 + 发 GitHub Release + 调 `cnb-release.py` 同步到 CNB Release」，**尚未用真实 tag 跑过一次**。
-- **OpenWrt ARM64 交叉构建**：✅ 通了。镜像 `openwrt-sdk:latest` 已构建并推送（build `cnb-6mk-1ka50otmo`，11m11s，digest `sha256:7fe31e560962a70215c6d2931edf14ed0886608f3ccb3b6c86312210433615ce`）；OpenWrt 包已在 CNB 该镜像内编译通过（测试流水线 build `cnb-61s-1ka51sisn`，49.7s），产物经 `readelf` 确认为 AArch64 musl ELF、动态依赖齐全（见 §2.5）。`.cnb.yml` 的 `release-openwrt`（签名+发布）还没有用真实 tag 跑过。
-- **签名密钥**：GitHub 仓库 secret 已配好；**CNB 密钥仓库 `runner_action/key` 的 `main` 分支 `wushang-agent.yml` 已于 2026-12-19 通过 Ego 浏览器（已登录 CNB 的 `ego-browser` CLI）创建并提交**（commit `243e74f1`，`ci: add release signing key for wushang-agent`；文件内容为 `RELEASE_ED25519_KEY: <164 字符 base64>`，已回读校验与本地 `.signature/update-ed25519.pem` 的 base64 完全一致）。
-- **主要剩余工作**：用真实 tag（如 `v2.1.7`，需先把 `CMakeLists.txt` 的 `project(... VERSION 2.1.6)` 升到 `2.1.7`）做三端端到端发布验证（§4 第 4 步）。临时分支/占位标签已清理（§4 第 5 步）。
+- **三端发布链路已端到端跑通**：`v2.1.7`（2026-12-19 08:42 打 tag）一次跑通——CNB 构建 Linux + OpenWrt 并签名上传，GitHub Actions 构建 Windows 并签名上传，最后齐全后 CNB Release 自动转为正式版 `is_latest=true`（10 资产），GitHub Release 4 资产；3 个平台的 `.manifest` 均用本地 `.signature/update-ed25519.pem` 对应公钥验签通过，`SHA256SUMS` 9 个文件与实际下载的归档 SHA-256 一致。详见 §2.7。
+- **签名密钥**：GitHub 仓库 secret 已配好；CNB 密钥仓库 `runner_action/key` 的 `main` 分支 `wushang-agent.yml` 已配置并校验（commit `243e74f1`）。
+- **工作区状态**：原先并发会话留下的 31 个未提交 `src/**` 修改已按用户要求「一并提交后再发」提交为 `4ebea2c`（随后补了一个编译修复 `d6232e5`，见 §2.7）；`CMakeLists.txt` 已升到 `2.1.7`（`475259c`）；两侧 main 与 tag `v2.1.7` 均已推送同步。
+- **主要剩余工作**：无必须项；可选项见 §6（例如通知文案里还是 2.1.6 示例、OpenWrt 路由器实机验证、`ci/logs` 分支清理、§5 事故中 9 个文件是否重做待用户确认）。
 - **⚠️ 一件必须向用户交代的事故**：清理临时分支时执行 `git reset --hard origin/main`，覆盖了本地 9 个未提交的修改文件且无备份，见 §5。
-- 另有其他并发会话在本地工作区留下的 31 个未提交 `src/**` 修改（2026-12-19 00:30–00:34 出现），本次工作**未触碰、未提交**，详见 §6 第 11 条。
 
 ---
 
@@ -49,7 +48,7 @@
 
 ## 2. 已完成并验证
 
-### 2.1 提交历史（两侧 main 均已同步到 `f2fc100`）
+### 2.1 提交历史（两侧 main 均已同步到 `d6232e5`，并已推送 tag `v2.1.7`）
 
 | 提交 | 内容 |
 |---|---|
@@ -67,6 +66,11 @@
 | `8b90a7c` | fix(openwrt): 尝试用 `target_link_directories` 补 SDK 库目录（**无效**，见 `d2e794b`） |
 | `d2e794b` | fix(openwrt): 改用 `target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib")` 原样传 `-L` |
 | `f2fc100` | fix(openwrt): 链接再加 `-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib`，解析 `libcurl.so` 对 `libnghttp2.so.14` 等 DT_NEEDED |
+| `6b55ea8` / `d7a6590` / `4df6a8e` | docs: 交接文档更新（OpenWrt 打通记录、CNB 密钥仓库已配置、修正时间标注） |
+| `4ebea2c` | fix(panel): 合并提交工作区中 31 个 `src/**` 修改（权限、文件、定时任务、日志、证书与 SSH 配置等的修复与加固，570 增/214 删；来自另一并发会话，用户确认「一并提交后再发」） |
+| `475259c` | chore(release): v2.1.7（`CMakeLists.txt` 版本 2.1.6 → 2.1.7） |
+| `d6232e5` | fix(panel): `api_dns.cpp` 中 `certPath/keyPath` 补全 `sites::` 命名空间并包含 `sites/web.hpp`（`4ebea2c` 引入的编译错误；main 首次构建 `cnb-vud-1ka5rl1fq` 在此失败） |
+| tag `v2.1.7` | 指向 `d6232e5`，两侧均已推送 |
 
 ### 2.2 新增/改写的文件
 
@@ -108,11 +112,24 @@
   - DT_NEEDED：`libcurl.so.4`、`libssl.so.3`、`libcrypto.so.3`、`libubus.so.20251202`、`libubox.so.20260213`、`libblobmsg_json.so.20260213`、`libjson-c.so.5`、`libz.so.1`、`libatomic.so.1`、`libstdc++.so.6`、`libgcc_s.so.1`、`libc.so`（**未**依赖静态的 protobuf/libwebsockets，符合预期）。
 - 测试用的临时分支、工作区和 CNB 远端 `tmp/openwrt-build-test` 已删除；`ci/logs` 当前保留的是这次 OpenWrt 包构建成功的 `stage.log` / `openwrt-build.log` / `diag.txt`。
 
-### 2.6 现有线上状态（2026-12-19 00:15 复核；此后未再打新 tag，Releases 无变化）
+### 2.6 现有线上状态（2026-12-19 09:10 复核）
 
-- CNB Releases：`v2.1.6`（id `2133912523028418560`，latest，7 资产）、v2.1.5（10）、v2.1.4（10）、v2.1.1（10）、v2.1.0（10）、v2.0.0（3）。**没有**遗留的 `ci-openwrt-*` 草稿。
-- GitHub Releases：`v2.1.6`（id `487884820`，7 资产，非草稿）。
+- CNB Releases：**`v2.1.7`（id `2134087123691495424`，非草稿，`is_latest=true`，10 资产）**、v2.1.6（7）、v2.1.5（10）、v2.1.4（10）、v2.1.1（10）、v2.1.0（10）、v2.0.0（3，prerelease）。
+- GitHub Releases：**`v2.1.7`（id `488661733`，非草稿，4 资产：`wushang-agent-windows-amd64.zip`/`.bin`/`.manifest`、仅含 Windows 的 `SHA256SUMS`）**、v2.1.6（7，含旧版 Linux 产物）。
 - 上一轮「在 GitHub 建立签名仓库 → secret 写入 → 重跑 release 工作流（run `50309406647`）成功，签名由 CI 完成」是本次迁移之前的事，工作流文件后来已被重写。
+
+### 2.7 v2.1.7 端到端发布验收（2026-12-19 08:36–09:14）
+
+- 提交与 tag：`4ebea2c`（31 个 `src/**` 合并提交）→ `475259c`（v2.1.7）→ main 推送后 CNB `linux-panel-build`（`cnb-vud-1ka5rl1fq`）42.7s 在 `api_dns.cpp` 报 `certPath/keyPath not declared` 失败 → `d6232e5` 修复 → main 构建 `cnb-kd7-1ka5rqs70` **success**（134s，Linux 全量编译 + 单元测试通过）→ 打 tag `v2.1.7` 推送两侧。
+- CNB tag 构建 `cnb-dpq-1ka5s01qo`（`release-linux` + `release-openwrt`）**success**，83.7s：两任务并发完成 Linux 包/OpenWrt 包构建、用 `runner_action/key` 的 `RELEASE_ED25519_KEY` 签名、上传到 CNB 草稿 Release。
+- GitHub Actions `release` 工作流 run `#14`（id `50420033495`，head `d6232e5`，ref `v2.1.7`）**success**：setup → windows（build panel-web + `./build.cmd`，约 30 分钟）→ publish（`sign-release.ps1 -KeyPath` 签名、`softprops/action-gh-release@v2` 发 GitHub Release、`python packaging/cnb-release.py` 同步 CNB 并触发合并/发布）全部通过。
+- 最终结果：
+  - CNB Release `v2.1.7`：`draft=false`、`is_latest=true`、**10 资产**（三端各 `.tar.gz`/`.zip` + `.bin` + `.manifest` 共 9 个 + 合并后的 `SHA256SUMS`，915 字节，9 行）；
+  - GitHub Release `v2.1.7`：非草稿，**4 资产**（windows `.zip`/`.bin`/`.manifest` + 仅 Windows 单端的 `SHA256SUMS`）；
+  - `https://cnb.cool/runner_action/agent/-/releases/download/v2.1.7/SHA256SUMS` 含 9 个文件；下载 3 个归档实算 SHA-256 与 `SHA256SUMS` 一致（linux `757086a6…de0d1`、openwrt `00dd89a2…ba43`、windows `dbae7ba9…848d`，大小 6,692,640 / 1,609,440 / 3,750,636）；
+  - 三个平台 `.manifest` 经本地 `.signature/update-ed25519.pem` 导出的公钥 `openssl pkeyutl -verify -rawin` 验签全部 `Signature Verified Successfully`；metadata 里的 `wushang-v1 <platform> 2.1.7 <size> <sha256>` 与 `SHA256SUMS` 的 `.bin` 条目一致；
+  - `latest/download/{linux-amd64,openwrt-25.12-arm64,windows-amd64}.manifest` 均 200 且字节数 167/174/168；
+  - 确认 `CNB_BRANCH` 在 tag_push 时可用、GitHub `publish` 的 Python/签名/双端发布与 `cnb-release.py` 并发合并校验和在真实 tag 下全部工作正常（§6 第 3/4/5 条风险已消除）。
 
 ---
 
@@ -181,13 +198,9 @@
 1. ~~修 `tar --no-same-owner` 并重建镜像~~ ✅ 已完成（`39d0858`…`3d1af6f`，镜像已推送，见 §2.5）。
 2. ~~验证 OpenWrt 包编译~~ ✅ 已完成（`cnb-61s-1ka51sisn`，见 §2.5；原测试流水线 `openwrt-build-test.cnb.yml` 已并入临时分支，分支已删）。
 3. ~~**配置 CNB 密钥仓库**~~ ✅ 已完成（2026-12-19，经 Ego 浏览器提交 `243e74f1`）：`runner_action/key` 的 `main` 分支已有 `wushang-agent.yml`，内容 `RELEASE_ED25519_KEY: <164 字符 base64>`，回读与本地 PEM 的 base64 一致（详见 §7）。
-4. **端到端 tag 发布验证**（真实发布，如 v2.1.7）：
-   - 先把 `CMakeLists.txt` 的 `project(wushang_agent VERSION 2.1.6 ...)` 升到 `2.1.7`（`packaging/release-version.sh` 要求 tag 与工程版本一致，否则流水线直接失败），确认无其他需同步的版本号后提交；**注意本地工作区还有另一会话的 31 个未提交 `src/**` 修改（§6 第 11 条），打 tag 前先确认要不要一并提交**。
-   - 推 main 到两侧后打 tag：`git tag v2.1.7 && git push cnb v2.1.7 && git push origin v2.1.7`。
-   - 预期：CNB 的 `release-linux` 和 `release-openwrt` 两个任务并发跑（各约 1–2 分钟），GitHub Actions 跑 Windows；先到者创建草稿并上传，最后齐全者把 CNB Release 发布为 latest；GitHub Release 由 `softprops/action-gh-release` 创建并上传 Windows 的 4 个文件（zip、bin、manifest、SHA256SUMS；旧版 v2.1.6 的 GitHub Release 有 7 个资产是因为当时 Linux 也在 GitHub 构建）。
-   - 验证 `https://cnb.cool/{repo}/-/releases/download/vX.Y.Z/SHA256SUMS` 同时包含 3 个平台共 9 个文件、CNB Release 9 个资产齐全、`is_latest=true`；`latest/download/*.manifest` 验签可过。
-   - 若失败：CNB 侧日志在 `ci/logs`（`openwrt-build.log` 等）；GitHub Actions 日志在 Actions 页面。首次跑尤其留意 `release.yml` 的 `publish` 作业（Python 调 `cnb-release.py`、`sign-release.ps1 -KeyPath`）以及 `CNB_BRANCH` 在 tag_push 时是否等于 tag 名（§6 第 3、4 条）。
-   - 若 Release 只到草稿没变 latest：先看 `cnb-release.py` 输出里缺失的平台/文件清单，再决定是补跑某一端还是用 `POST /-/build/start`（`api_trigger` 现在只触发 `release-linux`+`release-openwrt`，不会误建镜像）。
+4. ~~**端到端 tag 发布验证**~~ ✅ 已完成（2026-12-19 09:14，`v2.1.7`，详见 §2.7）：
+   - 31 个 `src/**` 修改已按用户确认「一并提交后再发」提交为 `4ebea2c`；`CMakeLists.txt` 升级 2.1.7（`475259c`）；main 构建暴露 `api_dns.cpp` 缺少 `sites::` 限定并在 `d6232e5` 修复；tag `v2.1.7` 指向 `d6232e5` 并推送两侧。
+   - 结果：CNB tag 构建 `cnb-dpq-1ka5s01qo` success（83.7s）；GitHub Actions `release` run `#14` success；CNB Release `v2.1.7` 10 资产、`is_latest=true`、非草稿；GitHub Release `v2.1.7` 4 资产；`SHA256SUMS` 9 文件且归档 SHA-256 一致，3 个平台 `.manifest` 验签均通过。无遗留草稿。
 5. **清理**：✅ 已完成（2026-12-19 01:10）：
    - 已删 CNB 远端分支 `tmp/openwrt-build-test`、`ci/openwrt-image`，已删远端标签 `ci-openwrt-image-log`、`ci-openwrt-build-log`（本地同名标签、工作区 `E:\userTEMP\owrt-build-test`、本地分支 `tmp/openwrt-build-test` 也一并删除）。
    - CNB 远端仍保留 `ci/logs` 分支（最近一次 OpenWrt 包构建成功日志；下一次 `endStages` 会强制覆盖，可随时删）。
@@ -220,15 +233,15 @@ src/transport/socket.cpp
 
 1. ~~**`$: api_trigger` 并列 3 个锚点**~~ 已修（`3d1af6f`）：去掉 `.openwrt-image`，现在只触发 `release-linux` + `release-openwrt`；镜像只通过推送 `ci/openwrt-image` 分支触发。
 2. **`release-platforms.txt` 含 `openwrt-25.12-arm64`**：三条链路现已都能构建；如果急需先发不含 OpenWrt 的版本，可临时把该文件改回 `windows-amd64,linux-amd64`。
-3. **CNB `tag_push` 触发时 `CNB_BRANCH` 是否等于 tag 名未确认**（匿名看不到阶段日志）。`release-version.sh` 已带 `git describe --tags --exact-match` 回退；可在下次真实发布时从日志确认（GitHub Actions 日志可见，CNB 日志不落盘时看不到——如失败可临时在脚本里 `set -x` 并把输出重定向到可上传位置，或靠 `release-version.sh` 的报错信息判断）。
-4. **GitHub Actions 改写后的 `release.yml` 未经真实 tag 验证**：特别是 `publish` 作业在 `windows-2022` 上用 `python`/`py` 调 `cnb-release.py`（需要 Python 3，runner 带；脚本用了 `urllib`、`tempfile`、`time`，无第三方依赖），以及 `sign-release.ps1` 的 `-KeyPath` 参数写法。
-5. **`cnb-release.py` 的 `sync_checksums()` / `--draft` 未在 CNB 实跑中触发过**（只在本地做语法检查 + `--dry-run`）；三端并发时的校验和合并竞争是第一版设计未覆盖的场景。`release-openwrt` 新增的签名/发布阶段也尚未真实运行过（签名脚本对 `openwrt-25.12-arm64` 的支持只做了代码核对，尚未用真实产物跑 `sign-release.sh`）。
+3. ~~**CNB `tag_push` 触发时 `CNB_BRANCH` 是否等于 tag 名未确认**~~：`v2.1.7` 真实 tag 发布已验证可用（`release-version.sh` 正常解析 2.1.7）。
+4. ~~**GitHub Actions 改写后的 `release.yml` 未经真实 tag 验证**~~：`v2.1.7` 真实 tag 已验证，setup/windows/publish 全流程通过（§2.7）。
+5. ~~**`cnb-release.py` 的 `sync_checksums()` / `--draft` 与 `release-openwrt` 签名/发布未真跑过**~~：`v2.1.7` 三端并发发布时实际走过，CNB Release 最终 10 资产、`is_latest=true`、`SHA256SUMS` 合并正确（§2.7）。
 6. **CNB 阶段日志匿名不可见**：`https://cnb.cool/{repo}/-/build/logs/{sn}` 页面能匿名看见每阶段状态/耗时（HTML 内嵌 JSON 含 stages 列表），但看不到步骤输出；带 token 访问 web 页面被拒，CNB OpenAPI 也没有构建日志接口。**唯一可行办法是流水线自己把日志推出来**（当前做法：`ci/logs` 分支；`openwrt-image` 与 `release-openwrt` 的 `endStages` 都会推，注意只有一个分支、后推覆盖先推）。
 7. **`release-linux` 的 `publish` 阶段**仍保留 `command -v python3 ... || apt-get install python3` 兜底（dev-env 镜像自带 python3，不会走到）；`release-openwrt` 镜像自带 python3。
 8. **`sign-release.sh` 依赖 GNU `stat -c %s` 与 `openssl pkeyutl -rawin`**（CNB Linux 满足）。本地 Windows 上请在 Git bash 里用 `OPENSSL=/c/app/Git/usr/bin/openssl.exe` 调用。
 9. **OpenWrt 产物的签名/自动更新链路**（`wushang-update.init` 等）未在路由器上实测新构建产物；`docs/openwrt-validation.md` 只记录 2026-12-14 的 ImmortalWrt 实机结果（当时用 Zig C++ 交叉编译）。**运行时依赖提醒**：新产物的 DT_NEEDED 为 `libcurl.so.4`、`libssl.so.3`、`libcrypto.so.3`、`libubus.so.20251202`、`libubox.so.20260213`、`libblobmsg_json.so.20260213`、`libjson-c.so.5`、`libz.so.1`、`libatomic.so.1`、`libstdc++.so.6`、`libgcc_s.so.1`、`libc.so`——目标路由器上这些包（尤其 `libubus`/`libubox`/`libblobmsg_json` 的日期版本 SONAME）必须与 25.12.6 喂给镜像的 feeds 构建一致，否则需要升级路由器固件或把依赖随包部署。
 10. **`interaction_ask` 里问过「GitHub release 工作流保留备用还是删除」，trace 中未见用户明确回答**：当前是保留状态（`release.yml` 保留，secret 保留）。
-11. **本地工作区有其他并发会话的未提交修改**：2026-12-19 00:30–00:34 间 `git status` 出现 31 个 `src/**` 修改（如 `src/app/service.cpp` 的 `CreateFileW(... GENERIC_READ | (query ? GENERIC_WRITE : 0))`、`src/panel/**` 等，`main...origin/main` 领先/落后为 0，说明只是工作区改动）。本轮只 `git add` 了 `.ide/Dockerfile.openwrt`、`.cnb.yml`、`CMakeLists.txt`，**没有触碰或提交这些文件**；打 tag 前需确认它们是否应提交。
+11. ~~**本地工作区有其他并发会话的未提交修改**~~：2026-12-19 08:36 用户确认「一并提交后再发」，31 个 `src/**` 修改已提交为 `4ebea2c`，并随 `v2.1.7` 发布；该批量改动在 Linux 编译时暴露 `src/panel/api_dns.cpp` 使用未限定 `certPath/keyPath` 的错误，已在 `d6232e5` 修复（补 `#include "sites/web.hpp"` 与 `sites::` 限定）。当前工作区已无未提交源文件改动。
 12. **`target_link_directories` 在 OpenWrt toolchain 下会被 CMake 当隐式目录丢弃**（见 §9 第 21 条）：`CMakeLists.txt` 的 OPENWRT 分支必须保留 `target_link_options(...)` 里的 `-L` 和 `-rpath-link`。
 13. **`cmake/openwrt.cmake` 里的 `include_directories`/`link_directories` 实际不生效**（toolchain 文件里的目录级命令不会被带入真实构建目录；头文件能编译过可能靠编译器对 staging 的默认搜索或其它路径）。如需加 include/lib 路径，请在 `CMakeLists.txt` 用 target 级命令或 `target_link_options`。
 
