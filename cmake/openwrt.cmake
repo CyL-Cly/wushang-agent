@@ -14,6 +14,6 @@ link_directories("$ENV{TARGET_STAGING}/usr/lib")
 # OPENWRT 分支直接链接静态 libwebsockets.a / libprotobuf-lite.a，它们的传递依赖
 # （zlib、libm、libatomic、pthread）不会由 find_package 显式引入。standard libraries
 # 会被 CMake 放在链接命令的最后，正好满足静态库的"从左到右"解析顺序。
-set(OPENWRT_EXTRA_LIBS "-lz -lm -latomic -lpthread")
+set(OPENWRT_EXTRA_LIBS "-lz -lm -l:libatomic.a -lpthread")
 set(CMAKE_C_STANDARD_LIBRARIES "${OPENWRT_EXTRA_LIBS}")
 set(CMAKE_CXX_STANDARD_LIBRARIES "${OPENWRT_EXTRA_LIBS}")

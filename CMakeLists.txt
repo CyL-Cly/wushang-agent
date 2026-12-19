@@ -99,7 +99,8 @@ else()
     # 传递 -L，否则下面的 -lubus/-lubox/-lblobmsg_json/-ljson-c 以及 standard libraries 里的 -lz 都找不到。
     # 交叉 ld 在链接 libcurl.so 等共享库时需要按 DT_NEEDED 找到它们的依赖（如 libnghttp2.so.14），
     # 交叉工具链默认搜索路径里没有 SDK 暂存库目录，因此还要 -rpath-link（仅在链接期生效，不写进二进制）。
-    target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib" "-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib")
+    # OpenWrt 固件默认不预装 libstdc++，静态链接 libstdc++；libgcc_s 由固件基础包 libgcc1 提供，保持动态链接。
+    target_link_options(core INTERFACE "-L$ENV{TARGET_STAGING}/usr/lib" "-Wl,-rpath-link,$ENV{TARGET_STAGING}/usr/lib" "-static-libstdc++")
     target_link_libraries(core PUBLIC ubus ubox blobmsg_json json-c)
   else()
     pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
