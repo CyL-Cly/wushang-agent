@@ -760,7 +760,8 @@ Response sitesSslSet(Request &req) {
 // ------------------------- certificate deployment helpers -------------------------
 
 bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
-                        std::string &err) {
+                        std::string &err, bool *touched) {
+  if (touched) *touched = false;
   try {
     auto s = loadSite(siteId);
     auto ws = detectWebServer();
@@ -785,6 +786,10 @@ bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, 
       err = certErr;
       return false;
     }
+    // From here on the live certificate files are the new pair: a later failure
+    // (for example applySite throwing) leaves the site modified and has to be
+    // rolled back by the caller.
+    if (touched) *touched = true;
     s.ssl = 1;
     s.sslMode = "dns";
     db().insert("UPDATE sites SET ssl=1,ssl_mode='dns' WHERE id=?", {siteId});
@@ -821,7 +826,7 @@ bool backupSiteCert(const std::string &siteId, std::string &certPem, std::string
 }
 
 bool restoreSiteCert(const std::string &siteId, const std::string &certPem, const std::string &keyPem, bool hadCert,
-                     std::string &err) {
+                     std::string &err, const std::string *sslMode) {
   try {
     auto s = loadSite(siteId);
     auto ws = detectWebServer();
@@ -830,11 +835,19 @@ bool restoreSiteCert(const std::string &siteId, const std::string &certPem, cons
       util::writeFileAtomic(certPath(s.name), certPem, 0644);
       util::writeFileAtomic(keyPath(s.name), keyPem, 0600);
       s.ssl = 1;
-      db().insert("UPDATE sites SET ssl=1 WHERE id=?", {siteId});
+      if (sslMode) {
+        // Staging switched the mode to 'dns'; put the site's own mode back so a
+        // failed deployment leaves no trace in the database or the UI.
+        s.sslMode = *sslMode;
+        db().insert("UPDATE sites SET ssl=1,ssl_mode=? WHERE id=?", {*sslMode, siteId});
+      } else {
+        db().insert("UPDATE sites SET ssl=1 WHERE id=?", {siteId});
+      }
     } else {
       ::unlink(certPath(s.name).c_str());
       ::unlink(keyPath(s.name).c_str());
       s.ssl = 0;
+      s.sslMode.clear();
       db().insert("UPDATE sites SET ssl=0,ssl_mode='' WHERE id=?", {siteId});
     }
     if (ws.installed) applySite(s, ws, false);

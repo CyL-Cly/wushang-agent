@@ -345,7 +345,7 @@ DeployResult deployToSitesOnly(const std::string &domain, Task *task) {
     return res;
   }
   struct Backup {
-    std::string siteId, cert, key;
+    std::string siteId, cert, key, sslMode;
     bool had = false;
   };
   std::vector<Backup> staged;
@@ -373,7 +373,15 @@ DeployResult deployToSitesOnly(const std::string &domain, Task *task) {
       res.error = "读取站点证书失败：" + err;
       break;
     }
-    if (!stageSiteCertFiles(b.siteId, certFile, keyFile, err)) {
+    // Staging flips ssl_mode to 'dns'; remember the site's own mode so a
+    // rollback restores it instead of leaving the row on the deployed mode.
+    auto prev = db().query("SELECT ssl_mode FROM sites WHERE id=?", {b.siteId});
+    b.sslMode = prev.empty() ? std::string() : prev[0].get("ssl_mode");
+    bool touched = false;
+    if (!stageSiteCertFiles(b.siteId, certFile, keyFile, err, &touched)) {
+      // A failure after the live certificate was already replaced still has to
+      // be rolled back, so the site joins the staged list first.
+      if (touched) staged.push_back(b);
       res.error = "站点 " + c.second + " 套用证书失败：" + err;
       break;
     }
@@ -382,7 +390,7 @@ DeployResult deployToSitesOnly(const std::string &domain, Task *task) {
   auto rollback = [&]() {
     for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
       std::string err;
-      restoreSiteCert(it->siteId, it->cert, it->key, it->had, err);
+      restoreSiteCert(it->siteId, it->cert, it->key, it->had, err, it->had ? &it->sslMode : nullptr);
     }
   };
   if (!res.error.empty()) {
@@ -509,6 +517,10 @@ bool deployToPanel(const std::string &domain, std::string &err) {
   }
   setSetting("panel_cert_file", certPath);
   setSetting("panel_key_file", keyPath);
+  // The listener loads its certificate once at start(), so the running server
+  // has to be rebound before it serves the new pair - a renewal must not leave
+  // the panel on the expiring certificate until the next restart.
+  rebindRequested() = true;
   // The panel has exactly one certificate bound to it.
   db().insert("DELETE FROM certificate_bindings WHERE target_type='panel' AND target_id='panel'");
   db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"

@@ -2,6 +2,7 @@
 #include "util.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
@@ -236,6 +237,28 @@ void HttpServer::stop() {
   }
 }
 
+namespace {
+// A client that opens a connection and then stays silent (or sends half a
+// ClientHello) must not be able to hold a worker for long, so the whole
+// handshake is bounded by one wall-clock deadline instead of a retry count.
+constexpr int kHandshakeTimeoutSec = 10;
+
+bool acceptTls(Conn *conn, const std::atomic_bool &running) {
+  if (!conn->ssl) return false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kHandshakeTimeoutSec);
+  while (running.load()) {
+    int sr = SSL_accept(conn->ssl);
+    if (sr == 1) return true;
+    int e = SSL_get_error(conn->ssl, sr);
+    // Only the socket timeouts (1 s each) make the handshake wait; everything
+    // else is a real failure and ends the connection immediately.
+    if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) return false;
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+  }
+  return false;
+}
+} // namespace
+
 void HttpServer::acceptLoop() {
   while (running_) {
     struct pollfd p{listenFd_, POLLIN, 0};
@@ -261,26 +284,29 @@ void HttpServer::acceptLoop() {
       else inet_ntop(AF_INET6, v6, ip, sizeof ip);
     }
     conn->remote_ip = ip;
+    // The SSL object is created here so the context stays referenced before the
+    // connection thread starts; only the blocking handshake is moved off the
+    // accept thread.
     if (sslCtx_) {
       conn->ssl = SSL_new(sslCtx_);
-      SSL_set_fd(conn->ssl, cfd);
-      int ok = 0;
-      for (int i = 0; i < 500; ++i) {
-        int sr = SSL_accept(conn->ssl);
-        if (sr == 1) { ok = 1; break; }
-        int e = SSL_get_error(conn->ssl, sr);
-        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) continue;
-        break;
-      }
-      if (!ok) {
+      if (!conn->ssl) {
         delete conn;
         continue;
       }
+      SSL_set_fd(conn->ssl, cfd);
     }
     Handler h = handler_;
     WsHandler wh = wsHandler_;
     try {
-      std::thread([this, conn, h = std::move(h), wh = std::move(wh)]() { serveConn(conn, h, wh); }).detach();
+      // The handshake runs on the connection's own thread: a slow or silent
+      // client can then never stall accept() for the whole panel.
+      std::thread([this, conn, h = std::move(h), wh = std::move(wh)]() {
+        if (conn->ssl && !acceptTls(conn, running_)) {
+          delete conn;
+          return;
+        }
+        serveConn(conn, h, wh);
+      }).detach();
     } catch (...) {
       delete conn;
     }

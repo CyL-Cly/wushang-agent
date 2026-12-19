@@ -1092,9 +1092,7 @@ Response dnsCertsApply(Request &req) {
   auto rollback = [&] {
     try {
       std::string restoreErr;
-      restoreSiteCert(siteId, oldCert, oldKey, hadCert, restoreErr);
-      if (hadCert && prevSslMode != "dns")
-        db().insert("UPDATE sites SET ssl_mode=? WHERE id=?", {prevSslMode, siteId});
+      restoreSiteCert(siteId, oldCert, oldKey, hadCert, restoreErr, hadCert ? &prevSslMode : nullptr);
     } catch (...) {
     }
     std::string ignored;

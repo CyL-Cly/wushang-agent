@@ -152,6 +152,11 @@ int runProcess(const std::vector<std::string> &argv, const ProcOptions &opts,
   std::string pending;
   bool eof = false;
   bool killed = false;
+  // A cancelled run only asks the process group to terminate; descendants that
+  // ignore SIGTERM keep running, so the group is killed once the leader is gone
+  // or the grace period elapsed.
+  bool cancelRequested = false;
+  auto cancelDeadline = std::chrono::steady_clock::time_point::max();
   auto killChild = [&] {
     if (killed) return;
     killed = true;
@@ -187,6 +192,8 @@ int runProcess(const std::vector<std::string> &argv, const ProcOptions &opts,
       if (cancel && cancel->load()) {
         if (!killed) {
           killed = true;
+          cancelRequested = true;
+          cancelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
           kill(-pid, SIGTERM);
           kill(pid, SIGKILL);
         }
@@ -197,6 +204,16 @@ int runProcess(const std::vector<std::string> &argv, const ProcOptions &opts,
       }
     }
     if (killed) {
+      // Kill the rest of the group while the leader is still unreaped, so the
+      // group id cannot have been recycled for an unrelated process.
+      if (cancelRequested) {
+        siginfo_t info{};
+        bool leaderGone = waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid;
+        if (leaderGone || std::chrono::steady_clock::now() >= cancelDeadline) {
+          kill(-pid, SIGKILL);
+          cancelRequested = false;
+        }
+      }
       int status = 0;
       pid_t w = waitpid(pid, &status, WNOHANG);
       if (w == pid) {

@@ -112,14 +112,19 @@ bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, 
                         std::string &err);
 // Writes the certificate onto a site without testing or reloading the web
 // server, so several sites can be switched and verified in one go.
+// `touched`, when given, reports whether the site's live certificate files or
+// database row were already modified when the call failed, so the caller knows
+// it still has to roll that site back.
 bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
-                        std::string &err);
+                        std::string &err, bool *touched = nullptr);
 // Reads the certificate currently installed on a site (empty when none).
 bool backupSiteCert(const std::string &siteId, std::string &certPem, std::string &keyPem, bool &hadCert,
                     std::string &err);
-// Puts a previously taken backup back and restores the SSL flag.
+// Puts a previously taken backup back and restores the SSL flag. When
+// `sslMode` is given, the certificate mode the site had before deployment is
+// restored as well instead of leaving it on the deployed 'dns' mode.
 bool restoreSiteCert(const std::string &siteId, const std::string &certPem, const std::string &keyPem, bool hadCert,
-                     std::string &err);
+                     std::string &err, const std::string *sslMode = nullptr);
 // Web server configuration test / reload used by certificate deployment.
 bool testWebServerConfig(std::string &out);
 bool reloadWebServer(std::string &err);
