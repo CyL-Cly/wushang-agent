@@ -27,10 +27,23 @@ extern "C" {
 namespace agent::openwrt {
 namespace {
 string readFile(const string &path) {
-  std::ifstream in(path);
-  if (!in)
+  // sysfs 属性（如 pppoe-wan/speed、duplex）在 read() 时会返回 EINVAL；
+  // GNU libstdc++ 的 filebuf::underflow 会抛 std::__ios_failure 且不被 istreambuf_iterator 捕获，
+  // 改用无异常的 stdio 读取，出错时按空值忽略。
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f)
     return {};
-  string value((std::istreambuf_iterator<char>(in)), {});
+  string value;
+  char buf[4096];
+  while (size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+    value.append(buf, n);
+    if (value.size() >= 65536)
+      break;
+  }
+  bool failed = std::ferror(f) != 0;
+  std::fclose(f);
+  if (failed)
+    return {};
   while (!value.empty() && (value.back() == '\n' || value.back() == '\r' || value.back() == ' '))
     value.pop_back();
   return value;
