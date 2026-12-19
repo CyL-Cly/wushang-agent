@@ -215,7 +215,15 @@ bool ensureMasterKey(std::string &err) {
   std::lock_guard<std::recursive_mutex> lock(g_masterMu);
   std::string existing;
   if (masterKey(existing)) return true;
-  std::string dir = g_masterKeyPath.substr(0, g_masterKeyPath.find_last_of('/'));
+  // If a key file already exists but cannot be decoded, refuse to overwrite it:
+  // generating a fresh key would make every sealed credential permanently unreadable.
+  struct stat keySt{};
+  if (::stat(g_masterKeyPath.c_str(), &keySt) == 0) {
+    err = "主密钥文件存在但无法读取或格式无效：" + g_masterKeyPath;
+    return false;
+  }
+  size_t slashPos = g_masterKeyPath.find_last_of('/');
+  std::string dir = slashPos == std::string::npos ? std::string() : g_masterKeyPath.substr(0, slashPos);
   if (!dir.empty() && !util::mkdirp(dir)) {
     err = "无法创建目录 " + dir;
     return false;

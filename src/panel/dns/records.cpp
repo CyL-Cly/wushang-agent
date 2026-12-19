@@ -199,7 +199,9 @@ bool validateRecord(const ZoneRef &zone, const Record &rec, std::string &err) {
     bool priorityInValue = std::find(fields.begin(), fields.end(), "priority") != fields.end();
     if (priorityInValue) {
       auto parts = util::split(value, ' ');
-      if (parts.size() != 2 || !validHost(parts[1])) {
+      if (parts.size() != 2 || parts[0].empty() || parts[0].size() > 5 ||
+          parts[0].find_first_not_of("0123456789") != std::string::npos || std::stoi(parts[0]) > 65535 ||
+          !validHost(parts[1])) {
         err = "MX 记录的值应写成“优先级 主机名”，例如 10 mail.example.com";
         return false;
       }
@@ -267,9 +269,8 @@ bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &
     return false;
   }
   // Replace the cached rows atomically so concurrent readers never observe a
-  // half-refreshed zone.
-  db().exec("BEGIN");
-  try {
+  // half-refreshed zone. Hold the database lock across all statements.
+  db().transaction([&] {
     db().insert("DELETE FROM dns_records WHERE zone_id=?", {zone.id});
     for (auto &rec : records) {
       rec.name = lowerStr(rec.name);
@@ -277,11 +278,8 @@ bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &
       cacheRow(zone, rec);
     }
     db().insert("UPDATE dns_zones SET record_count=? WHERE id=?", {std::to_string(records.size()), zone.id});
-    db().exec("COMMIT");
-  } catch (...) {
-    db().exec("ROLLBACK");
-    throw;
-  }
+    return 0;
+  });
   out = records;
   return true;
 }
@@ -480,11 +478,24 @@ ResolveResult resolveCheck(const std::string &fqdn, const std::string &type) {
   }
   auto r2 = util::exec("nslookup -type=" + util::shellEscapeArg(t) + " " + util::shellEscapeArg(host) + " 2>/dev/null", 10);
   if (r2.code == 0) {
+    bool inAnswer = false;
     for (auto &line : util::splitLines(r2.out)) {
+      std::string lt = util::lower(util::trim(line));
+      if (lt.find("non-authoritative") != std::string::npos || lt.rfind("name:", 0) == 0) {
+        inAnswer = true;
+        continue;
+      }
       auto pos = line.find(" = ");
-      if (pos == std::string::npos) continue;
-      std::string v = util::trim(line.substr(pos + 3));
-      if (!v.empty()) out.values.push_back(v);
+      if (pos != std::string::npos) {
+        std::string v = util::trim(line.substr(pos + 3));
+        if (!v.empty()) out.values.push_back(v);
+        continue;
+      }
+      // GNU/BIND nslookup prints "Address: 1.2.3.4" in the answer section.
+      if (inAnswer && lt.rfind("address:", 0) == 0) {
+        std::string v = util::trim(line.substr(8));
+        if (!v.empty()) out.values.push_back(v);
+      }
     }
     if (!out.values.empty()) {
       out.ok = true;
@@ -517,9 +528,19 @@ bool replaceAddress(const ZoneRef &zone, const std::string &oldIp, const std::st
     if (rec.value != oldValue) continue;
     out.matched++;
     if (dryRun) continue;
+    if ((type == "A" && !validIpv4(newValue)) || (type == "AAAA" && !validIpv6(newValue))) {
+      out.errors.push_back(rec.name + "：" + type + " 记录不能替换为不同地址族的 IP");
+      continue;
+    }
     Record r = rec;
-    r.value = newValue;
-    r.values.clear();
+    // Keep sibling values of a multi-value record set; only swap the old IP.
+    if (!r.values.empty()) {
+      for (auto &v : r.values)
+        if (util::trim(v) == oldValue) v = newValue;
+      r.value = util::trim(r.values.front());
+    } else {
+      r.value = newValue;
+    }
     r.zoneId = provider->recordZoneKey(pz);
     Result res = provider->updateRecord(r);
     if (!res.ok) {

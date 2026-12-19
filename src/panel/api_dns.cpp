@@ -226,8 +226,24 @@ Response dnsAccountDel(Request &req) {
   int64_t n = certs.empty() ? 0 : certs[0].getInt("n");
   bool force = req.queryParam("force") == "1";
   check(n == 0 || force, "该账号下仍有 " + std::to_string(n) + " 张证书，请先删除或迁移后再移除账号");
-  db().insert("DELETE FROM dns_zones WHERE account_id=?", {id});
-  db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
+  db().transaction([&] {
+    if (force) {
+      db().insert("DELETE FROM certificate_bindings WHERE cert_id IN (SELECT id FROM dns_certs WHERE account_id=?)",
+                  {id});
+      db().insert("DELETE FROM certificate_versions WHERE cert_id IN (SELECT id FROM dns_certs WHERE account_id=?)",
+                  {id});
+      db().insert("DELETE FROM renewal_history WHERE cert_id IN (SELECT id FROM dns_certs WHERE account_id=?)", {id});
+      db().insert("DELETE FROM dns_certs WHERE account_id=?", {id});
+      db().insert("DELETE FROM acme_orders WHERE account_id=?", {id});
+    }
+    db().insert("DELETE FROM dns_records WHERE account_id=? OR zone_id IN (SELECT id FROM dns_zones WHERE account_id=?)",
+                {id, id});
+    db().insert("DELETE FROM dns_record_history WHERE account_id=? OR zone_id IN (SELECT id FROM dns_zones WHERE account_id=?)",
+                {id, id});
+    db().insert("DELETE FROM dns_zones WHERE account_id=?", {id});
+    db().insert("DELETE FROM dns_accounts WHERE id=?", {id});
+    return 0;
+  });
   auditLog("dns.account.delete", "dns_account:" + id, "ok", "", &req);
   return Response::ok();
 }
@@ -799,7 +815,17 @@ Json certJson(const Db::Row &r) {
   Json o = Json::object();
   o["id"] = r.getInt("id");
   o["domain"] = domain;
-  o["covers"] = domain + " + *." + domain;
+  ssl::CertInfo info = ssl::readCertInfo(ssl::currentCertPath(domain));
+  std::string sanText = r.get("san");
+  if (info.valid && !info.sans.empty()) {
+    sanText.clear();
+    for (auto &x : info.sans) {
+      if (!sanText.empty()) sanText += ", ";
+      sanText += x;
+    }
+  }
+  bool wildcard = sanText.find("*." + domain) != std::string::npos || domain.rfind("*.", 0) == 0;
+  o["covers"] = wildcard ? domain + " + *." + domain : domain;
   o["account_id"] = r.getInt("account_id");
   auto ar = db().query("SELECT name,type FROM dns_accounts WHERE id=?", {r.get("account_id")});
   o["account_name"] = ar.empty() ? "" : ar[0].get("name");
@@ -814,7 +840,6 @@ Json certJson(const Db::Row &r) {
   o["last_renew_result"] = r.get("last_renew_result");
   o["next_renew"] = r.getInt("next_renew");
   int64_t exp = r.getInt("expires");
-  ssl::CertInfo info = ssl::readCertInfo(ssl::currentCertPath(domain));
   if (info.valid) {
     exp = info.notAfter;
     o["not_after"] = util::formatLocal(info.notAfter);
@@ -1057,9 +1082,12 @@ Response dnsCertsApply(Request &req) {
   // The message must be built after the call: argument evaluation order is
   // unspecified, so reading `err` inside the same call can see it still empty.
   std::string err;
-  std::string backupCert, backupKey;
-  bool hadCert = util::readFile(sites::certPath(siteId), backupCert, 4 << 20);
-  bool hadKey = util::readFile(sites::keyPath(siteId), backupKey, 4 << 20);
+  util::FileBackup backupCert = util::backupFile(sites::certPath(siteId));
+  util::FileBackup backupKey = util::backupFile(sites::keyPath(siteId));
+  auto restorePair = [&] {
+    util::restoreFile(sites::certPath(siteId), backupCert, 0644);
+    util::restoreFile(sites::keyPath(siteId), backupKey, 0600);
+  };
   bool staged = stageSiteCertFiles(siteId, certFile, keyFile, err);
   check(staged, "套用失败：" + err);
   std::string out;
@@ -1067,12 +1095,16 @@ Response dnsCertsApply(Request &req) {
   if (!configOk) {
     // stageSiteCertFiles already replaced the site certificate files; put the
     // previous pair back so the running site keeps a matching cert/key.
-    if (hadCert) util::writeFileAtomic(sites::certPath(siteId), backupCert, 0644);
-    if (hadKey) util::writeFileAtomic(sites::keyPath(siteId), backupKey, 0600);
+    restorePair();
     fail("配置测试失败：" + out);
   }
   bool reloaded = reloadWebServer(err);
-  check(reloaded, "重载失败：" + err);
+  if (!reloaded) {
+    restorePair();
+    std::string ignored;
+    reloadWebServer(ignored);
+    fail("重载失败：" + err);
+  }
   db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"
               "deployed_version,deployed_at,fingerprint,status) VALUES(?,?,?,?,0,?,?,?,?)",
               {id, "site", siteId, domain, "0", std::to_string(util::nowSec()), info.fingerprint, "deployed"});
@@ -1180,7 +1212,8 @@ Response dnsCertUpload(Request &req) {
   if (!existing.empty() && existing[0].get("provider") != "manual" && !overwrite)
     fail("该域名已由 ACME 自动管理，如需替换请确认覆盖");
 
-  std::string tmp = certsDir() + "/dns/.upload-" + std::to_string(util::nowSec()) + "-" + std::to_string(::getpid());
+  std::string tmp = certsDir() + "/dns/.upload-" + std::to_string(util::nowSec()) + "-" + std::to_string(::getpid()) +
+                    "-" + util::randomHex(6);
   check(util::mkdirp(tmp), "无法创建临时目录");
   struct Cleanup {
     std::string dir;

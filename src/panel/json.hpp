@@ -1,4 +1,5 @@
 #pragma once
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -80,7 +81,12 @@ public:
   }
   int64_t asInt(int64_t def = 0) const {
     if (t_ == T::Int) return i_;
-    if (t_ == T::Double) return static_cast<int64_t>(d_);
+    if (t_ == T::Double) {
+      if (!std::isfinite(d_)) return def;
+      if (d_ >= 9.2233720368547758e18) return INT64_MAX;
+      if (d_ <= -9.2233720368547758e18) return INT64_MIN;
+      return static_cast<int64_t>(d_);
+    }
     if (t_ == T::String) {
       char *end = nullptr;
       long long v = std::strtoll(s_.c_str(), &end, 10);
@@ -294,6 +300,7 @@ private:
           default: fail();
           }
         } else {
+          if (static_cast<unsigned char>(c) < 0x20) fail(); // raw control characters are not allowed in JSON strings
           out.push_back(c);
         }
       }
@@ -345,18 +352,43 @@ private:
       if (s.compare(p, 4, "true") == 0) { p += 4; return Json(true); }
       if (s.compare(p, 5, "false") == 0) { p += 5; return Json(false); }
       if (s.compare(p, 4, "null") == 0) { p += 4; return Json(); }
+      // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+      auto digit = [&](size_t i) { return i < s.size() && s[i] >= '0' && s[i] <= '9'; };
       size_t start = p;
-      if (p < s.size() && (s[p] == '-' || s[p] == '+')) ++p;
-      bool isDouble = false;
-      while (p < s.size() && ((s[p] >= '0' && s[p] <= '9') || s[p] == '.' || s[p] == 'e' || s[p] == 'E' ||
-                              s[p] == '+' || s[p] == '-')) {
-        if (s[p] == '.' || s[p] == 'e' || s[p] == 'E') isDouble = true;
+      if (p < s.size() && s[p] == '-') ++p;
+      if (!digit(p)) fail();
+      if (s[p] == '0') {
         ++p;
+        if (digit(p)) fail(); // leading zeros are not allowed
+      } else {
+        while (digit(p)) ++p;
       }
-      if (p == start) fail();
+      bool isDouble = false;
+      if (p < s.size() && s[p] == '.') {
+        isDouble = true;
+        ++p;
+        if (!digit(p)) fail();
+        while (digit(p)) ++p;
+      }
+      if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+        isDouble = true;
+        ++p;
+        if (p < s.size() && (s[p] == '+' || s[p] == '-')) ++p;
+        if (!digit(p)) fail();
+        while (digit(p)) ++p;
+      }
       std::string num = s.substr(start, p - start);
-      if (isDouble) return Json(std::strtod(num.c_str(), nullptr));
-      return Json(static_cast<long long>(std::strtoll(num.c_str(), nullptr, 10)));
+      if (!isDouble) {
+        errno = 0;
+        char *endp = nullptr;
+        long long iv = std::strtoll(num.c_str(), &endp, 10);
+        if (errno == 0 && endp && *endp == '\0') return Json(iv);
+      }
+      errno = 0;
+      char *endp = nullptr;
+      double dv = std::strtod(num.c_str(), &endp);
+      if (errno == ERANGE || !std::isfinite(dv) || !endp || *endp != '\0') fail();
+      return Json(dv);
     }
   };
 

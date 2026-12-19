@@ -1,6 +1,7 @@
 #include "sites/web.hpp"
 #include "webserver/manager.hpp"
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include <unistd.h>
 
@@ -93,16 +94,25 @@ std::string htpasswdFile(const WebServer &ws, const std::string &site) {
 }
 
 int64_t webPid(const WebServer &ws) {
+  auto looksLikeWeb = [&](int64_t pid) -> bool {
+    std::string dir = "/proc/" + std::to_string(pid);
+    if (!util::isDir(dir)) return false;
+    std::string cmd = util::readSmall(dir + "/cmdline", 4096);
+    // Guard against pid reuse: only trust the pid if it is actually the web server binary.
+    std::string binName = std::filesystem::path(ws.bin).filename().string();
+    return (!ws.bin.empty() && cmd.find(ws.bin) != std::string::npos) ||
+           (!binName.empty() && cmd.find(binName) != std::string::npos);
+  };
   std::string pid = util::trim(util::readSmall(ws.pidFile, 64));
   int64_t p = 0;
-  if (!pid.empty()) {
+  if (!pid.empty() && pid.find_first_not_of("0123456789") == std::string::npos) {
     try {
       p = std::stoll(pid);
     } catch (...) {
       p = 0;
     }
   }
-  if (p > 0 && util::isDir("/proc/" + std::to_string(p))) return p;
+  if (p > 0 && looksLikeWeb(p)) return p;
   // pid file missing/stale: locate the master process by its binary path
   auto r = util::execArgs({"pgrep", "-o", "-f", ws.bin}, 5);
   if (r.code == 0) {
@@ -110,7 +120,7 @@ int64_t webPid(const WebServer &ws) {
     if (!lines.empty()) {
       try {
         int64_t q = std::stoll(util::trim(lines[0]));
-        if (q > 0 && util::isDir("/proc/" + std::to_string(q))) return q;
+        if (q > 0 && looksLikeWeb(q)) return q;
       } catch (...) {
       }
     }
@@ -152,9 +162,17 @@ void ensureWebConfigs(const WebServer &ws) {
       if (first != std::string::npos) {
         auto last = line.find_last_not_of(" \t\r");
         std::string trimmed = line.substr(first, last - first + 1);
-        bool activePid = trimmed.rfind("pid", 0) == 0 && trimmed.size() > 3 &&
-                         (trimmed[3] == ' ' || trimmed[3] == '\t') && trimmed.back() == ';';
-        bool commentedPid = trimmed.rfind("#pid", 0) == 0;
+        // Ignore a trailing comment: `pid /run/nginx.pid; # managed` is still active.
+        auto hash = trimmed.find('#');
+        std::string code = hash == std::string::npos ? trimmed : trimmed.substr(0, hash);
+        while (!code.empty() && (code.back() == ' ' || code.back() == '\t' || code.back() == '\r')) code.pop_back();
+        bool activePid = code.rfind("pid", 0) == 0 && code.size() > 3 &&
+                         (code[3] == ' ' || code[3] == '\t') && code.back() == ';';
+        bool commentedPid = false;
+        if (hash != std::string::npos) {
+          std::string after = util::trim(trimmed.substr(hash + 1));
+          commentedPid = after.rfind("pid", 0) == 0 && after.size() > 3 && (after[3] == ' ' || after[3] == '\t');
+        }
         if (activePid || commentedPid) {
           content.replace(lineStart + first, eol - lineStart - first, pidLine);
           replaced = true;

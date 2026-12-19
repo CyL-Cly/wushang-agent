@@ -1,6 +1,7 @@
 #include "api.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <curl/curl.h>
 #include <filesystem>
@@ -225,8 +226,9 @@ Response softwareInstall(Request &req) {
     cmd += "dpkg -s xz-utils >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq xz-utils)\n";
     cmd += "mkdir -p /www/server/src /www/server/nodejs\ncd /www/server/src\n";
     cmd += "f=node-v" + version + "-linux-x64.tar.xz\n";
-    cmd += "if [ ! -f $f ]; then curl -fL --retry 3 --connect-timeout 20 -o $f https://nodejs.org/dist/v" + version +
-           "/$f || curl -fL --retry 3 --connect-timeout 20 -o $f https://npmmirror.com/mirrors/node/v" + version + "/$f; fi\n";
+    cmd += "if [ ! -f $f ]; then rm -f $f.part; (curl -fL --retry 3 --connect-timeout 20 -o $f.part https://nodejs.org/dist/v" + version +
+           "/$f || curl -fL --retry 3 --connect-timeout 20 -o $f.part https://npmmirror.com/mirrors/node/v" + version + "/$f) && mv -f $f.part $f; fi\n";
+    cmd += "rm -f $f.part\n";
     cmd += "rm -rf /www/server/nodejs/v" + version + " && mkdir -p /www/server/nodejs/v" + version + "\n";
     cmd += "tar -xJf $f -C /www/server/nodejs/v" + version + " --strip-components=1\n";
     cmd += "ln -sfn /www/server/nodejs/v" + version + "/bin/node /usr/local/bin/node\n";
@@ -493,6 +495,16 @@ Response nodeSetDefault(Request &req) {
 
 // ------------------------- node projects -------------------------
 
+void validateNodeProjectFields(const std::string &path, const std::string &command, int port,
+                               const std::string &nodeVersion) {
+  check(!path.empty() && path[0] == '/', "项目目录必须是绝对路径");
+  check(util::isDir(path), "项目目录不存在");
+  check(!command.empty(), "请填写启动命令");
+  checkNoNewline(command, "启动命令不能包含换行符");
+  check(util::validPort(port, true), "端口需在 1 到 65535 之间");
+  if (!nodeVersion.empty()) validateVersion(nodeVersion);
+}
+
 std::string nodeUnitName(const std::string &name) { return "wushang-node-" + name; }
 
 void writeNodeUnit(const std::string &name, const std::string &path, const std::string &command,
@@ -540,17 +552,14 @@ Response nodeProjectsList(Request &req) {
 
 Response nodeProjectsCreate(Request &req) {
   auto body = req.json();
-  std::string name = util::sanitizeName(util::trim(body.at("name").str()), 32);
+  std::string name = requireResourceName(body.at("name").str(), 32);
   std::string path = util::trim(body.at("path").str());
   std::string command = util::trim(body.at("command").str("npm start"));
   std::string nodeVersion = util::trim(body.at("node_version").str());
   std::string env = body.at("env").str();
   int port = int(body.at("port").asInt(0));
   std::string remark = body.at("remark").str();
-  check(!path.empty() && path[0] == '/', "项目目录必须是绝对路径");
-  check(util::isDir(path), "项目目录不存在");
-  check(!command.empty(), "请填写启动命令");
-  if (!nodeVersion.empty()) validateVersion(nodeVersion);
+  validateNodeProjectFields(path, command, port, nodeVersion);
   if (!db().query("SELECT id FROM node_projects WHERE name=?", {name}).empty()) fail("项目名称已存在");
   db().insert("INSERT INTO node_projects(name,path,command,env,node_version,port,remark,created) VALUES(?,?,?,?,?,?,?,?)",
               {name, path, command, env, nodeVersion, std::to_string(port), remark, std::to_string(util::nowSec())});
@@ -595,10 +604,7 @@ Response nodeProjectsAction(Request &req) {
     std::string env = body.contains("env") ? body.at("env").str() : rows[0].get("env");
     int port = body.contains("port") ? int(body.at("port").asInt(0)) : int(rows[0].getInt("port"));
     std::string remark = body.contains("remark") ? body.at("remark").str() : rows[0].get("remark");
-    check(!path.empty() && path[0] == '/', "项目目录必须是绝对路径");
-    check(util::isDir(path), "项目目录不存在");
-    check(!command.empty(), "请填写启动命令");
-    if (!nodeVersion.empty()) validateVersion(nodeVersion);
+    validateNodeProjectFields(path, command, port, nodeVersion);
     db().insert("UPDATE node_projects SET path=?,command=?,env=?,node_version=?,port=?,remark=? WHERE id=?",
                 {path, command, env, nodeVersion, std::to_string(port), remark, std::to_string(id)});
     writeNodeUnit(rows[0].get("name"), path, command, nodeVersion, env, port);
@@ -615,6 +621,12 @@ Response nodeProjectsAction(Request &req) {
 
 // ------------------------- systemd services -------------------------
 
+bool validServiceUnitName(const std::string &unit) {
+  return unit.size() > 8 && util::endsWith(unit, ".service") &&
+         unit.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-") ==
+             std::string::npos;
+}
+
 Response servicesList(Request &req) {
   (void)req;
   auto r = util::execArgs({"systemctl", "list-units", "--type=service", "--all", "--no-pager", "--plain", "--no-legend"}, 15);
@@ -630,9 +642,20 @@ Response servicesList(Request &req) {
     std::istringstream ss(line);
     std::string unit, load, active, sub;
     if (!(ss >> unit >> load >> active >> sub)) continue;
-    if (!util::endsWith(unit, ".service") || !managedService(unit)) continue;
     std::string desc;
-    std::getline(ss, desc);
+    if (!util::endsWith(unit, ".service")) {
+      // systemd prints a leading "●" (or "*") marker for failed units; retry after it.
+      size_t pos = 0;
+      while (pos < line.size() && !(isalnum((unsigned char)line[pos]) || line[pos] == '_' || line[pos] == '@')) ++pos;
+      if (pos == 0 || pos >= line.size()) continue;
+      std::istringstream ss2(line.substr(pos));
+      if (!(ss2 >> unit >> load >> active >> sub)) continue;
+      if (!util::endsWith(unit, ".service")) continue;
+      std::getline(ss2, desc);
+    } else {
+      std::getline(ss, desc);
+    }
+    if (!managedService(unit)) continue;
     Json j = Json::object();
     j["unit"] = unit;
     j["load"] = load;
@@ -650,9 +673,7 @@ Response servicesAction(Request &req) {
   std::string unit = body.at("unit").str();
   std::string action = body.at("action").str();
   check(managedService(unit), "该服务不在面板管理范围内", 403);
-  check(unit.size() > 8 && util::endsWith(unit, ".service") &&
-            unit.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-") == std::string::npos,
-        "无效的服务名");
+  check(validServiceUnitName(unit), "无效的服务名");
   check(action == "start" || action == "stop" || action == "restart" || action == "reload" || action == "enable" ||
             action == "disable",
         "未知操作");
@@ -666,9 +687,7 @@ Response servicesAction(Request &req) {
 Response servicesLogs(Request &req) {
   std::string unit = req.queryParam("unit");
   check(managedService(unit), "该服务不在面板管理范围内", 403);
-  check(unit.size() > 8 && util::endsWith(unit, ".service") &&
-            unit.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-") == std::string::npos,
-        "无效的服务名");
+  check(validServiceUnitName(unit), "无效的服务名");
   auto r = util::execArgs({"journalctl", "-u", unit, "-n", "200", "--no-pager"}, 15);
   Json j = Json::object();
   j["output"] = r.out;

@@ -306,6 +306,8 @@ Response sitesConfigSet(Request &req) {
   bool reset = body.contains("reset") && body.at("reset").asBool(false);
   std::string content = body.contains("content") ? body.at("content").str() : "";
   if (!reset) check(!content.empty(), "配置不能为空");
+  int oldCustom = s.customConfig;
+  std::string oldConf = s.customConf;
   if (reset) {
     s.customConfig = 0;
     s.customConf.clear();
@@ -313,8 +315,6 @@ Response sitesConfigSet(Request &req) {
     s.customConfig = 1;
     s.customConf = content;
   }
-  int oldCustom = s.customConfig;
-  std::string oldConf = s.customConf;
   db().insert("UPDATE sites SET custom_config=?,custom_conf=? WHERE id=?",
               {std::to_string(s.customConfig), s.customConf, std::to_string(s.id)});
   try {
@@ -360,9 +360,16 @@ Response sitesSettingsSet(Request &req) {
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   auto body = req.json();
+  Site before = s;
   fillFromBody(s, body);
   updateSite(s);
-  applySite(s, ws);
+  try {
+    applySite(s, ws);
+  } catch (...) {
+    // Keep the persisted model consistent with the configuration file applySite restored.
+    updateSite(before);
+    throw;
+  }
   recordSiteHistory(ws, s, "settings", req.user);
   return Response::ok(siteJson(s));
 }
@@ -471,19 +478,7 @@ Response sitesLogs(Request &req) {
   } catch (...) {
   }
   Json arr = Json::array();
-  if (util::exists(path)) {
-    std::ifstream in(path, std::ios::binary);
-    in.seekg(0, std::ios::end);
-    std::streamoff size = in.tellg();
-    std::streamoff start = size > std::streamoff(512 * 1024) ? size - 512 * 1024 : 0;
-    in.seekg(start);
-    std::string content(size_t(size - start), '\0');
-    in.read(content.data(), std::streamsize(content.size()));
-    content.resize(size_t(in.gcount()));
-    auto all = util::splitLines(content);
-    size_t from = all.size() > lines ? all.size() - lines : 0;
-    for (size_t i = from; i < all.size(); ++i) arr.push(all[i]);
-  }
+  for (const auto &line : util::tailLines(path, 512 * 1024, lines)) arr.push(line);
   Json data = Json::object();
   data["lines"] = arr;
   data["path"] = path;
@@ -499,6 +494,7 @@ Response sitesStats(Request &req) {
     std::ifstream in(path, std::ios::binary);
     in.seekg(0, std::ios::end);
     std::streamoff size = in.tellg();
+    if (size < 0) size = 0;
     std::streamoff start = size > std::streamoff(8 * 1024 * 1024) ? size - 8 * 1024 * 1024 : 0;
     in.seekg(start);
     std::string content(size_t(size - start), '\0');
@@ -614,6 +610,55 @@ Response sitesSslGet(Request &req) {
   return Response::ok(data);
 }
 
+// Validates a PEM certificate/key pair on staging files, then atomically replaces
+// the live pair of a site. The previous pair is restored if either rename fails.
+bool installSiteCertPair(const std::string &siteName, const std::string &cert, const std::string &key,
+                         const std::string &writeError, std::string &err) {
+  std::string liveCert = certPath(siteName), liveKey = keyPath(siteName);
+  std::string stageCert = liveCert + ".stage." + util::randomHex(4);
+  std::string stageKey = liveKey + ".stage." + util::randomHex(4);
+  auto cleanupStage = [&] {
+    ::unlink(stageCert.c_str());
+    ::unlink(stageKey.c_str());
+  };
+  if (!util::writeFileAtomic(stageCert, cert, 0644) || !util::writeFileAtomic(stageKey, key, 0600)) {
+    cleanupStage();
+    err = writeError;
+    return false;
+  }
+  auto c = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout"}, 10);
+  auto k = util::execArgs({"openssl", "pkey", "-in", stageKey, "-noout"}, 10);
+  auto m1 = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout", "-pubkey"}, 10);
+  auto m2 = util::execArgs({"openssl", "pkey", "-in", stageKey, "-pubout"}, 10);
+  if (c.code != 0) {
+    cleanupStage();
+    err = "证书解析失败：" + c.out;
+    return false;
+  }
+  if (k.code != 0) {
+    cleanupStage();
+    err = "私钥解析失败：" + k.out;
+    return false;
+  }
+  if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out)) {
+    cleanupStage();
+    err = "证书与私钥不匹配";
+    return false;
+  }
+  util::FileBackup oldCert = util::backupFile(liveCert), oldKey = util::backupFile(liveKey);
+  bool movedCert = ::rename(stageCert.c_str(), liveCert.c_str()) == 0;
+  bool movedKey = movedCert && ::rename(stageKey.c_str(), liveKey.c_str()) == 0;
+  if (!movedCert || !movedKey) {
+    util::restoreFile(liveCert, oldCert, 0644);
+    util::restoreFile(liveKey, oldKey, 0600);
+    cleanupStage();
+    err = writeError;
+    return false;
+  }
+  ::chmod(liveKey.c_str(), 0600);
+  return true;
+}
+
 Response sitesSslSet(Request &req) {
   auto s = loadSite(req.param("id"));
   auto body = req.json();
@@ -657,35 +702,8 @@ Response sitesSslSet(Request &req) {
     check(key.find("PRIVATE KEY") != std::string::npos, "私钥内容无效（需要 PEM 格式）");
     // Validate the uploaded pair on staging files first so an invalid upload
     // never clobbers the certificate the site is currently serving.
-    std::string stageCert = certPath(s.name) + ".upload." + util::randomHex(4);
-    std::string stageKey = keyPath(s.name) + ".upload." + util::randomHex(4);
-    auto cleanupStage = [&] {
-      ::unlink(stageCert.c_str());
-      ::unlink(stageKey.c_str());
-    };
-    if (!util::writeFileAtomic(stageCert, cert, 0644) || !util::writeFileAtomic(stageKey, key, 0600)) {
-      cleanupStage();
-      fail("无法写入证书");
-    }
-    auto c = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout"}, 10);
-    auto k = util::execArgs({"openssl", "pkey", "-in", stageKey, "-noout"}, 10);
-    auto m1 = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout", "-pubkey"}, 10);
-    auto m2 = util::execArgs({"openssl", "pkey", "-in", stageKey, "-pubout"}, 10);
-    std::string bad;
-    if (c.code != 0) bad = "证书解析失败：" + c.out;
-    else if (k.code != 0) bad = "私钥解析失败：" + k.out;
-    else if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out)) bad = "证书与私钥不匹配";
-    if (!bad.empty()) {
-      cleanupStage();
-      fail(bad);
-    }
-    bool moved = ::rename(stageCert.c_str(), certPath(s.name).c_str()) == 0;
-    bool movedKey = moved && ::rename(stageKey.c_str(), keyPath(s.name).c_str()) == 0;
-    if (!moved || !movedKey) {
-      cleanupStage();
-      fail("无法写入证书");
-    }
-    ::chmod(keyPath(s.name).c_str(), 0600);
+    std::string err;
+    if (!installSiteCertPair(s.name, cert, key, "无法写入证书", err)) fail(err);
     s.ssl = 1;
     s.sslMode = "custom";
   } else if (mode == "letsencrypt") {
@@ -750,43 +768,11 @@ bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, 
     std::string dir = certsDir() + "/" + s.name;
     util::mkdirp(dir);
     // Validate the pair on staging files before touching the live certificate.
-    std::string stageCert = certPath(s.name) + ".stage." + util::randomHex(4);
-    std::string stageKey = keyPath(s.name) + ".stage." + util::randomHex(4);
-    auto cleanupStage = [&] {
-      ::unlink(stageCert.c_str());
-      ::unlink(stageKey.c_str());
-    };
-    if (!util::writeFileAtomic(stageCert, cert, 0644) || !util::writeFileAtomic(stageKey, key, 0600)) {
-      cleanupStage();
-      err = "写入站点证书失败";
+    std::string certErr;
+    if (!installSiteCertPair(s.name, cert, key, "写入站点证书失败", certErr)) {
+      err = certErr;
       return false;
     }
-    auto c = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout"}, 10);
-    auto k = util::execArgs({"openssl", "pkey", "-in", stageKey, "-noout"}, 10);
-    auto m1 = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout", "-pubkey"}, 10);
-    auto m2 = util::execArgs({"openssl", "pkey", "-in", stageKey, "-pubout"}, 10);
-    if (c.code != 0) {
-      cleanupStage();
-      err = "证书解析失败：" + c.out;
-      return false;
-    }
-    if (k.code != 0) {
-      cleanupStage();
-      err = "私钥解析失败：" + k.out;
-      return false;
-    }
-    if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out)) {
-      cleanupStage();
-      err = "证书与私钥不匹配";
-      return false;
-    }
-    if (::rename(stageCert.c_str(), certPath(s.name).c_str()) != 0 ||
-        ::rename(stageKey.c_str(), keyPath(s.name).c_str()) != 0) {
-      cleanupStage();
-      err = "写入站点证书失败";
-      return false;
-    }
-    ::chmod(keyPath(s.name).c_str(), 0600);
     s.ssl = 1;
     s.sslMode = "dns";
     db().insert("UPDATE sites SET ssl=1,ssl_mode='dns' WHERE id=?", {siteId});

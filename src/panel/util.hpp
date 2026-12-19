@@ -56,6 +56,20 @@ std::string httpDate();
 
 bool readFile(const std::string &path, std::string &out, size_t maxBytes = 16u * 1024 * 1024);
 bool writeFileAtomic(const std::string &path, const std::string &content, int mode, std::string *err = nullptr);
+
+// Snapshot of a small file used to roll back a failed atomic update.
+struct FileBackup {
+  bool existed = false;
+  std::string content;
+};
+FileBackup backupFile(const std::string &path, size_t maxBytes = 4u << 20);
+void restoreFile(const std::string &path, const FileBackup &backup, int mode);
+
+// Reads at most the last maxBytes of a text file, drops a truncated first line
+// when seeking into the middle, strips a trailing blank separator line and
+// returns at most maxLines lines (0 = all).
+std::vector<std::string> tailLines(const std::string &path, size_t maxBytes, size_t maxLines = 0);
+
 bool exists(const std::string &path);
 bool isDir(const std::string &path);
 bool mkdirp(const std::string &path);
@@ -67,6 +81,8 @@ std::string urlEncode(const std::string &s);
 std::map<std::string, std::string> parseQuery(const std::string &q);
 std::string mimeType(const std::string &path);
 std::string sanitizeName(const std::string &name, size_t maxLen = 64);
+bool hasNewline(const std::string &s);
+bool validPort(int port, bool allowZero = false);
 std::string shellEscapeArg(const std::string &s); // single-quoted for shell strings
 std::string stripAnsi(const std::string &s);
 

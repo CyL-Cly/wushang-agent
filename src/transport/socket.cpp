@@ -430,14 +430,19 @@ void run(const std::vector<Config> &servers) {
     }
   };
   apply(servers);
+  auto current = servers;
   bool warned = false;
   while (!stopping) {
-    for (int i = 0; i < 10 && !stopping; ++i)
-      std::this_thread::sleep_for(100ms);
+    for (int i = 0; i < 4 && !stopping; ++i)
+      std::this_thread::sleep_for(250ms);
     if (stopping)
       break;
     try {
-      apply(setup::readServers());
+      auto next = setup::readServers();
+      if (next != current) {
+        apply(next);
+        current = std::move(next);
+      }
       warned = false;
     } catch (const std::exception &) {
       if (!warned)

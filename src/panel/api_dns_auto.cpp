@@ -369,9 +369,13 @@ void validateFailoverInput(const dns::ZoneRef &zone, const Json &body, bool crea
   in.path = body.contains("path") ? strField(body, "path", "/") : (existing ? existing->get("path") : "/");
   if (in.path.empty()) in.path = "/";
   check(in.path.size() <= 512 && in.path[0] == '/', "检查路径需以 / 开头且不超过 512 个字符");
+  for (unsigned char c : in.path)
+    check(c > 0x20 && c != 0x7f && c != '\\', "检查路径包含非法字符");
   in.checkHost = body.contains("check_host") ? strField(body, "check_host") : (existing ? existing->get("check_host") : "");
-  check(in.checkHost.find('/') == std::string::npos && in.checkHost.find(' ') == std::string::npos,
-        "Host 头格式无效");
+  check(in.checkHost.size() <= 255, "Host 头格式无效");
+  for (unsigned char c : in.checkHost)
+    check(isalnum(c) || c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']',
+          "Host 头格式无效");
   in.expectStatus = body.contains("expect_status") ? strField(body, "expect_status")
                                                    : (existing ? existing->get("expect_status") : "");
   for (char c : in.expectStatus)

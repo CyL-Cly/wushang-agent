@@ -243,6 +243,18 @@ std::vector<std::string> upstreamVersions(const std::string &id, std::string &er
   return out;
 }
 
+// Interrupted downloads must not leave a partial cache file behind.
+static std::string curlFetchCmd(const std::string &url, const std::string &dest) {
+  return "rm -f " + dest + ".part; curl -fL --retry 3 --connect-timeout 20 -o " + dest + ".part " + url +
+         " && mv -f " + dest + ".part " + dest;
+}
+
+static std::string downloadAndExtractCmd(const std::string &dir, const std::string &url) {
+  std::string tarball = dir + ".tar.gz";
+  return "if [ ! -d " + dir + " ]; then " + curlFetchCmd(url, tarball) + " && (tar xzf " + tarball +
+         " || { rm -rf " + dir + "; exit 1; }); fi\n";
+}
+
 std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &addLine) {
   struct Addon {
     const char *id, *dir, *url;
@@ -257,15 +269,14 @@ std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &a
   std::string s;
   if (std::find(addons.begin(), addons.end(), "set-misc") != addons.end()) {
     // set-misc requires ngx_devel_kit, which must be listed before it
-    s += "if [ ! -d ngx_devel_kit-0.3.3 ]; then curl -fL --retry 3 --connect-timeout 20 -o ngx_devel_kit-0.3.3.tar.gz "
-         "https://github.com/vision5/ngx_devel_kit/archive/refs/tags/v0.3.3.tar.gz && tar xzf ngx_devel_kit-0.3.3.tar.gz; fi\n";
+    s += downloadAndExtractCmd("ngx_devel_kit-0.3.3",
+                               "https://github.com/vision5/ngx_devel_kit/archive/refs/tags/v0.3.3.tar.gz");
     addLine += " --add-module=/www/server/src/ngx_devel_kit-0.3.3";
   }
   for (const auto &a : table) {
     bool want = std::find(addons.begin(), addons.end(), a.id) != addons.end();
     if (!want) continue;
-    s += "if [ ! -d " + std::string(a.dir) + " ]; then curl -fL --retry 3 --connect-timeout 20 -o " + a.dir +
-         ".tar.gz " + a.url + " && tar xzf " + a.dir + ".tar.gz; fi\n";
+    s += downloadAndExtractCmd(a.dir, a.url);
     addLine += " --add-module=/www/server/src/" + std::string(a.dir);
   }
   return s;
@@ -318,7 +329,9 @@ std::string buildStagingScript(const std::string &id, const std::string &version
   script += "[ -z \"$need\" ] || (exec 9>/var/lock/wushang-apt.lock; flock 9; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq $need)\n";
   script += "(exec 9>/var/lock/wushang-apt.lock; flock 9; apt-get -o DPkg::Lock::Timeout=300 install -y -qq libpcre3-dev >/dev/null 2>&1 || true)\n";
   script += "mkdir -p /www/server/src\ncd /www/server/src\n";
-  script += "if [ ! -f " + tarball + " ]; then curl -fL --retry 3 --connect-timeout 20 -o " + tarball + " " + url + "; fi\n";
+  script += "if [ -f " + tarball + " ] && ! tar tzf " + tarball + " >/dev/null 2>&1; then rm -f " + tarball + "; fi\n";
+  script += "if [ ! -f " + tarball + " ]; then " + curlFetchCmd(url, tarball) + " || { rm -f " + tarball +
+            ".part; exit 1; }; fi\n";
   script += "rm -rf " + srcdir + " && tar xzf " + tarball + "\n";
   script += addCmd;
   script += "cd " + srcdir + "\n";

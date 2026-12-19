@@ -63,6 +63,8 @@ static bool manageable(HANDLE h, DWORD pid, const string &exe) {
 }
 struct Usage {
   uint64_t cpu = 0, read = 0, write = 0;
+  // Image path and account are fixed for a process instance (pid + start time).
+  string path, user;
 };
 Rows processes() {
   Rows rows;
@@ -91,8 +93,12 @@ Rows processes() {
     if (!valid)
       continue;
     m["started"] = double(ticks(start) / 10000000 - 11644473600ULL);
-    l["path"] = path(h.get());
-    l["user"] = account(h.get());
+    auto cached = old.find(key);
+    // Empty results are not cached: a later query may succeed once access is permitted.
+    string pathValue = cached != old.end() && !cached->second.path.empty() ? cached->second.path : path(h.get());
+    string userValue = cached != old.end() && !cached->second.user.empty() ? cached->second.user : account(h.get());
+    l["path"] = pathValue;
+    l["user"] = userValue;
     if (manageable(h.get(), pid, l["path"]))
       r.add_allowed(TERMINATE);
     PROCESS_MEMORY_COUNTERS pm{sizeof pm};
@@ -104,9 +110,10 @@ Rows processes() {
     IO_COUNTERS io{};
     bool hasIO = GetProcessIoCounters(h.get(), &io);
     auto &v = next[key];
-    v = {ticks(k) + ticks(u), io.ReadTransferCount, io.WriteTransferCount};
-    if (old.contains(key) && dt > 0) {
-      auto &b = old.at(key);
+    v = {ticks(k) + ticks(u), io.ReadTransferCount, io.WriteTransferCount, std::move(pathValue),
+         std::move(userValue)};
+    if (cached != old.end() && dt > 0) {
+      auto &b = cached->second;
       m["cpu"] = clamp((v.cpu - b.cpu) / 1e5 / dt / max(1u, thread::hardware_concurrency()), 0., 100.);
       if (hasIO && v.read >= b.read && v.write >= b.write) {
         m["read"] = (v.read - b.read) / dt;
@@ -172,21 +179,14 @@ static void adapterDetails(Rows &rows) {
     D3DKMTCloseAdapter(&close);
   }
 }
-static void counters(Rows &rows, bool detailed) {
+static void counters(Rows &rows, bool detailed, bool refreshGpu) {
   struct Query {
     PDH_HQUERY h{};
     map<string, PDH_HCOUNTER> items;
-    Query() {
+    Query(initializer_list<std::pair<string, const wchar_t *>> counters) {
       if (PdhOpenQueryW(nullptr, 0, &h))
         return;
-      for (auto [key, name] : initializer_list<std::pair<string, const wchar_t *>>{
-               {"cpu", L"\\Processor(*)\\% Processor Time"},
-               {"read", L"\\PhysicalDisk(*)\\Disk Read Bytes/sec"},
-               {"write", L"\\PhysicalDisk(*)\\Disk Write Bytes/sec"},
-               {"iops", L"\\PhysicalDisk(*)\\Disk Transfers/sec"},
-               {"busy", L"\\PhysicalDisk(*)\\% Disk Time"},
-               {"dedicated", L"\\GPU Adapter Memory(*)\\Dedicated Usage"},
-               {"gpu", L"\\GPU Engine(*)\\Utilization Percentage"}}) {
+      for (auto [key, name] : counters) {
         PDH_HCOUNTER c;
         if (!PdhAddEnglishCounterW(h, name, 0, &c))
           items[key] = c;
@@ -197,57 +197,68 @@ static void counters(Rows &rows, bool detailed) {
         PdhCloseQuery(h);
     }
   };
-  static thread_local Query q;
-  if (!q.h || PdhCollectQueryData(q.h))
-    return;
-  for (auto &[k, c] : q.items) {
-    if (!detailed && (k == "gpu" || k == "cpu" || k == "dedicated"))
-      continue;
-    DWORD bytes = 0, n = 0;
-    if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, nullptr) != PDH_MORE_DATA ||
-        bytes > 8 << 20)
-      continue;
-    vector<unsigned char> buf(bytes);
-    auto *v = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buf.data());
-    if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, v))
-      continue;
-    for (DWORD i = 0; i < n; i++) {
-      if (!v[i].szName || v[i].FmtValue.CStatus > 1 || !std::isfinite(v[i].FmtValue.doubleValue))
+  static thread_local Query base({{"cpu", L"\\Processor(*)\\% Processor Time"},
+                                  {"read", L"\\PhysicalDisk(*)\\Disk Read Bytes/sec"},
+                                  {"write", L"\\PhysicalDisk(*)\\Disk Write Bytes/sec"},
+                                  {"iops", L"\\PhysicalDisk(*)\\Disk Transfers/sec"},
+                                  {"busy", L"\\PhysicalDisk(*)\\% Disk Time"}});
+  static thread_local Query gpu({{"dedicated", L"\\GPU Adapter Memory(*)\\Dedicated Usage"},
+                                 {"gpu", L"\\GPU Engine(*)\\Utilization Percentage"}});
+  auto collect = [&](Query &q) {
+    if (!q.h || PdhCollectQueryData(q.h))
+      return;
+    for (auto &[k, c] : q.items) {
+      if (!detailed && k == "cpu")
         continue;
-      auto id = utf(v[i].szName);
-      if (k == "gpu" || k == "dedicated") {
-        // PDH may uppercase the hexadecimal digits in an adapter LUID.
-        auto first = id.find("luid_");
-        auto end = id.find("_phys_", first);
-        if (first == string::npos || end == string::npos)
+      DWORD bytes = 0, n = 0;
+      if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, nullptr) != PDH_MORE_DATA ||
+          bytes > 8 << 20)
+        continue;
+      vector<unsigned char> buf(bytes);
+      auto *v = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buf.data());
+      if (PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &bytes, &n, v))
+        continue;
+      for (DWORD i = 0; i < n; i++) {
+        if (!v[i].szName || v[i].FmtValue.CStatus > 1 || !std::isfinite(v[i].FmtValue.doubleValue))
           continue;
-        for (auto index = first; index < end; ++index)
-          if (id[index] >= 'A' && id[index] <= 'F')
-            id[index] += 'a' - 'A';
+        auto id = utf(v[i].szName);
+        if (k == "gpu" || k == "dedicated") {
+          // PDH may uppercase the hexadecimal digits in an adapter LUID.
+          auto first = id.find("luid_");
+          auto end = id.find("_phys_", first);
+          if (first == string::npos || end == string::npos)
+            continue;
+          for (auto index = first; index < end; ++index)
+            if (id[index] >= 'A' && id[index] <= 'F')
+              id[index] += 'a' - 'A';
+        }
+        double val = v[i].FmtValue.doubleValue;
+        if (id == "_Total")
+          continue;
+        if (k == "cpu") {
+          if (auto cpu = rows.find("cpu"); cpu != rows.end())
+            metrics(cpu->second)["core " + id] = val;
+        } else if (k == "dedicated") {
+          metrics(add(rows, "gpu:" + id, id))["dedicated"] = val;
+        } else if (k == "gpu") {
+          auto start = id.find("luid_");
+          auto a = id.find("phys_");
+          auto b = id.find("_eng_", a);
+          if (start > a || a == string::npos || b == string::npos)
+            continue;
+          string gpu = "GPU " + id.substr(a + 5, b - a - 5);
+          auto &m = metrics(add(rows, "gpu:" + id.substr(start, b - start), gpu));
+          auto engine = id.substr(b + 5);
+          m[engine] += val;
+          m["gpu"] = min(100., max(m["gpu"], m[engine]));
+        } else
+          metrics(add(rows, "disk:" + id, "Disk " + id))[k] = val;
       }
-      double val = v[i].FmtValue.doubleValue;
-      if (id == "_Total")
-        continue;
-      if (k == "cpu") {
-        if (auto cpu = rows.find("cpu"); cpu != rows.end())
-          metrics(cpu->second)["core " + id] = val;
-      } else if (k == "dedicated") {
-        metrics(add(rows, "gpu:" + id, id))["dedicated"] = val;
-      } else if (k == "gpu") {
-        auto start = id.find("luid_");
-        auto a = id.find("phys_");
-        auto b = id.find("_eng_", a);
-        if (start > a || a == string::npos || b == string::npos)
-          continue;
-        string gpu = "GPU " + id.substr(a + 5, b - a - 5);
-        auto &m = metrics(add(rows, "gpu:" + id.substr(start, b - start), gpu));
-        auto engine = id.substr(b + 5);
-        m[engine] += val;
-        m["gpu"] = min(100., max(m["gpu"], m[engine]));
-      } else
-        metrics(add(rows, "disk:" + id, "Disk " + id))[k] = val;
     }
-  }
+  };
+  collect(base);
+  if (refreshGpu)
+    collect(gpu);
 }
 static void networkSample(Sample &a, bool detailed, Clock::time_point now) {
   PMIB_IF_TABLE2 table{};
@@ -472,8 +483,9 @@ Sample systemSample(bool detailed) {
   }
   static thread_local auto nextGPU = Clock::time_point{};
   static thread_local Rows gpuCache;
-  counters(rows, detailed || now >= nextGPU);
-  if (detailed || now >= nextGPU) {
+  bool refreshGpu = detailed || now >= nextGPU;
+  counters(rows, detailed, refreshGpu);
+  if (refreshGpu) {
     nextGPU = now + 10s;
     adapterDetails(rows);
     gpuCache.clear();
@@ -517,6 +529,8 @@ Rows connections() {
     do {
       names[p.th32ProcessID] = utf(p.szExeFile);
     } while (Process32NextW(snap.get(), &p));
+  // Reuse the table buffer across ticks instead of allocating one per address family.
+  static thread_local vector<BYTE> buf;
   for (int family : {AF_INET, AF_INET6})
     for (bool tcp : {true, false}) {
       DWORD n = 0;
@@ -525,8 +539,12 @@ Rows connections() {
                    : GetExtendedUdpTable(b, &n, FALSE, family, UDP_TABLE_OWNER_PID, 0);
       };
       load(nullptr);
-      vector<BYTE> buf(n);
-      if (!n || load(buf.data()))
+      if (!n)
+        continue;
+      if (buf.size() < n)
+        buf.resize(n);
+      n = DWORD(buf.size());
+      if (load(buf.data()))
         continue;
       auto insert = [&](DWORD pid, void *local, DWORD port, void *remote, DWORD rport, DWORD state) {
         char src[64]{}, dst[64]{};
@@ -607,7 +625,48 @@ static void listRun(Rows &rows, HKEY root, wstring base, string owner) {
   RegCloseKey(key);
 }
 void startupInventory(Rows &);
-Rows services(bool startup) {
+// Static configuration of one service; refreshed periodically, bypassed for management actions.
+struct ServiceConfig {
+  Clock::time_point expires{};
+  DWORD startType = 0;
+  bool delayed = false;
+  bool hasUser = false, hasIdentity = false, hasDescription = false;
+  string user, identity, description;
+};
+static bool readServiceConfig(SC_HANDLE scm, LPCWSTR serviceName, ServiceConfig &cfg,
+                              Clock::time_point expires) {
+  Service h(OpenServiceW(scm, serviceName, SERVICE_QUERY_CONFIG), CloseServiceHandle);
+  if (!h)
+    return false;
+  alignas(QUERY_SERVICE_CONFIGW) BYTE bytes[8192];
+  DWORD n;
+  auto *q = (QUERY_SERVICE_CONFIGW *)bytes;
+  if (!QueryServiceConfigW(h.get(), q, sizeof bytes, &n))
+    return false;
+  SERVICE_DELAYED_AUTO_START_INFO delayed{};
+  QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                       reinterpret_cast<BYTE *>(&delayed), sizeof delayed, &n);
+  cfg.expires = expires;
+  cfg.startType = q->dwStartType;
+  cfg.delayed = delayed.fDelayedAutostart != FALSE;
+  cfg.hasUser = q->lpServiceStartName != nullptr;
+  if (q->lpServiceStartName)
+    cfg.user = utf(q->lpServiceStartName);
+  cfg.hasIdentity = q->lpBinaryPathName != nullptr;
+  if (q->lpBinaryPathName)
+    cfg.identity = to_string(hash<wstring>{}(wstring(q->lpBinaryPathName) + L"|" +
+                                             (q->lpServiceStartName ? q->lpServiceStartName : L"")));
+  cfg.hasDescription = false;
+  if (QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DESCRIPTION, bytes, sizeof bytes, &n)) {
+    auto *d = reinterpret_cast<SERVICE_DESCRIPTIONW *>(bytes);
+    if (d->lpDescription) {
+      cfg.description = utf(wstring_view(d->lpDescription).substr(0, 500));
+      cfg.hasDescription = true;
+    }
+  }
+  return true;
+}
+static Rows servicesImpl(bool startup, bool refresh) {
   Rows rows;
   Service scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT),
               CloseServiceHandle);
@@ -616,6 +675,9 @@ Rows services(bool startup) {
   vector<BYTE> b(256 * 1024);
   DWORD size = 0, count = 0, resume = 0;
   bool more;
+  static thread_local map<string, ServiceConfig> cached;
+  set<string> present;
+  auto now = Clock::now();
   do {
     BOOL ok = EnumServicesStatusExW(scm.get(), SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
                                     b.data(), DWORD(b.size()), &size, &count, &resume, nullptr);
@@ -626,6 +688,7 @@ Rows services(bool startup) {
     for (DWORD i = 0; i < count; i++) {
       auto &item = v[i];
       auto name = utf(item.lpServiceName);
+      present.insert(name);
       auto &r = add(rows, "svc:" + name, utf(item.lpDisplayName));
       auto &l = labels(r);
       l["service"] = name;
@@ -637,36 +700,32 @@ Rows services(bool startup) {
                     : state == SERVICE_STOPPED ? "stopped"
                     : state == SERVICE_PAUSED  ? "paused"
                                                : "pending";
-      Service h(OpenServiceW(scm.get(), item.lpServiceName, SERVICE_QUERY_CONFIG), CloseServiceHandle);
-      if (!h)
-        continue;
-      alignas(QUERY_SERVICE_CONFIGW) BYTE bytes[8192];
-      DWORD n;
-      auto *q = (QUERY_SERVICE_CONFIGW *)bytes;
-      if (!QueryServiceConfigW(h.get(), q, sizeof bytes, &n))
-        continue;
-      SERVICE_DELAYED_AUTO_START_INFO delayed{};
-      QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
-                           reinterpret_cast<BYTE *>(&delayed), sizeof delayed, &n);
-      auto type = q->dwStartType;
-      l["mode"] = type == SERVICE_AUTO_START ? (delayed.fDelayedAutostart ? "delayed" : "auto")
+      auto it = cached.find(name);
+      if (refresh || it == cached.end() || now >= it->second.expires) {
+        ServiceConfig cfg;
+        auto ttl = 30s + chrono::seconds(hash<string>{}(name) % 10);
+        if (!readServiceConfig(scm.get(), item.lpServiceName, cfg, now + ttl)) {
+          cached.erase(name);
+          continue;
+        }
+        it = cached.insert_or_assign(name, std::move(cfg)).first;
+      }
+      const auto &cfg = it->second;
+      auto type = cfg.startType;
+      l["mode"] = type == SERVICE_AUTO_START ? (cfg.delayed ? "delayed" : "auto")
                   : type == SERVICE_DISABLED ? "disabled"
                                              : "manual";
-      if (q->lpServiceStartName)
-        l["user"] = utf(q->lpServiceStartName);
+      if (cfg.hasUser)
+        l["user"] = cfg.user;
       if (startup)
         l["status"] = type == SERVICE_AUTO_START ? "enabled" : "disabled";
-      if (permitted(name) && q->lpBinaryPathName) {
-        l["identity"] = to_string(hash<wstring>{}(wstring(q->lpBinaryPathName) + L"|" +
-                                                  (q->lpServiceStartName ? q->lpServiceStartName : L"")));
+      if (permitted(name) && cfg.hasIdentity) {
+        l["identity"] = cfg.identity;
         grantServiceActions(r, startup, type != SERVICE_DISABLED,
                             (item.ServiceStatusProcess.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0);
       }
-      if (QueryServiceConfig2W(h.get(), SERVICE_CONFIG_DESCRIPTION, bytes, sizeof bytes, &n)) {
-        auto *d = reinterpret_cast<SERVICE_DESCRIPTIONW *>(bytes);
-        if (d->lpDescription)
-          l["description"] = utf(wstring_view(d->lpDescription).substr(0, 500));
-      }
+      if (cfg.hasDescription)
+        l["description"] = cfg.description;
     }
   } while (more);
   if (startup) {
@@ -681,11 +740,14 @@ Rows services(bool startup) {
         listRun(rows, HKEY_USERS, wstring(sid) + L"\\", utf(sid));
     }
   }
+  erase_if(cached, [&](const auto &kv) { return !present.contains(kv.first); });
   return rows;
 }
+Rows services(bool startup) { return servicesImpl(startup, false); }
 string control(const Row &r, Action a) {
   bool startup = a == ENABLE || a == DISABLE;
-  auto rows = services(startup);
+  // Management checks always read SCM fresh; the display cache must not authorize an action.
+  auto rows = servicesImpl(startup, true);
   if (!rows.contains(r.key()))
     return "missing";
   auto &now = rows.at(r.key());
@@ -710,7 +772,7 @@ string control(const Row &r, Action a) {
   Service h(OpenServiceW(scm.get(), wname.c_str(), access), CloseServiceHandle);
   if (!h)
     return "denied";
-  auto check = services(startup);
+  auto check = servicesImpl(startup, true);
   if (!check.contains(r.key()) || !check.at(r.key()).labels().contains("identity") ||
       check.at(r.key()).labels().at("identity") != r.labels().at("identity") ||
       !ranges::equal(check.at(r.key()).allowed(), r.allowed()))
@@ -720,7 +782,8 @@ string control(const Row &r, Action a) {
                               a == ENABLE ? SERVICE_AUTO_START : SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
       return "failed";
-    return services(true).at(r.key()).labels().at("status") == string(a == ENABLE ? "enabled" : "disabled")
+    return servicesImpl(true, true).at(r.key()).labels().at("status") ==
+                   string(a == ENABLE ? "enabled" : "disabled")
                ? "ok"
                : "unknown";
   }

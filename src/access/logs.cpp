@@ -186,9 +186,15 @@ struct Sources {
         string layout = value;
         if (cmd == "log_format") {
           layout.clear();
-          for (size_t i = 2; i < args.size(); ++i)
-            if (!args[i].starts_with("escape="))
-              layout += args[i];
+          for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i].starts_with("escape="))
+              continue;
+            // Adjacent quoted arguments are separate pieces of the same layout;
+            // keep a separating space so fields from different pieces don't merge.
+            if (!layout.empty())
+              layout += ' ';
+            layout += args[i];
+          }
         }
         auto fields = words(layout);
         auto key = cmd == "log_format" ? value : args.back();

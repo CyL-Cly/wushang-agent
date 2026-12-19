@@ -6,6 +6,7 @@
 #include <set>
 #include <sqlite3.h>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace panel {
@@ -46,6 +47,30 @@ public:
   int64_t insert(const std::string &sql, const std::vector<std::string> &params = {});
   int changes();
   int64_t lastInsertId();
+
+  // Runs fn while holding the database lock inside a single transaction, so a
+  // multi-statement update cannot interleave with statements from other threads.
+  template <typename F> auto transaction(F &&fn) {
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    exec("BEGIN IMMEDIATE");
+    try {
+      using R = std::invoke_result_t<F>;
+      if constexpr (std::is_void_v<R>) {
+        fn();
+        exec("COMMIT");
+      } else {
+        R result = fn();
+        exec("COMMIT");
+        return result;
+      }
+    } catch (...) {
+      try {
+        exec("ROLLBACK");
+      } catch (...) {
+      }
+      throw;
+    }
+  }
 
 private:
   sqlite3 *db_ = nullptr;

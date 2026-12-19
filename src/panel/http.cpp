@@ -83,6 +83,10 @@ int Conn::readRaw(char *buf, size_t len) {
 bool Conn::writeAll(const char *data, size_t len) {
   size_t off = 0;
   int stalls = 0;
+  auto waitWritable = [&] {
+    pollfd p{fd, POLLOUT, 0};
+    ::poll(&p, 1, 20);
+  };
   while (off < len) {
     ssize_t n;
     if (ssl) {
@@ -93,6 +97,7 @@ bool Conn::writeAll(const char *data, size_t len) {
         int e = SSL_get_error(ssl, w);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
           if (++stalls > 300) return false;
+          waitWritable();
           continue;
         }
         return false;
@@ -101,6 +106,7 @@ bool Conn::writeAll(const char *data, size_t len) {
       n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
         if (++stalls > 300) return false;
+        waitWritable();
         continue;
       }
       if (n <= 0) return false;
@@ -385,28 +391,59 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
         if (!c->writeAll(std::string("HTTP/1.1 100 Continue\r\n\r\n"))) break;
       }
       if (te == "chunked") {
+        bool badChunk = false;
         while (true) {
           size_t lineEnd;
           while ((lineEnd = buf.find("\r\n")) == std::string::npos) {
+            if (buf.size() > 8192) {
+              badChunk = true;
+              break;
+            }
             if (!readMore(c, buf, idle)) {
               delete c;
               return;
             }
           }
-          std::string sizeLine = buf.substr(0, lineEnd);
+          if (badChunk) break;
+          std::string sizeLine = util::trim(buf.substr(0, lineEnd));
           buf.erase(0, lineEnd + 2);
           auto semi = sizeLine.find(';');
-          if (semi != std::string::npos) sizeLine = sizeLine.substr(0, semi);
+          if (semi != std::string::npos) sizeLine = util::trim(sizeLine.substr(0, semi));
           size_t chunk = 0;
-          try {
-            chunk = std::stoul(sizeLine, nullptr, 16);
-          } catch (...) {
-            chunk = 0;
+          bool validSize = !sizeLine.empty() && sizeLine.size() <= 15;
+          for (char ch : sizeLine)
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+              validSize = false;
+          if (validSize) {
+            try {
+              chunk = std::stoul(sizeLine, nullptr, 16);
+            } catch (...) {
+              validSize = false;
+            }
+          }
+          if (!validSize) {
+            badChunk = true;
+            break;
           }
           if (chunk == 0) {
-            // trailer until blank line
-            while (buf.size() < 2 && readMore(c, buf, idle)) {}
-            if (util::startsWith(buf, "\r\n")) buf.erase(0, 2);
+            // Consume the (optional) trailer section up to its terminating blank line.
+            while (true) {
+              size_t pos = buf.find("\r\n");
+              if (pos == std::string::npos) {
+                if (buf.size() > 65536) {
+                  badChunk = true;
+                  break;
+                }
+                if (!readMore(c, buf, idle)) {
+                  delete c;
+                  return;
+                }
+                continue;
+              }
+              bool blank = (pos == 0);
+              buf.erase(0, pos + 2);
+              if (blank) break;
+            }
             break;
           }
           if (req.body.size() + chunk > maxBody_) {
@@ -423,6 +460,11 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
           }
           req.body.append(buf.data(), chunk);
           buf.erase(0, chunk + 2);
+        }
+        if (badChunk) {
+          std::string out = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+          c->writeAll(out);
+          break;
         }
       } else if (hasLength && contentLength > 0) {
         size_t take = std::min(buf.size(), contentLength);
@@ -487,19 +529,18 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
           if (!c->writeAll(headOut)) break;
           if (req.method != "HEAD") {
             int fd = ::open(resp.file_path.c_str(), O_RDONLY);
-            if (fd >= 0) {
-              char fbuf[65536];
-              ssize_t n;
-              bool ok = true;
-              while ((n = ::read(fd, fbuf, sizeof fbuf)) > 0) {
-                if (!c->writeAll(fbuf, size_t(n))) {
-                  ok = false;
-                  break;
-                }
+            if (fd < 0) break; // headers already promised a body; close instead of desyncing keep-alive
+            char fbuf[65536];
+            ssize_t n;
+            bool ok = true;
+            while ((n = ::read(fd, fbuf, sizeof fbuf)) > 0) {
+              if (!c->writeAll(fbuf, size_t(n))) {
+                ok = false;
+                break;
               }
-              ::close(fd);
-              if (!ok) break;
             }
+            ::close(fd);
+            if (!ok) break;
           }
           if (!keepAlive) break;
           continue;
@@ -526,7 +567,7 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
 }
 
 bool wsHandshake(Conn &c, const std::string &key) {
-  std::string accept = util::base64(util::sha1Raw(key + "256EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+  std::string accept = util::base64(util::sha1Raw(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
   std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      "Sec-WebSocket-Accept: " +
                      accept + "\r\n\r\n";

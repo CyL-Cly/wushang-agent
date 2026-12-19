@@ -21,7 +21,7 @@ bool sensitiveKey(const std::string &key) {
   return false;
 }
 
-// Masks "key=value" and "key: value" pairs whose key looks like a credential.
+// Masks "key=value", "key: value" and JSON `"key":"value"` pairs whose key looks like a credential.
 std::string maskAssignments(const std::string &in) {
   std::string out;
   out.reserve(in.size());
@@ -30,10 +30,14 @@ std::string maskAssignments(const std::string &in) {
     while (i < in.size() && (isalnum((unsigned char)in[i]) || in[i] == '_' || in[i] == '-')) ++i;
     std::string word = in.substr(start, i - start);
     size_t j = i;
+    // Allow a closing quote right after the key, e.g. JSON `"password": "..."`.
+    if (j < in.size() && (in[j] == '"' || in[j] == '\'')) {
+      size_t closeQ = in.find(in[j], j + 1);
+      if (closeQ != std::string::npos) j = closeQ + 1;
+    }
     while (j < in.size() && (in[j] == ' ' || in[j] == '\t')) ++j;
     if (!word.empty() && j < in.size() && (in[j] == '=' || in[j] == ':') && sensitiveKey(word)) {
       out += in.substr(start, j - start + 1);
-      out += "******";
       size_t v = j + 1;
       while (v < in.size() && (in[v] == ' ' || in[v] == '\t')) ++v;
       if (v < in.size() && (in[v] == '"' || in[v] == '\'')) {
@@ -42,8 +46,11 @@ std::string maskAssignments(const std::string &in) {
         while (v < in.size() && in[v] != q) ++v;
         if (v < in.size()) ++v;
       } else {
-        while (v < in.size() && in[v] != '\n' && in[v] != '\r' && in[v] != ',' && in[v] != ';' && in[v] != '&') ++v;
+        while (v < in.size() && in[v] != '\n' && in[v] != '\r' && in[v] != ',' && in[v] != ';' && in[v] != '&' &&
+               in[v] != '"' && in[v] != '}' && in[v] != ']')
+          ++v;
       }
+      out += "******";
       i = v;
       continue;
     }
@@ -58,18 +65,28 @@ std::string maskAssignments(const std::string &in) {
 
 std::string maskPemBlocks(const std::string &in) {
   static const std::string begin = "-----BEGIN ";
-  static const std::string endMarker = "PRIVATE KEY-----";
+  static const std::string keyMarker = "PRIVATE KEY-----";
   std::string out;
   size_t pos = 0;
   while (true) {
     size_t b = in.find(begin, pos);
     if (b == std::string::npos) break;
-    size_t e = in.find(endMarker, b);
-    if (e == std::string::npos) break;
-    // Skip the base64 body as well: find the closing "-----" of the END line.
-    size_t close = in.find("-----", e + std::strlen(endMarker.c_str()));
-    size_t lineEnd = in.find('\n', close == std::string::npos ? e : close);
-    if (lineEnd == std::string::npos) lineEnd = in.size();
+    size_t bLineEnd = in.find('\n', b);
+    if (bLineEnd == std::string::npos) bLineEnd = in.size();
+    size_t marker = in.find(keyMarker, b);
+    if (marker == std::string::npos || marker > bLineEnd) {
+      // Not a private key block (e.g. a certificate); copy the BEGIN line untouched.
+      out += in.substr(pos, bLineEnd - pos);
+      pos = bLineEnd;
+      continue;
+    }
+    // Redact the entire PEM body, through the closing "-----END ...-----" line.
+    size_t endPos = in.find("-----END ", bLineEnd);
+    size_t lineEnd = in.size();
+    if (endPos != std::string::npos) {
+      size_t lf = in.find('\n', endPos);
+      lineEnd = lf == std::string::npos ? in.size() : lf;
+    }
     out += in.substr(pos, b - pos);
     out += "[private key redacted]";
     pos = lineEnd;

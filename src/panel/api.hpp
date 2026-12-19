@@ -23,6 +23,17 @@ inline void check(bool cond, const std::string &msg, int status = 400) {
   if (!cond) throw ApiError(msg, status);
 }
 inline Response okJ(const Json &data = Json::object()) { return Response::ok(data); }
+inline void checkNoNewline(const std::string &s, const std::string &msg) { check(!util::hasNewline(s), msg); }
+// Trims raw input and sanitizes it into a safe project name, rejecting empty
+// values and inputs that only sanitize into the fallback placeholder.
+inline std::string requireResourceName(const std::string &raw, size_t maxLen) {
+  std::string trimmed = util::trim(raw);
+  check(!trimmed.empty(), "请填写项目名称");
+  std::string name = util::sanitizeName(trimmed, maxLen);
+  check(!name.empty() && name != "." && name != ".." && (name != "item" || util::lower(trimmed) == "item"),
+        "项目名称无效");
+  return name;
+}
 
 class Router {
 public:
