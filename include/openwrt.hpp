@@ -69,6 +69,9 @@ private:
 // collected; the caller then reports the data as unknown.
 bool sample(OpenWrtNetwork &net, string &error);
 
+// PPP links may report "unknown" even while the session has carrier.
+bool linkIsUp(const string &operstate, bool pointToPoint, bool adminUp, bool carrier);
+
 struct Channel {
   bool enabled = false;
   // Confirmation progress of this dashboard only.
