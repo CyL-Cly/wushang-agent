@@ -69,12 +69,14 @@ Response deleteUser(Request &req) {
   } catch (...) {
     fail("无效的用户");
   }
-  auto rows = db().query("SELECT name,role FROM users WHERE id=?", {std::to_string(id)});
+  auto rows = db().query("SELECT name,role,disabled FROM users WHERE id=?", {std::to_string(id)});
   if (rows.empty()) fail("用户不存在", 404);
   if (rows[0].get("name") == req.user) fail("不能删除当前登录的账号");
-  if (rows[0].get("role") == "admin") {
-    auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin'");
-    if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
+  if (rows[0].get("role") == "admin" && rows[0].getInt("disabled") == 0) {
+    // Disabled administrators cannot log in, so they do not satisfy the minimum.
+    auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND disabled=0 AND id<>?",
+                             {std::to_string(id)});
+    if (admins.empty() || admins[0].getInt("c") < 1) fail("至少保留一个可用的管理员账号");
   }
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   db().insert("DELETE FROM users WHERE id=?", {std::to_string(id)});
@@ -406,25 +408,6 @@ Response logsList(Request &req) {
   return Response::ok(groups);
 }
 
-std::vector<std::string> tailLines(const std::string &path, size_t want, size_t maxBytes = 512 * 1024) {
-  std::ifstream in(path, std::ios::binary);
-  std::vector<std::string> lines;
-  if (!in) return lines;
-  in.seekg(0, std::ios::end);
-  std::streamoff size = in.tellg();
-  std::streamoff start = size > std::streamoff(maxBytes) ? size - std::streamoff(maxBytes) : 0;
-  in.seekg(start);
-  std::string content(size_t(size - start), '\0');
-  in.read(content.data(), std::streamsize(content.size()));
-  content.resize(size_t(in.gcount()));
-  lines = util::splitLines(content);
-  // splitLines appends an empty trailing element for content ending in '\n';
-  // that is a separator, not a real log line.
-  if (!lines.empty() && lines.back().empty()) lines.pop_back();
-  if (lines.size() > want) lines.erase(lines.begin(), lines.end() - want);
-  return lines;
-}
-
 Response logsTail(Request &req) {
   std::string path = req.queryParam("path");
   std::string real;
@@ -435,7 +418,7 @@ Response logsTail(Request &req) {
     lines = std::clamp<size_t>(std::stoull(req.queryParam("lines", "200")), 1, 5000);
   } catch (...) {
   }
-  auto items = tailLines(real, lines);
+  auto items = util::tailLines(real, 512 * 1024, lines);
   std::string grep = req.queryParam("grep");
   Json arr = Json::array();
   for (auto &l : items) {

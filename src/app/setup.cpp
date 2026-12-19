@@ -96,6 +96,53 @@ void addDefaults(toml::table &values) {
     if (!values.contains(name))
       values.insert_or_assign(name, toml::array{});
 }
+std::mutex readCacheLock;
+struct FileStamp {
+  bool exists = false;
+  int64_t time = 0;
+  uint64_t size = 0;
+  bool operator==(const FileStamp &other) const {
+    return exists == other.exists && (!exists || (time == other.time && size == other.size));
+  }
+};
+FileStamp fileStamp(const fs::path &file) {
+#ifdef _WIN32
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data) ||
+      (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+    return {};
+  auto time = (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+  auto size = (uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  return {true, int64_t(time), size};
+#else
+  std::error_code error;
+  if (!fs::is_regular_file(file, error) || error)
+    return {};
+  auto size = fs::file_size(file, error);
+  if (error)
+    return {};
+  auto time = fs::last_write_time(file, error);
+  if (error)
+    return {};
+  return {true, int64_t(time.time_since_epoch().count()), size};
+#endif
+}
+struct ReadCache {
+  fs::path path;
+  bool valid = false;
+  FileStamp config;
+  std::map<string, FileStamp> tokens;
+  std::vector<Config> servers;
+} readCache;
+bool readText(const fs::path &file, string &content) {
+  std::ifstream input(file, std::ios::binary);
+  if (!input)
+    return false;
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  content = buffer.str();
+  return true;
+}
 } // namespace
 Address parseAddress(const string &input) {
   auto value = trim(input);
@@ -169,14 +216,7 @@ string normalized(const Config &cfg) {
   return name;
 }
 // Convert the old single-server document in memory. Persist it only on a successful edit.
-toml::table document(bool allowMissing = false) {
-  toml::table doc;
-  if (!allowMissing || fs::exists(configPath)) {
-    std::ifstream input(configPath);
-    if (!input)
-      throw std::runtime_error("cannot open configuration");
-    doc = toml::parse(input);
-  }
+void normalizeDocument(toml::table &doc, bool allowMissing) {
   if (doc.contains("servers")) {
     if (!doc["servers"].is_array() || doc.contains("host"))
       throw std::runtime_error("invalid servers array");
@@ -199,6 +239,16 @@ toml::table document(bool allowMissing = false) {
       throw std::runtime_error("no server address in configuration");
     doc.insert("servers", std::move(entries));
   }
+}
+toml::table document(bool allowMissing = false) {
+  toml::table doc;
+  if (!allowMissing || fs::exists(configPath)) {
+    std::ifstream input(configPath);
+    if (!input)
+      throw std::runtime_error("cannot open configuration");
+    doc = toml::parse(input);
+  }
+  normalizeDocument(doc, allowMissing);
   return doc;
 }
 std::vector<Config> decode(const toml::table &doc) {
@@ -296,7 +346,41 @@ void editServer(toml::table &doc, const std::vector<Config> &servers, size_t ind
   out << "配对成功，已保存。\n";
 }
 } // namespace
-std::vector<Config> readServers() { return decode(document()); }
+std::vector<Config> readServers() {
+  std::lock_guard lock(readCacheLock);
+  auto configStamp = fileStamp(configPath);
+  if (!configStamp.exists)
+    throw std::runtime_error("cannot open configuration");
+  if (readCache.valid && readCache.path == configPath && readCache.config == configStamp) {
+    bool same = true;
+    for (const auto &[name, stamp] : readCache.tokens) {
+      if (!(fileStamp(name) == stamp)) {
+        same = false;
+        break;
+      }
+    }
+    if (same)
+      return readCache.servers;
+  }
+  string configText;
+  if (!readText(configPath, configText))
+    throw std::runtime_error("cannot open configuration");
+  toml::table doc;
+  {
+    std::istringstream input(configText);
+    doc = toml::parse(input);
+  }
+  normalizeDocument(doc, false);
+  auto servers = decode(doc);
+  readCache.path = configPath;
+  readCache.valid = true;
+  readCache.config = configStamp;
+  readCache.tokens.clear();
+  for (const auto &server : servers)
+    readCache.tokens[server.token] = fileStamp(server.token);
+  readCache.servers = servers;
+  return servers;
+}
 fs::path activeConfig() { return configPath; }
 bool autoUpdate(const fs::path &file) {
   std::ifstream in(file);

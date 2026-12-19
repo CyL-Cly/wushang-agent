@@ -26,7 +26,7 @@ void checkSafe(const std::string &s, const char *name, size_t maxLen) {
 void checkPath(const std::string &s, const char *name) {
   if (s.size() > 512) fail(std::string(name) + "过长");
   for (unsigned char c : s)
-    if (c < 0x20 || c == 0x7f || c == ';' || c == '{' || c == '}' || c == ' ' || c == '\t') fail(std::string(name) + "包含非法字符");
+    if (c < 0x20 || c == 0x7f || c == ';' || c == '{' || c == '}' || c == '"' || c == '\\' || c == ' ' || c == '\t') fail(std::string(name) + "包含非法字符");
   check(!s.empty() && s[0] == '/', std::string(name) + "必须以 / 开头");
   check(s.find("..") == std::string::npos, std::string(name) + "不能包含 ..");
 }
@@ -155,7 +155,16 @@ Json normalizeBasicAuthUsers(const Json &v) {
 
 // Keeps the stored hash of users that are sent back without a secret (the API
 // never returns hashes, so a read-modify-write round trip must not wipe them).
-Json mergeBasicAuth(const Json &base, const Json &patch) {  Json out = patch;
+Json mergeBasicAuth(const Json &base, const Json &patch) {
+  // Start from the stored object so a patch that only touches e.g. `users`
+  // keeps enabled/realm, and a patch that only toggles `enabled` keeps users.
+  Json out = base.isObject() ? base : Json::object();
+  if (patch.isObject()) {
+    for (const auto &[k, v] : patch.obj()) {
+      if (k == "users") continue;
+      out[k] = v;
+    }
+  }
   const Json &baseUsers = base.isObject() ? base.at("users") : Json();
   if (!patch.contains("users")) {
     if (baseUsers.isArray()) out["users"] = baseUsers;

@@ -137,19 +137,8 @@ const char *kRuleNames[] = {"SQL 注入防护", "XSS 跨站脚本防护", "目�
 
 Json parseWafLogs(size_t maxLines) {
   Json arr = Json::array();
-  std::string path = wafLogPath();
-  if (!util::exists(path)) return arr;
-  std::ifstream in(path, std::ios::binary);
-  in.seekg(0, std::ios::end);
-  std::streamoff size = in.tellg();
-  std::streamoff start = size > std::streamoff(512 * 1024) ? size - 512 * 1024 : 0;
-  in.seekg(start);
-  std::string content(size_t(size - start), '\0');
-  in.read(content.data(), std::streamsize(content.size()));
-  content.resize(size_t(in.gcount()));
-  auto lines = util::splitLines(content);
-  size_t from = lines.size() > maxLines ? lines.size() - maxLines : 0;
-  for (size_t i = lines.size(); i > from; --i) {
+  auto lines = util::tailLines(wafLogPath(), 512 * 1024, maxLines);
+  for (size_t i = lines.size(); i > 0; --i) {
     auto &line = lines[i - 1];
     auto parts = util::split(line, '\t', true);
     if (parts.size() < 5) continue;

@@ -245,6 +245,9 @@ int64_t acmeNextRenew(const std::string &domain, bool staging) {
 }
 
 bool dueForRenewal(const std::string &domain, const CertInfo &info, int64_t now) {
+  // A missing, expired or unreadable current certificate must be replaced even if
+  // acme.sh's cached schedule still says the next renewal is in the future.
+  if (!info.valid) return true;
   int64_t next = acmeNextRenew(domain, false);
   if (next > 0) return now >= next;
   return needsRenewal(info, now);
@@ -486,6 +489,7 @@ bool deployToPanel(const std::string &domain, std::string &err) {
     fs::remove(keyTmp, ec);
     return false;
   }
+  util::FileBackup oldCert = util::backupFile(certPath), oldKey = util::backupFile(keyPath);
   std::error_code ec;
   fs::rename(certTmp, certPath, ec);
   if (ec) {
@@ -498,6 +502,9 @@ bool deployToPanel(const std::string &domain, std::string &err) {
   if (ec) {
     err = "写入面板私钥失败：" + ec.message();
     fs::remove(keyTmp, ec);
+    // Roll the certificate back so the panel does not pair a new cert with the old key.
+    util::restoreFile(certPath, oldCert, 0644);
+    util::restoreFile(keyPath, oldKey, 0600);
     return false;
   }
   setSetting("panel_cert_file", certPath);

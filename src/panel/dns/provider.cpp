@@ -39,6 +39,8 @@ HttpResponse curlHttp(const std::string &method, const std::string &url, const s
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(c, CURLOPT_USERAGENT, "wushang-panel/1.0");
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 3L);
+  curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
   curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method.c_str());
   if (!body.empty()) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body.c_str());
   CURLcode rc = curl_easy_perform(c);
@@ -142,6 +144,14 @@ const Zone *zoneFor(const std::vector<Zone> &zones, const std::string &name) {
   return best;
 }
 
+// Wildcard certificates validate the base domain, so strip a leading "*." before
+// normalising; normalizeDomain itself rejects '*' and would return "".
+std::string challengeBase(const std::string &domain) {
+  std::string d = util::trim(domain);
+  if (d.rfind("*.", 0) == 0) d = d.substr(2);
+  return normalizeDomain(d);
+}
+
 // "_acme-challenge" plus the sub domain part below the zone apex.
 std::string challengeName(const Zone &zone, const std::string &domain) {
   // Wildcard certificates validate the base domain: _acme-challenge.example.com.
@@ -209,12 +219,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return missing(domain);
     Record rec;
     rec.zoneId = z->zoneId;
     rec.type = "TXT";
-    rec.name = challengeName(*z, normalizeDomain(domain));
+    rec.name = challengeName(*z, challengeBase(domain));
     rec.value = value;
     rec.ttl = 60;
     return createRecord(rec);
@@ -224,12 +234,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return Result();
     std::vector<Record> records;
     res = listRecords(*z, records);
     if (!res.ok) return res;
-    std::string want = challengeName(*z, normalizeDomain(domain));
+    std::string want = challengeName(*z, challengeBase(domain));
     for (auto &rec : records) {
       // Only the value this order created is removed; other TXT records stay.
       if (rec.type != "TXT" || rec.name != want || rec.value != value) continue;
@@ -396,12 +406,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return missing(domain);
     Record rec;
     rec.zoneId = z->domain;
     rec.type = "TXT";
-    rec.name = challengeName(*z, normalizeDomain(domain));
+    rec.name = challengeName(*z, challengeBase(domain));
     rec.value = value;
     rec.ttl = 600;
     return createRecord(rec);
@@ -411,12 +421,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return Result();
     std::vector<Record> records;
     res = listRecords(*z, records);
     if (!res.ok) return res;
-    std::string want = challengeName(*z, normalizeDomain(domain));
+    std::string want = challengeName(*z, challengeBase(domain));
     for (auto &rec : records) {
       if (rec.type != "TXT" || rec.name != want || rec.value != value) continue;
       auto d = deleteRecord(*z, rec.id);
@@ -584,6 +594,7 @@ public:
     p["Value"] = rec.value;
     if (rec.ttl > 0) p["TTL"] = rec.ttl;
     if (rec.priority > 0) p["MX"] = rec.priority;
+    if (rec.weight > 0) p["Weight"] = rec.weight;
     Json j;
     return api("ModifyRecord", p, j);
   }
@@ -600,12 +611,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return missing(domain);
     Record rec;
     rec.zoneId = z->domain;
     rec.type = "TXT";
-    rec.name = challengeName(*z, normalizeDomain(domain));
+    rec.name = challengeName(*z, challengeBase(domain));
     rec.value = value;
     rec.ttl = 600;
     return createRecord(rec);
@@ -615,12 +626,12 @@ public:
     std::vector<Zone> zones;
     auto res = listZones(zones);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zones, normalizeDomain(domain));
+    const Zone *z = zoneFor(zones, challengeBase(domain));
     if (!z) return Result();
     std::vector<Record> records;
     res = listRecords(*z, records);
     if (!res.ok) return res;
-    std::string want = challengeName(*z, normalizeDomain(domain));
+    std::string want = challengeName(*z, challengeBase(domain));
     for (auto &rec : records) {
       if (rec.type != "TXT" || rec.name != want || rec.value != value) continue;
       auto d = deleteRecord(*z, rec.id);
@@ -786,7 +797,7 @@ public:
     std::vector<Zone> zs;
     auto res = listZones(zs);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zs, normalizeDomain(domain));
+    const Zone *z = zoneFor(zs, challengeBase(domain));
     if (!z) {
       Result r;
       r.ok = false;
@@ -796,7 +807,7 @@ public:
     Record rec;
     rec.zoneId = z->zoneId;
     rec.type = "TXT";
-    rec.name = challengeName(*z, normalizeDomain(domain));
+    rec.name = challengeName(*z, challengeBase(domain));
     rec.value = value;
     rec.ttl = 300;
     return createRecord(rec);
@@ -806,12 +817,12 @@ public:
     std::vector<Zone> zs;
     auto res = listZones(zs);
     if (!res.ok) return res;
-    const Zone *z = zoneFor(zs, normalizeDomain(domain));
+    const Zone *z = zoneFor(zs, challengeBase(domain));
     if (!z) return Result();
     std::vector<Record> records;
     res = listRecords(*z, records);
     if (!res.ok) return res;
-    std::string want = challengeName(*z, normalizeDomain(domain));
+    std::string want = challengeName(*z, challengeBase(domain));
     for (auto &rec : records) {
       if (rec.type != "TXT" || rec.name != want || rec.value != value) continue;
       auto d = deleteRecord(*z, rec.id);

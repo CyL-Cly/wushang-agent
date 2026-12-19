@@ -259,10 +259,9 @@ Response composeList(Request &req) {
 
 Response composeAction(Request &req) {
   auto body = req.json();
-  std::string name = req.param("name");
-  if (name.empty()) name = body.at("name").str();
-  name = util::sanitizeName(name, 48);
-  check(!name.empty() && name != "." && name != "..", "项目名称无效");
+  std::string rawName = req.param("name");
+  if (rawName.empty()) rawName = body.at("name").str();
+  std::string name = requireResourceName(rawName, 48);
   std::string action = body.at("action").str("save");
   check(action == "save" || action == "up" || action == "down" || action == "restart" || action == "pull" ||
             action == "ps" || action == "remove",

@@ -151,9 +151,13 @@ Response filesRename(Request &req) {
   auto body = req.json();
   std::string path = cleanPath(body.at("path").str());
   std::string name = util::trim(body.at("name").str());
-  check(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos, "名称无效");
+  check(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos &&
+            name.find('\0') == std::string::npos,
+        "名称无效");
   std::string target = fs::path(path).parent_path().string() + "/" + name;
-  check(!util::exists(target), "目标已存在：" + name);
+  struct stat tst{};
+  // Use lstat so a dangling symlink at the destination is still treated as existing.
+  check(::lstat(target.c_str(), &tst) != 0 && errno == ENOENT, "目标已存在：" + name);
   int rc = ::rename(path.c_str(), target.c_str());
   if (rc != 0) fail(std::string("重命名失败：") + strerror(errno));
   Json data = Json::object();
@@ -324,6 +328,18 @@ Response filesCompress(Request &req) {
   }
   target = cleanPath(target);
   check(!util::exists(target), "目标文件已存在");
+  // Refuse to write the archive inside a directory that is being compressed, which
+  // would make the compressor include its own growing output.
+  {
+    std::string targetAbs = fs::path(target).lexically_normal().string();
+    for (auto &p : body.at("paths").arr()) {
+      std::string srcAbs = fs::path(cleanPath(p.str())).lexically_normal().string();
+      while (srcAbs.size() > 1 && srcAbs.back() == '/') srcAbs.pop_back();
+      if (targetAbs == srcAbs ||
+          (util::isDir(srcAbs) && util::startsWith(targetAbs, srcAbs + "/")))
+        fail("目标文件不能位于被压缩目录内部");
+    }
+  }
   util::ExecResult r;
   if (format == "zip") {
     std::string parent = fs::path(cleanPath(body.at("paths").arr()[0].str())).parent_path().string();
@@ -462,7 +478,11 @@ bool validCronExpr(const std::string &expr, std::string &err) {
       out = std::stoi(t);
       return true;
     };
-    for (const auto &item : util::split(f, ',')) {
+    for (const auto &item : util::split(f, ',', true)) {
+      if (item.empty()) {
+        err = "Cron 字段包含空项：" + f;
+        return false;
+      }
       auto slash = item.find('/');
       std::string base = slash == std::string::npos ? item : item.substr(0, slash);
       if (slash != std::string::npos) {
@@ -543,6 +563,7 @@ Response cronCreate(Request &req) {
   std::string remark = body.at("remark").str();
   check(!name.empty(), "请填写任务名称");
   check(!command.empty(), "请填写执行命令");
+  checkNoNewline(command, "执行命令不能包含换行符");
   std::string err;
   if (!validCronExpr(expr, err)) fail(err);
   bool enabled = body.contains("enabled") ? body.at("enabled").asBool(true) : true;
@@ -562,6 +583,7 @@ Response cronUpdate(Request &req) {
   std::string command = body.contains("command") ? util::trim(body.at("command").str()) : rows[0].get("command");
   std::string remark = body.contains("remark") ? body.at("remark").str() : rows[0].get("remark");
   check(!name.empty() && !command.empty(), "名称和命令不能为空");
+  checkNoNewline(command, "执行命令不能包含换行符");
   std::string err;
   if (!validCronExpr(expr, err)) fail(err);
   db().insert("UPDATE crontab SET name=?,expr=?,command=?,remark=? WHERE id=?", {name, expr, command, remark, id});
@@ -619,19 +641,7 @@ Response cronRun(Request &req) {
 Response cronLogs(Request &req) {
   std::string path = logsDir() + "/cron-" + util::sanitizeName(req.param("id")) + ".log";
   Json arr = Json::array();
-  if (util::exists(path)) {
-    std::ifstream in(path, std::ios::binary);
-    in.seekg(0, std::ios::end);
-    std::streamoff size = in.tellg();
-    std::streamoff start = size > std::streamoff(256 * 1024) ? size - 256 * 1024 : 0;
-    in.seekg(start);
-    std::string content(size_t(size - start), '\0');
-    in.read(content.data(), std::streamsize(content.size()));
-    content.resize(size_t(in.gcount()));
-    auto lines = util::splitLines(content);
-    size_t from = lines.size() > 300 ? lines.size() - 300 : 0;
-    for (size_t i = from; i < lines.size(); ++i) arr.push(lines[i]);
-  }
+  for (const auto &line : util::tailLines(path, 256 * 1024, 300)) arr.push(line);
   return Response::ok(arr);
 }
 

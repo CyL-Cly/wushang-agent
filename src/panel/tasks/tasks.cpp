@@ -198,13 +198,31 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
       }
       KindSlotGuard slotGuard{task->kind, true};
       int rc = -1;
-      {
-        std::lock_guard lock(task->mu);
-        task->state = TaskState::Running;
-        task->status = taskLegacyStatus(task->state);
-        task->started = util::nowSec();
-        task->finished = 0;
-        task->attempts += 1;
+      bool cancelledEarly = false;
+      for (;;) {
+        bool pausedNow = false;
+        {
+          std::lock_guard lock(task->mu);
+          if (task->cancel.load() || task->state == TaskState::Cancelled) {
+            cancelledEarly = true;
+            break;
+          }
+          if (task->state == TaskState::Paused) {
+            pausedNow = true;
+          } else {
+            task->state = TaskState::Running;
+            task->status = taskLegacyStatus(task->state);
+            task->started = util::nowSec();
+            task->finished = 0;
+            task->attempts += 1;
+            break;
+          }
+        }
+        if (pausedNow) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (cancelledEarly) {
+        releaseTaskLock(task);
+        return;
       }
       try {
         task->runId = db().insert("INSERT INTO task_runs(task_id,started,status,exit_code) VALUES(?,?,?,?)",
@@ -271,12 +289,14 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
         if (task->cancel.load()) {
           {
             std::lock_guard lock(task->mu);
-            task->state = TaskState::Cancelled;
-            task->status = taskLegacyStatus(task->state);
-            task->finished = util::nowSec();
-            task->retryAt = 0;
-            task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
-            syncTask(task);
+            if (task->state != TaskState::Cancelled) {
+              task->state = TaskState::Cancelled;
+              task->status = taskLegacyStatus(task->state);
+              task->finished = util::nowSec();
+              task->retryAt = 0;
+              task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
+              syncTask(task);
+            }
           }
           releaseTaskLock(task);
           return;
@@ -289,12 +309,15 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
       releaseTaskLock(task);
     }).detach();
   } catch (const std::exception &e) {
-    std::lock_guard lock(task->mu);
-    task->state = TaskState::Failed;
-    task->status = taskLegacyStatus(task->state);
-    task->finished = util::nowSec();
-    task->append(std::string("无法启动任务线程：") + e.what());
-    syncTask(task);
+    {
+      std::lock_guard lock(task->mu);
+      task->state = TaskState::Failed;
+      task->status = taskLegacyStatus(task->state);
+      task->finished = util::nowSec();
+      task->append(std::string("无法启动任务线程：") + e.what());
+      syncTask(task);
+    }
+    releaseTaskLock(task);
   }
 }
 
@@ -550,10 +573,11 @@ void cancelTask(const std::string &id) {
     // t->mu is deliberately not held while touching g_mu: listTasks() takes
     // g_mu then t->mu, so the reverse order here could deadlock.
     std::lock_guard lock(t->mu);
-    if (t->state == TaskState::Pending || t->state == TaskState::Paused) {
+    if (t->state == TaskState::Pending || t->state == TaskState::Paused || t->state == TaskState::RetryWait) {
       t->state = TaskState::Cancelled;
       t->status = taskLegacyStatus(t->state);
       t->finished = util::nowSec();
+      t->retryAt = 0;
       t->append("[" + util::formatLocal(t->finished) + "] 任务已取消");
       syncTask(t);
       released = true;

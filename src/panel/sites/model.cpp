@@ -14,13 +14,11 @@ std::string normalizeDomain(const std::string &in) {
   if (colon != std::string::npos && d.find(':') == colon) {
     host = d.substr(0, colon);
     port = d.substr(colon + 1);
-    int p = 0;
-    try {
-      p = std::stoi(port);
-    } catch (...) {
+    if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != std::string::npos)
       fail("域名端口无效：" + in);
-    }
-    if (p < 1 || p > 65535) fail("域名端口无效：" + in);
+    // At most 5 digits, so stoi cannot overflow or stop early.
+    int p = std::stoi(port);
+    if (!util::validPort(p)) fail("域名端口无效：" + in);
     port = std::to_string(p);
   }
   if (host.empty() || host.size() > 253) fail("域名格式无效：" + in);
@@ -250,6 +248,7 @@ void fillFromBody(Site &s, const Json &body) {
     for (auto &[k, v] : body.at("proxy_opts").obj()) {
       if (k == "send_host" || k == "websocket" || k == "timeout" || k == "buffering" || k == "headers") s.proxyOpts[k] = v;
     }
+    s.proxyOpts = normalizeProxyOpts(s.proxyOpts);
   }
   if (body.contains("settings")) {
     s.settings = mergeSettings(s.settings, body.at("settings"));
@@ -281,6 +280,12 @@ void fillFromBody(Site &s, const Json &body) {
     s.root = std::string(kWebRoot) + "/" + s.name;
   }
   check(s.root.empty() || s.root[0] == '/', "站点目录必须是绝对路径");
+  // The root is emitted verbatim into `root <path>;` in the web server config.
+  for (char c : s.root) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '{' || c == '}' || c == '"' ||
+        c == '\'' || c == '\\' || (unsigned char)c < 0x20)
+      fail("站点目录包含非法字符");
+  }
 }
 
 int64_t insertSite(Site &s) {
@@ -319,6 +324,7 @@ void deleteSite(int64_t siteId) {
   db().insert("DELETE FROM site_domains WHERE site_id=?", {sid});
   db().insert("DELETE FROM proxy_rules WHERE site_id=?", {sid});
   db().insert("DELETE FROM site_versions WHERE site_id=?", {sid});
+  db().insert("DELETE FROM certificate_bindings WHERE target_type='site' AND target_id=?", {sid});
 }
 
 void syncSiteDomains(const Site &s) {

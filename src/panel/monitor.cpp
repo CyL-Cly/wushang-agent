@@ -6,6 +6,7 @@
 #include <chrono>
 #include <csignal>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <ifaddrs.h>
 #include <map>
@@ -221,6 +222,17 @@ void sampleOnce() {
   s.txTotal = tx;
   s.ioReadTotal = dr;
   s.ioWriteTotal = dw;
+  {
+    // Number of running process entries under /proc (numeric directories).
+    std::error_code ec;
+    uint64_t count = 0;
+    for (auto it = std::filesystem::directory_iterator("/proc", ec);
+         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      auto name = it->path().filename().string();
+      if (!name.empty() && name.find_first_not_of("0123456789") == std::string::npos) ++count;
+    }
+    s.processes = count;
+  }
   std::lock_guard lock(g_mu);
   if (g_last.t && s.t >= g_last.t) {
     double dt = double(std::max<int64_t>(1, s.t - g_last.t));

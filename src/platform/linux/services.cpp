@@ -83,9 +83,11 @@ string control(const Row &r, Action a) {
   switch (a) {
   case ENABLE:
     ok = b.invoke("EnableUnitFiles", "asbb", 1, name, 0, 0);
+    if (ok) b.invoke("Reload", "");
     break;
   case DISABLE:
     ok = b.invoke("DisableUnitFiles", "asb", 1, name, 0);
+    if (ok) b.invoke("Reload", "");
     break;
   case START:
   case STOP:

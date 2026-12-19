@@ -329,15 +329,15 @@ std::string locationSection(const Site &s, const WebServer &ws, const WebCaps &c
     for (const auto &r : s.proxyRules) {
       if (!r.enabled) continue;
       check(!r.path.empty() && (r.matchType == "regex" || r.path[0] == '/'), "代理规则路径无效");
-      check(r.path.find_first_of(" \t\r\n;{}") == std::string::npos, "代理规则路径包含非法字符");
+      check(r.path.find_first_of(" \t\r\n;{}#\"\\") == std::string::npos, "代理规则路径包含非法字符");
       check(!r.target.empty(), "代理目标无效");
       std::string pass;
       if (util::startsWith(r.target, "http://") || util::startsWith(r.target, "https://")) {
-        check(r.target.find_first_of(" \t\r\n;{}#$") == std::string::npos, "代理规则目标包含非法字符");
+        check(r.target.find_first_of(" \t\r\n;{}#$\"\\") == std::string::npos, "代理规则目标包含非法字符");
         pass = r.target;
       } else {
         check(r.target[0] == '/', "代理规则目标必须以 http://、https:// 或 / 开头");
-        check(r.target.find_first_of(" \t\r\n;{}") == std::string::npos, "代理规则目标包含非法字符");
+        check(r.target.find_first_of(" \t\r\n;{}#\"\\") == std::string::npos, "代理规则目标包含非法字符");
         pass = base + r.target;
       }
       std::string loc = "location ^~ " + r.path;

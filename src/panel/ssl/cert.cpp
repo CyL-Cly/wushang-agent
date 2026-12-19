@@ -300,12 +300,16 @@ int pruneVersions(const std::string &domain, size_t keep) {
   std::string active = activeVersion(domain);
   int removed = 0;
   std::error_code ec;
-  while (versions.size() > keep) {
-    std::string v = versions.front();
-    versions.erase(versions.begin());
+  size_t remaining = versions.size();
+  for (const auto &v : versions) {
+    if (remaining <= keep) break;
     if (v == active) continue;
     fs::remove_all(domainDir(domain) + "/" + v, ec);
-    if (!ec) removed++;
+    if (!ec) {
+      removed++;
+      remaining--;
+    }
+    ec.clear();
   }
   return removed;
 }

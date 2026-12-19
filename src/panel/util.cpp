@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -222,6 +223,12 @@ int runProcess(const std::vector<std::string> &argv, const ProcOptions &opts,
       status = 0;
       break;
     }
+    if (cancel && cancel->load()) {
+      kill(-pid, SIGKILL);
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      break;
+    }
     if (std::chrono::steady_clock::now() > deadline) {
       if (timedOut) *timedOut = true;
       kill(-pid, SIGKILL);
@@ -436,6 +443,45 @@ bool exists(const std::string &path) {
   struct stat st{};
   return ::stat(path.c_str(), &st) == 0;
 }
+
+FileBackup backupFile(const std::string &path, size_t maxBytes) {
+  FileBackup backup;
+  backup.existed = readFile(path, backup.content, maxBytes);
+  return backup;
+}
+
+void restoreFile(const std::string &path, const FileBackup &backup, int mode) {
+  if (backup.existed)
+    writeFileAtomic(path, backup.content, mode);
+  else
+    ::unlink(path.c_str());
+}
+
+std::vector<std::string> tailLines(const std::string &path, size_t maxBytes, size_t maxLines) {
+  std::vector<std::string> lines;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return lines;
+  in.seekg(0, std::ios::end);
+  std::streamoff size = in.tellg();
+  if (size <= 0) return lines;
+  std::streamoff start = size > std::streamoff(maxBytes) ? size - std::streamoff(maxBytes) : 0;
+  in.seekg(start);
+  std::string content(size_t(size - start), '\0');
+  in.read(content.data(), std::streamsize(content.size()));
+  content.resize(size_t(in.gcount()));
+  // Seeking into the middle of a file starts on a truncated line; discard it.
+  if (start > 0) {
+    auto nl = content.find('\n');
+    if (nl == std::string::npos) return lines;
+    content.erase(0, nl + 1);
+  }
+  lines = splitLines(content);
+  // splitLines appends an empty trailing element for content ending in '\n';
+  // that is a separator, not a real log line.
+  while (!lines.empty() && lines.back().empty()) lines.pop_back();
+  if (maxLines > 0 && lines.size() > maxLines) lines.erase(lines.begin(), lines.end() - std::ptrdiff_t(maxLines));
+  return lines;
+}
 bool isDir(const std::string &path) {
   struct stat st{};
   return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
@@ -542,6 +588,10 @@ std::string sanitizeName(const std::string &name, size_t maxLen) {
 }
 
 std::string shellEscapeArg(const std::string &s) { return shellQuote(s); }
+
+bool hasNewline(const std::string &s) { return s.find('\n') != std::string::npos || s.find('\r') != std::string::npos; }
+
+bool validPort(int port, bool allowZero) { return (allowZero && port == 0) || (port >= 1 && port <= 65535); }
 
 std::string stripAnsi(const std::string &s) {
   std::string out;
