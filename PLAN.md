@@ -8,8 +8,8 @@
 - 分支：`feat/server-panel`
 - 开发前检查点：`checkpoint/pre-server-panel-dev`（指向 `660a2bb`）
 - 计划基准提交 `012ad38` 与 `660a2bb` 仅相差 `src/panel/api_dns.cpp`，开发以 `660a2bb` 为起点。
-- 构建/测试机：`hs`（Ubuntu 24.04，源码同步到 `/root/ws-src`，构建目录 `build/linux`）
-- 多发行版构建验证：cnb 编译机（`cnb-e7d-…@cnb.space`）无本地工具链，使用 Docker 容器验证
+- Linux 编译和测试使用 [CNB 云开发机](https://cnb.cool/runner_action/wushang-agent)。在 Windows PowerShell 运行 `& 'E:\code\Go\wmymachine\cnbws.exe' -repo runner_action/wushang-agent` 获取 SSH 命令。**测试机每日重置**，未开机时可用 CNB 凭证调用 API 手动启动。见 [HANDOFF.md 第 2 节](HANDOFF.md#2-环境与构建)。
+- 多发行版构建验证使用 Docker 容器，先检查当天测试机的 Docker 环境。
 - 界面语言：简体中文；单二进制内嵌前端；默认 HTTPS + 随机安全入口
 - 明确排除：PHP、数据库、FTP、WordPress、Apache/Caddy/OpenLiteSpeed、邮件服务器、多服务器集中管理、宝塔迁移、商业授权、Git 自动部署、双因素认证
 

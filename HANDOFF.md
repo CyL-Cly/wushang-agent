@@ -12,65 +12,114 @@
 - 注意：同一工作区曾有另一路并行改动（安装/升级脚本、`health` 命令、WebSocket 来源校验、工具目录限制、`panel-web` 脚手架等），已在 `checkpoint/before-p6-continue` 一并提交保存，后续提交前仍需检查 `git status`，避免混入无关改动。
 - P5/P6 已知外部限制：四家 DNS 真实凭据、授权测试域名未提供；真实 ACME 成功签发、泛域名同名 TXT 共存、续期闭环，以及真实服务商下的 DNS 记录写入 / DDNS / 故障切换均未实机验证。**（真实站点证书部署已在 P7a 期间用手动上传证书补验，见 3.9）**
 - P2 已知限制：新增页面只完成了类型检查、构建、内嵌与资源可访问性验证，**浏览器端到端回归（登录、建站、证书、文件、终端、Docker、软件安装、备份恢复、设置、深色模式、移动端布局）尚未执行**；安全/WAF/软件商店等写入类接口此前仅按处理器源码对接，未做端到端写入测试。
-- cnb 现状：已通过面板真实安装 OpenResty 1.31.9.1（当前版本）并保留 1.27.1.2 快照，nginx 主进程监听 80/443；因此 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 在该机会跳过（测试已加 `GTEST_SKIP` 保护）。
-
+- 历史验证时，CNB 上运行的 OpenResty 占用了 80/443 端口，导致 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 跳过。每日重置后请重新检查端口和服务状态。
 
 ## 2. 环境与构建
 
-| 用途 | 主机 | 说明 |
-|---|---|---|
-| 开发 | 本地 Windows | `E:\code\multi-platform\wushang\agent` |
-| **首选编译/测试** | `ssh cnb-e7d-…@cnb.space`（Debian 13，20 核 40G） | 源码同步到 `/root/ws-src`，构建目录 `/root/ws-src/build/linux`（Ninja）；已安装全部构建依赖，可直接实机运行冒烟测试 |
-| 兼容验证 | `ssh hs`（Ubuntu 24.04，2 核 2G） | 源码同步到 `/root/ws-src`，同样可构建（旧记录保留） |
+### 获取当天的测试机
 
-cnb 编译机已安装（2026-12-18）：
+Linux 编译和测试使用 [runner_action/wushang-agent](https://cnb.cool/runner_action/wushang-agent) 的 CNB 云开发机。**测试机每日重置**，每次开始测试或连接失效时重新获取 SSH 入口。重置后需要重新检查依赖、同步源码和构建前端，需保留的日志及产物请提前取回本地。
+
+在本地 Windows PowerShell 运行 `& 'E:\code\Go\wmymachine\cnbws.exe'` 会返回一个运行中工作区的 SSH 命令。多个仓库同时开机时可能选中其他项目，建议按仓库筛选。以下命令用 `-raw` 只取连接目标，后续 SSH 和 SCP 共用 `$target`。
+
+```powershell
+$repo = 'runner_action/wushang-agent'
+$cnbws = 'E:\code\Go\wmymachine\cnbws.exe'
+$target = & $cnbws -repo $repo -raw
+if ($LASTEXITCODE -ne 0 -or $target -notmatch '^cnb-[a-zA-Z0-9._-]+@cnb\.space$') { throw '当前仓库没有可用的 SSH 入口，请按下文查询或启动工作区' }
+ssh $target 'uname -sm && nproc && cat /etc/os-release'
+```
+
+已有可用工作区时直接跳到「同步与测试」。工具只查询已运行的工作区，未开机时按下节操作。
+
+### 用 CNB API 查询和手动开机
+
+按 [CNB OpenAPI](https://api.cnb.cool/swagger.json) 的 Workspace 接口，先查询 `main` 分支运行中的工作区。示例优先读取当前进程的 `CNB_TOKEN`，否则使用 Git 凭证管理器保存的 CNB 凭证。不要输出或提交令牌。
+
+```powershell
+$repo = 'runner_action/wushang-agent'
+$api = 'https://api.cnb.cool'
+$token = $env:CNB_TOKEN
+if (!$token) {
+    $cred = "protocol=https`nhost=cnb.cool`n`n" | git credential fill
+    $token = ($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
+}
+if (!$token) { throw '缺少 CNB 凭证' }
+$headers = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.cnb.api+json' }
+$listUri = "$api/workspace/list?slug=$repo&branch=main&status=running"
+$running = Invoke-RestMethod -Uri $listUri -Headers $headers -ErrorAction Stop
+$running.list | Select-Object slug, branch, status, sn
+```
+
+确认查询成功且没有运行中的工作区，再手动执行以下命令开机。启动后如 SSH 尚未就绪，稍后重新查询，避免重复提交启动请求。
+
+```powershell
+if ($running.total -eq 0) {
+    $start = Invoke-RestMethod -Method Post -Uri "$api/$repo/-/workspace/start" -Headers $headers `
+        -ContentType 'application/json' -Body '{"branch":"main"}' -ErrorAction Stop
+    $start | Select-Object sn, message
+}
+```
+
+再次查询并按工作区编号获取 SSH 入口。若列表有多个实例，可将 `-sn` 的值换成选定的编号。
+
+```powershell
+$running = Invoke-RestMethod -Uri $listUri -Headers $headers -ErrorAction Stop
+$ws = $running.list | Where-Object { $_.slug -eq $repo -and $_.branch -eq 'main' } | Select-Object -First 1
+if (!$ws) { throw '工作区尚未就绪，请稍后重新查询' }
+$cnbws = 'E:\code\Go\wmymachine\cnbws.exe'
+$target = & $cnbws -repo $repo -sn $ws.sn -raw
+if ($LASTEXITCODE -ne 0 -or !$target) { throw 'SSH 尚未就绪，请稍后重试' }
+ssh $target 'uname -sm && nproc'
+```
+
+| 操作 | API | 令牌权限 |
+|---|---|---|
+| 查询工作区 | `GET /workspace/list` | `account-engage:r` |
+| 启动工作区 | `POST /{repo}/-/workspace/start` | `repo-cnb-trigger:rw` |
+| 查询 SSH 详情 | `GET /{repo}/-/workspace/detail/{sn}` | `repo-cnb-detail:r` |
+
+列表查询成功但详情返回 `403 Token scope not match` 时，检查详情权限。也可使用已配置相应凭证的 `cnbws.exe` 按编号查询。若设置了 `CNB_TOKEN`，工具会优先使用该令牌。
+
+### 同步与测试
+
+用 `ssh $target` 登录检查工具链。若 Debian 测试机缺少构建依赖，可在远端以 root 执行以下命令。
+
 ```bash
-apt-get install -y build-essential cmake ninja-build pkg-config protobuf-compiler \
+apt-get update && apt-get install -y build-essential cmake ninja-build pkg-config protobuf-compiler \
   libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
   libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
   libargon2-dev libidn2-dev zip unzip tar curl wget ca-certificates git sqlite3 openssl
 ```
-同步/构建（本地 Windows，先打包再 scp，避免管道 tar 在 Windows 下失败）：
-```powershell
-$t="$env:TEMP\ws-src.tgz"
-tar -czf $t --exclude=./.git --exclude=./build --exclude=./build-* --exclude=./dist `
-  --exclude=./vcpkg_installed --exclude=./nezha-agent-linux --exclude=./panel-web/node_modules `
-  --exclude=./宝塔面板页面 --exclude=./.signature -C E:\code\multi-platform\wushang\agent .
-scp $t cnb-…:/tmp/ws-src.tgz
-ssh cnb-… 'tar -xzf /tmp/ws-src.tgz -C /root/ws-src && cd /root/ws-src && cmake --build build/linux -j20'
-```
-首次配置：`cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`。测试二进制 `./build/linux/unit`（直接运行，ctest 也通过），冒烟 `bash tests/panel_smoke.sh ./build/linux/wushang-agent`（默认 18999 端口，独立临时 data-dir）。
 
-**2026-12-18 更新：`hs` 已被重置**（主机名 `huoshangz`，SSH 主机指纹已变更，本地 `known_hosts` 中该主机旧记录已替换）。
-重置后需要重新安装构建依赖（已执行）：
-
-```bash
-apt-get install -y build-essential cmake ninja-build pkg-config protobuf-compiler \
-  libprotobuf-dev libwebsockets-dev libtomlplusplus-dev libcurl4-openssl-dev \
-  libssl-dev libsqlite3-dev libcap-dev libsystemd-dev libgtest-dev zlib1g-dev \
-  libargon2-dev zip unzip tar curl wget ca-certificates git sqlite3
-```
-
-重置后 8888 端口已无用户实例，测试仍统一使用独立 `--data-dir` 与端口 18999/18998。
-
-
-同步与构建命令（在本地 Windows 执行）：
+返回本地 PowerShell，构建面板前端并同步当前提交的源码。首次使用时先在 `panel-web` 目录运行 `npm.cmd ci`。此示例打包 Git 的 `HEAD` 和本地 `panel-web/dist`，未提交的后端修改不会进入测试包。
 
 ```powershell
-tar -cf - --exclude=.git --exclude=./build --exclude=./dist --exclude=./vcpkg_installed `
-  --exclude=./nezha-agent-linux --exclude=./宝塔面板页面 -C E:\code\multi-platform\wushang\agent . `
-  | ssh hs "mkdir -p /root/ws-src && tar -xf - -C /root/ws-src"
+Set-Location 'E:\code\multi-platform\wushang\agent'
+npm.cmd --prefix panel-web run build
+if ($LASTEXITCODE -ne 0) { throw '前端构建失败' }
+$t = Join-Path $env:TEMP 'wushang-agent-test.tar'
+git archive --format=tar --output=$t HEAD CMakeLists.txt cmake include protocol src tests third_party packaging README.md LICENSE NOTICE
+if ($LASTEXITCODE -ne 0) { throw '源码打包失败' }
+tar.exe -rf $t panel-web/dist
+if ($LASTEXITCODE -ne 0) { throw '前端产物打包失败' }
+scp -q $t "${target}:/tmp/wushang-agent-test.tar"
+if ($LASTEXITCODE -ne 0) { throw '上传失败' }
+ssh $target 'mkdir -p /root/ws-src && tar -xf /tmp/wushang-agent-test.tar -C /root/ws-src && cd /root/ws-src && cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build build/linux --parallel $(nproc) && ctest --test-dir build/linux --output-on-failure'
 ```
 
-```bash
-ssh hs
-cd /root/ws-src
-cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build/linux -j"$(nproc)"
-ctest --test-dir build/linux --output-on-failure
+需要单独执行单元测试或面板冒烟测试时，在本地 PowerShell 运行以下命令。冒烟测试默认使用 18999 端口和独立的临时数据目录。
+
+```powershell
+ssh $target 'cd /root/ws-src && ./build/linux/unit'
+ssh $target 'cd /root/ws-src && bash tests/panel_smoke.sh ./build/linux/wushang-agent'
 ```
 
 ## 3. 已验证
+
+2026-12-19 按第 2 节查询并复用 `runner_action/wushang-agent` 的 `main` 工作区。Linux Release 构建通过，测试代码对应 `a613ef6`。99 项单元测试中 97 项通过，跳过 `Access.OfflinePinnedDatabases` 和 `Access.LiveLookup`。8 项 DNS 自动化测试全部通过，含建站时预览公网 IP 和保护已有解析记录。面板冒烟测试通过 116 项，失败 0 项。本次未调用开机接口，也未向真实 DNS 服务商写入记录。
+
+下表及后续章节的 `hs` 和 CNB 环境信息仅记录当时的验证条件。当前测试机按第 2 节获取。
 
 | 项目 | 结果 | 验证方式 |
 |---|---|---|
@@ -118,7 +167,7 @@ ctest --test-dir build/linux --output-on-failure
 | 版本切换路径正确性 | 已修复 | 改为 `--prefix=<活动前缀>` + `make install DESTDIR=<staging>`，避免编译期路径指向已删除的 staging 目录；OpenResty rpath 同时包含活动与 staging 路径 |
 | systemd 不可用环境 | 已修复 | 以 `/run/systemd/system` 判断是否使用 systemctl；容器内直接以二进制启停，不写 unit、不误判激活失败 |
 
-冒烟测试使用独立 `--data-dir`（`/tmp/...`）与端口 18999；**hs 已重置，8888 端口当前没有用户实例，但测试仍不得占用默认端口。**
+冒烟测试使用独立 `--data-dir`（`/tmp/...`）与端口 18999，测试前检查端口占用，避开默认面板端口 8888。
 
 尚未验证：四家 DNS 真实凭据联调、真实 ACME 成功签发与续期闭环、已安装 Web 服务器下的真实站点部署、浏览器自动化。
 
@@ -327,7 +376,7 @@ ctest --test-dir build/linux --output-on-failure
 - 所有写配置的操作沿用 `applySite()` 的「写 → `nginx -t` → 失败回滚 → 重载」骨架，成功后调用 `recordSiteHistory()`。
 - 渲染必须区分能力：OpenResty 与 Nginx 的指令差异（`http2 on;` 与 `listen 443 ssl http2;`、Brotli、HTTP/3、stream 模块）要先检测再输出，否则 `nginx -t` 失败会回滚整次保存。
 - 建议以「设置 JSON + 渲染片段」增量落地：先后端与单测 / 冒烟，再改 `SitesView.vue`（现有抽屉页签：基本设置 / 配置文件 / 日志 / 统计 / SSL）。
-- 验证方式：cnb 已装 OpenResty，可直接 `POST /api/sites` 后用 `curl -H 'Host: <域名>'` 实机验证；新增接口先补 `tests/panel.cpp` 单测与 `tests/panel_smoke.sh` 用例（当前 107 项）。
+- 验证方式：先确认当天测试机已安装并启动 OpenResty，再 `POST /api/sites` 后用 `curl -H 'Host: <域名>'` 实机验证；新增接口先补 `tests/panel.cpp` 单测与 `tests/panel_smoke.sh` 用例（当前 107 项）。
 
 ## 3.12 P8 基线：已有 Node 项目能力与缺口（2026-12-18）
 
@@ -408,7 +457,7 @@ P7a（Web 服务器版本管理、运行状态、配置历史与恢复）与对�
 
 - P2 与 P7 新页面的浏览器端到端回归（计划 17.4）尚未执行。
 - 四家 DNS 真实凭据与授权测试域名未提供：真实域名自动发现、DNS-01、真实成功签发、主域名 / 泛域名同名 TXT 共存、续期闭环、真实服务商下的记录写入 / DDNS / 故障切换仍未实机验证。
-- P16 需在具备 systemd 的目标系统验收：cnb 是容器（`install.sh` 要求 `/run/systemd/system`），`hs`（Ubuntu 24.04）可用于安装 / 升级 / 卸载实测；Debian 12/13、Ubuntu 22.04/26.04 仍需环境。
+- P16 安装、升级和卸载验收需要运行 systemd 的目标系统。先检查当天测试机的 `/run/systemd/system`，容器未运行 systemd 时另选符合要求的环境。
 
 ### 后续阶段
 
@@ -455,13 +504,7 @@ P8 多语言项目 → P9 文件与终端增强 → P10 Docker / 软件商店 / 
 
 ### 8.2 编译与测试
 
-- 编译 / 测试机：`ssh cnb-e7d-1ka34bv8v-001.2ff74fd9-33ab-42f1-bcc9-719ada7dac8a-hau@cnb.space`（Debian 13 容器，20 核 40G，**systemd offline**）；源码 `/root/ws-src`，构建目录 `/root/ws-src/build/linux`。
-- 另一台测试机：`ssh hs`（Ubuntu 24.04，2 核 2G，曾被重置，SSH 主机指纹已变更）。
-- 首次配置：`cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`；构建：`cmake --build build/linux -j20`。
-- 单元测试：`./build/linux/unit`；冒烟：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（默认端口 18999，独立临时 data-dir）。
-- 前端：`cd panel-web; npm run build`（vue-tsc 严格模式 + vite）；`dist` 必须同步到 cnb 才会重新内嵌（构建输出 `Embedded N panel web assets`）。
-- 本地同步脚本（不进仓库）：agent 工作区 `sync.ps1`（打包源码 + 单独 scp `panel-web/dist`，支持 `-SkipBuild` / `-SkipDist`）；若该脚本丢失，按第 2 节的 tar + scp 命令重建。
-- cnb 现状：已装 OpenResty（1.31.9.1 活动 + 1.27.1.2 快照）、测试站点 `p7test` / `p7test2`，live 面板（`/var/lib/wushang/panel`，8888）**仍运行 P7b 第 1 步二进制，未替换为第 2 步构建**；OpenResty 站点目录 `/www/server/openresty/nginx/conf/wushang/sites/` 现存 `covered.conf`、`p7test.conf`、`p7test2.conf`，htpasswd 目录 `/www/server/openresty/nginx/conf/wushang/htpasswd/`；WAF 目录 `/www/server/openresty/nginx/conf/wushang/waf/`，日志 `/www/wwwlogs`；另有早期遗留进程 `probe-panel`（18997）、`asset-panel`（18998）勿误杀（停 live 面板用 `ps -C wushang-agent -o pid=,args=` 过滤，勿用 `pkill -f` 匹配命令行），P7b 第 2 步实机验证用端口 18996。因此 `PanelSsl.DeploymentMatchesOnlyFullyCoveredSites` 会跳过；需要干净环境可直接重置机器（用户已授权）。
+在 Windows PowerShell 运行 `& 'E:\code\Go\wmymachine\cnbws.exe' -repo runner_action/wushang-agent` 获取 SSH 命令。测试机每日重置，按第 2 节查询或开机、同步并构建。涉及网站或证书部署时，先确认当天机器上的 Web 服务器、站点、证书和端口状态。
 
 ### 8.3 Git 流程
 
