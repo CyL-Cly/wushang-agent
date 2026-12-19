@@ -84,6 +84,75 @@ message SSHReport { string revision=1; repeated SSHLogin rows=2; int64 scanned=3
 // update-check-v1: only a correlation ID. The Agent owns source, policy and installation.
 message UpdateCheck { string id=1; }
 message UpdateCheckResult { string id=1; string status=2; string latest=3; }
+// openwrt-dashboard-v1: read-only LAN inventory reported by OpenWrt routers.
+// Times are Unix seconds, rates are bytes per second, totals are bytes. A
+// metric the firmware cannot provide stays unset and is rendered as "—".
+message OpenWrtMount {
+  string mount = 1; string device = 2; string filesystem = 3;
+  uint64 total = 4; uint64 used = 5; uint64 free = 6;
+}
+message OpenWrtSystem {
+  string model = 1; string hostname = 2; string firmware = 3; string kernel = 4;
+  uint64 uptime = 5; double cpu = 6; repeated double cpu_cores = 7;
+  double load1 = 8; double load5 = 9; double load15 = 10;
+  optional double temperature = 11;
+  uint64 mem_total = 12; uint64 mem_used = 13; uint64 mem_free = 14; uint64 mem_cache = 15;
+  repeated OpenWrtMount mounts = 16;
+}
+// kind: wan | gateway | lan | port. peer carries the neighbour MAC of a port.
+message OpenWrtInterface {
+  string name = 1; string label = 2; string kind = 3;
+  bool up = 4; string mac = 5; repeated string ipv4 = 6; repeated string ipv6 = 7;
+  uint64 rx_rate = 8; uint64 tx_rate = 9; uint64 rx_total = 10; uint64 tx_total = 11;
+  string link = 12; string peer = 13;
+}
+message OpenWrtRadio {
+  string name = 1; string band = 2; string ssid = 3; string encryption = 4; bool up = 5;
+  int32 channel = 6; int32 width = 7; int32 tx_power = 8;
+  optional int32 noise = 9; optional double airtime = 10;
+  uint32 clients = 11; uint64 rx_rate = 12; uint64 tx_rate = 13; uint64 rx_total = 14; uint64 tx_total = 15;
+  string standard = 16;
+}
+// kind: wifi | wired. online_since is 0 while the device is offline.
+message OpenWrtClient {
+  string mac = 1; string name = 2; string ip = 3; repeated string ipv6 = 4;
+  string kind = 5; bool online = 6;
+  string radio = 7; string band = 8; string ssid = 9; string port = 10;
+  optional int32 signal = 11; optional int32 noise = 12; optional uint64 link_rate = 13;
+  // Unset when the firmware cannot account traffic per device.
+  optional uint64 rx_rate = 14; optional uint64 tx_rate = 15;
+  optional uint64 rx_total = 16; optional uint64 tx_total = 17;
+  int64 online_since = 18; int64 last_seen = 19; int64 first_seen = 20;
+  optional uint32 retries = 21; optional uint32 quality = 22; string connection = 23;
+}
+// One online/offline transition. seq is monotonic per boot and is the unit of
+// acknowledgement and de-duplication.
+message OpenWrtEvent {
+  uint64 seq = 1; int64 at = 2; string mac = 3; bool online = 4;
+  string kind = 5; string name = 6; string ip = 7;
+  string radio = 8; string band = 9; string ssid = 10; string port = 11;
+  optional int32 signal = 12;
+}
+message OpenWrtNetwork {
+  OpenWrtSystem system = 1;
+  repeated OpenWrtInterface interfaces = 2;
+  repeated OpenWrtRadio radios = 3;
+  repeated OpenWrtClient clients = 4;
+  uint64 rx_rate = 5; uint64 tx_rate = 6;
+  string gateway = 7; string wan_ip = 8; bool internet = 9; optional int32 latency = 10;
+  uint32 online_clients = 11; uint32 offline_clients = 12;
+}
+// coverage_from is when collection started, queue_from the oldest retained
+// event. Time outside [coverage_from, now] and before queue_from is unknown.
+message OpenWrtReport {
+  string boot = 1; uint64 seq = 2; int64 at = 3;
+  int64 coverage_from = 4; int64 queue_from = 5;
+  bool complete = 6; string error = 7;
+  OpenWrtNetwork network = 8;
+  repeated OpenWrtEvent events = 9;
+}
+message OpenWrtSettings { bool enabled = 1; }
+message OpenWrtAck { string boot = 1; uint64 seq = 2; }
 message Frame {
   oneof body {
     Hello hello=1; Welcome welcome=2; Host host=3; State state=4; Subscription subscription=5;
@@ -92,5 +161,6 @@ message Frame {
     AccessSettings access_settings=12; AccessReport access_report=13; AccessAck access_ack=14;
     SSHSettings ssh_settings=15; SSHReport ssh_report=16;
     UpdateCheck update_check=17; UpdateCheckResult update_check_result=18;
+    OpenWrtSettings openwrt_settings=19; OpenWrtReport openwrt_report=20; OpenWrtAck openwrt_ack=21;
   }
 }
