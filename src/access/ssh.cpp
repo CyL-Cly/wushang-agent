@@ -250,7 +250,9 @@ void scan(Scan &s) {
     string line;
     if (size > limit)
       std::getline(file, line);
-    while (!s.stop.stop_requested() && std::getline(file, line) && !file.eof())
+    // Don't test file.eof(): after reading a final line without a trailing
+// newline getline() sets eofbit and the old loop dropped that valid line.
+    while (!s.stop.stop_requested() && std::getline(file, line))
       s.add(syslog(line, s.now));
     return;
   }

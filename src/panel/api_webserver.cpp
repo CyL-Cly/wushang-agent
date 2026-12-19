@@ -129,8 +129,9 @@ bool restartService(const std::string &id, std::string &out) {
   }
   // No usable unit (yet): fall back to the binary itself.
   auto pid = util::trim(util::readSmall(pidFileOf(id), 32));
-  if (!pid.empty() && util::isDir("/proc/" + pid)) util::execArgs({binOf(id), "-s", "quit", "-c", confFileOf(id)}, 15);
-  for (int i = 0; i < 30 && util::isDir("/proc/" + pid); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  auto alive = [&] { return !pid.empty() && util::isDir("/proc/" + pid); };
+  if (alive()) util::execArgs({binOf(id), "-s", "quit", "-c", confFileOf(id)}, 15);
+  for (int i = 0; i < 30 && alive(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   auto r = util::execArgs({binOf(id), "-c", confFileOf(id)}, 20);
   out = r.out;
   return r.code == 0;
@@ -493,7 +494,12 @@ Response webConfigRestore(Request &req) {
     fail("配置测试失败，已恢复原配置：\n" + out);
   }
   std::string reloadOut;
-  restartService(id, reloadOut);
+  if (!restartService(id, reloadOut)) {
+    util::writeFileAtomic(confFileOf(id), previous, 0644);
+    std::string ignore;
+    restartService(id, ignore);
+    fail("配置重载失败，已恢复原配置：\n" + reloadOut);
+  }
   recordHistory("main", id, content, "restore");
   auditLog("webserver.config.restore", id, "ok", std::to_string(ts), &req);
   Json j = Json::object();
@@ -551,7 +557,13 @@ Response siteConfigRestore(Request &req) {
     fail("配置测试失败，已恢复原配置：\n" + out);
   }
   std::string reloadOut;
-  restartService(id, reloadOut);
+  if (!restartService(id, reloadOut)) {
+    if (had) util::writeFileAtomic(file, previous, 0644);
+    else ::unlink(file.c_str());
+    std::string ignore;
+    restartService(id, ignore);
+    fail("配置重载失败，已恢复原配置：\n" + reloadOut);
+  }
   recordHistory("site", name, content, "restore");
   auditLog("site.config.restore", name, "ok", std::to_string(ts), &req);
   Json j = Json::object();

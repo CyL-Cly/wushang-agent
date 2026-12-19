@@ -62,7 +62,7 @@ bool mkdirp(const std::string &path);
 std::string readSmall(const std::string &path, size_t maxBytes = 1 << 20);
 std::string realPath(const std::string &path);
 
-std::string urlDecode(const std::string &s);
+std::string urlDecode(const std::string &s, bool plusAsSpace = true);
 std::string urlEncode(const std::string &s);
 std::map<std::string, std::string> parseQuery(const std::string &q);
 std::string mimeType(const std::string &path);

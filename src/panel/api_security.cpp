@@ -149,6 +149,7 @@ Response fwRuleDelete(Request &req) {
   check(hasUfw(), "未安装 ufw");
   auto body = req.json();
   std::string num = body.at("num").isNumber() ? std::to_string(body.at("num").asInt()) : util::trim(body.at("num").str());
+  check(!num.empty(), "规则编号无效");
   for (char c : num)
     if (!isdigit((unsigned char)c)) fail("规则编号无效");
   auto r = run({"ufw", "--force", "delete", num}, {{"LC_ALL", "C"}}, 30);
@@ -241,9 +242,10 @@ Response sshGet(Request &req) {
 
 void setSshOption(std::string &content, const std::string &key, const std::string &value) {
   std::istringstream in(content);
-  std::ostringstream out;
+  std::vector<std::string> lines;
   std::string line;
   bool replaced = false;
+  size_t firstMatch = std::string::npos;
   auto lk = util::lower(key);
   while (std::getline(in, line)) {
     auto t = util::trim(line);
@@ -251,18 +253,30 @@ void setSshOption(std::string &content, const std::string &key, const std::strin
     if (!t.empty() && t[0] != '#') {
       std::istringstream ss(t);
       ss >> first;
+      if (first.size() >= 5 && util::lower(first.substr(0, 5)) == "match" && firstMatch == std::string::npos)
+        firstMatch = lines.size();
       if (util::lower(first) == lk) {
         if (!replaced) {
-          out << key << " " << value << "\n";
+          lines.push_back(key + " " + value);
           replaced = true;
         }
         continue;
       }
     }
-    out << line << "\n";
+    lines.push_back(line);
   }
-  if (!replaced) out << key << " " << value << "\n";
-  content = out.str();
+  if (!replaced) {
+    // Global options must stay before the first Match block: sshd treats
+    // everything after a Match line as conditional and rejects some options.
+    if (firstMatch != std::string::npos) lines.insert(lines.begin() + long(firstMatch), key + " " + value);
+    else lines.push_back(key + " " + value);
+  }
+  std::string out;
+  for (auto &l : lines) {
+    out += l;
+    out += '\n';
+  }
+  content = std::move(out);
 }
 
 Response sshSet(Request &req) {
@@ -507,6 +521,7 @@ Response fail2banAction(Request &req) {
   std::string jail = body.at("jail").str();
   std::string ip = util::trim(body.at("ip").str());
   std::string action = body.at("action").str();
+  check(action == "ban" || action == "unban", "操作需为 ban 或 unban");
   check(!jail.empty() && jail.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos,
         "无效的 jail");
   check(!ip.empty() && ip.find_first_not_of("0123456789abcdefABCDEF:./") == std::string::npos, "无效的 IP");

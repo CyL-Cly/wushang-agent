@@ -136,7 +136,10 @@ void handleTerminalWs(Conn &conn, const Request &req) {
   ::close(master);
   kill(pid, SIGHUP);
   ::kill(pid, SIGKILL);
-  waitpid(pid, nullptr, WNOHANG);
+  // Reap the child synchronously: with WNOHANG a freshly SIGKILLed child may
+  // not have exited yet and would stay behind as a zombie.
+  while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+  }
   auditLog("terminal.close", req.user, "ok", "ip=" + req.remote_ip, &req);
   wsSend(conn, "{\"t\":\"x\"}");
   wsSend(conn, "", 8);

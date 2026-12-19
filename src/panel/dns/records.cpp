@@ -208,8 +208,8 @@ bool validateRecord(const ZoneRef &zone, const Record &rec, std::string &err) {
   }
   if (type == "SRV") {
     auto parts = util::split(value, ' ');
-    bool priorityInValue = std::find(unsupportedFields(zone).begin(), unsupportedFields(zone).end(), "priority") !=
-                           unsupportedFields(zone).end();
+    auto fields = unsupportedFields(zone);
+    bool priorityInValue = std::find(fields.begin(), fields.end(), "priority") != fields.end();
     size_t want = priorityInValue ? 4 : 3;
     if (parts.size() != want) {
       err = priorityInValue ? "SRV 记录的值应写成“优先级 权重 端口 目标”"
@@ -264,13 +264,22 @@ bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &
     err = res.error;
     return false;
   }
-  db().insert("DELETE FROM dns_records WHERE zone_id=?", {zone.id});
-  for (auto &rec : records) {
-    rec.name = lowerStr(rec.name);
-    while (!rec.name.empty() && rec.name.back() == '.') rec.name.pop_back();
-    cacheRow(zone, rec);
+  // Replace the cached rows atomically so concurrent readers never observe a
+  // half-refreshed zone.
+  db().exec("BEGIN");
+  try {
+    db().insert("DELETE FROM dns_records WHERE zone_id=?", {zone.id});
+    for (auto &rec : records) {
+      rec.name = lowerStr(rec.name);
+      while (!rec.name.empty() && rec.name.back() == '.') rec.name.pop_back();
+      cacheRow(zone, rec);
+    }
+    db().insert("UPDATE dns_zones SET record_count=? WHERE id=?", {std::to_string(records.size()), zone.id});
+    db().exec("COMMIT");
+  } catch (...) {
+    db().exec("ROLLBACK");
+    throw;
   }
-  db().insert("UPDATE dns_zones SET record_count=? WHERE id=?", {std::to_string(records.size()), zone.id});
   out = records;
   return true;
 }

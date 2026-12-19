@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -18,6 +19,9 @@ namespace {
 std::string g_masterKeyPath = "/etc/wushang/master.key";
 std::string g_masterKey;
 bool g_masterKeyLoaded = false;
+// The HTTP server handles requests on several threads; guard the lazily
+// loaded master key (callers may already hold the lock, hence recursive).
+std::recursive_mutex g_masterMu;
 
 const size_t kNonceLen = 12;
 const size_t kTagLen = 16;
@@ -32,6 +36,7 @@ constexpr size_t kArgonHashLen = 32;
 std::string b64(const std::string &raw) { return util::base64(raw); }
 
 bool masterKey(std::string &out) {
+  std::lock_guard<std::recursive_mutex> lock(g_masterMu);
   if (g_masterKeyLoaded) {
     out = g_masterKey;
     return true;
@@ -129,7 +134,9 @@ bool seal(const std::string &plaintext, std::string &blob, const std::string &aa
         EVP_EncryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len,
                           reinterpret_cast<const unsigned char *>(plaintext.data()), int(plaintext.size())) != 1)
       break;
-    total = len;
+    // OpenSSL sets len to the AAD length in the AAD-only call above; when the
+    // plaintext is empty there is no second update to reset it.
+    total = plaintext.empty() ? 0 : len;
     if (EVP_EncryptFinal_ex(ctx, reinterpret_cast<unsigned char *>(out.data()) + total, &len) != 1) break;
     total += len;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, int(kTagLen),
@@ -173,7 +180,7 @@ bool unseal(const std::string &blob, std::string &plaintext, const std::string &
         EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len,
                           reinterpret_cast<const unsigned char *>(body.data()), int(bodyLen)) != 1)
       break;
-    total = len;
+    total = bodyLen > 0 ? len : 0;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, int(kTagLen),
                             reinterpret_cast<unsigned char *>(tag.data())) != 1)
       break;
@@ -191,6 +198,7 @@ bool unseal(const std::string &blob, std::string &plaintext, const std::string &
 // ------------------------- master key -------------------------
 
 void setMasterKeyPath(const std::string &path) {
+  std::lock_guard<std::recursive_mutex> lock(g_masterMu);
   g_masterKeyPath = path;
   g_masterKeyLoaded = false;
   g_masterKey.clear();
@@ -204,6 +212,7 @@ bool masterKeyReady() {
 }
 
 bool ensureMasterKey(std::string &err) {
+  std::lock_guard<std::recursive_mutex> lock(g_masterMu);
   std::string existing;
   if (masterKey(existing)) return true;
   std::string dir = g_masterKeyPath.substr(0, g_masterKeyPath.find_last_of('/'));
@@ -255,7 +264,7 @@ bool sealWith(const std::string &key, const std::string &plaintext, const std::s
         EVP_EncryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len,
                           reinterpret_cast<const unsigned char *>(plaintext.data()), int(plaintext.size())) != 1)
       break;
-    total = len;
+    total = plaintext.empty() ? 0 : len;
     if (EVP_EncryptFinal_ex(ctx, reinterpret_cast<unsigned char *>(out.data()) + total, &len) != 1) break;
     total += len;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, int(kTagLen),
@@ -296,7 +305,7 @@ bool unsealWith(const std::string &key, const std::string &blob, const std::stri
         EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char *>(out.data()), &len,
                           reinterpret_cast<const unsigned char *>(body.data()), int(bodyLen)) != 1)
       break;
-    total = len;
+    total = bodyLen > 0 ? len : 0;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, int(kTagLen),
                             reinterpret_cast<unsigned char *>(tag.data())) != 1)
       break;
@@ -339,6 +348,7 @@ bool exportRecoveryPackage(const std::string &passphrase, std::string &out, std:
 }
 
 bool importRecoveryPackage(const std::string &package, const std::string &passphrase, std::string &err) {
+  std::lock_guard<std::recursive_mutex> lock(g_masterMu);
   std::string salt, body;
   for (auto &line : util::splitLines(package)) {
     if (util::startsWith(line, "salt=")) salt = util::trim(line.substr(5));

@@ -153,6 +153,7 @@ Response filesRename(Request &req) {
   std::string name = util::trim(body.at("name").str());
   check(!name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos, "名称无效");
   std::string target = fs::path(path).parent_path().string() + "/" + name;
+  check(!util::exists(target), "目标已存在：" + name);
   int rc = ::rename(path.c_str(), target.c_str());
   if (rc != 0) fail(std::string("重命名失败：") + strerror(errno));
   Json data = Json::object();
@@ -234,7 +235,8 @@ Response filesTrashRestore(Request &req) {
     std::string dir = trashDir() + "/" + id;
     auto meta = Json::parseOr(util::readSmall(dir + "/.trash-meta.json"), Json::object());
     if (!meta.contains("orig")) continue;
-    std::string orig = meta.at("orig").str();
+    std::string orig = cleanPath(meta.at("orig").str());
+    check(orig != "/" && !util::exists(orig), "原位置已存在同名文件：" + orig);
     util::mkdirp(fs::path(orig).parent_path().string());
     std::string src = dir + "/" + util::sanitizeName(meta.at("name").str());
     std::error_code ec;
@@ -275,8 +277,10 @@ Response filesCopyMove(Request &req) {
   Json done = Json::array();
   for (auto &p : body.at("paths").arr()) {
     std::string src = cleanPath(p.str());
-    std::string dest = target + "/" + fs::path(src).filename().string();
+    if (src == "/") fail("不能复制或移动根目录");
+    std::string dest = (target == "/" ? std::string() : target) + "/" + fs::path(src).filename().string();
     if (dest == src) continue;
+    check(!util::startsWith(dest + "/", src + "/"), "不能将目录复制或移动到其自身内部");
     if (util::exists(dest)) fail("目标已存在同名文件：" + dest);
     if (move) {
       std::error_code ec;
@@ -445,6 +449,7 @@ bool validCronExpr(const std::string &expr, std::string &err) {
     err = "Cron 表达式需要 5 个字段（分 时 日 月 周）";
     return false;
   }
+  const int minv[5] = {0, 0, 1, 1, 0};
   const int maxv[5] = {59, 23, 31, 12, 7};
   for (int i = 0; i < 5; ++i) {
     const auto &f = fields[size_t(i)];
@@ -452,33 +457,42 @@ bool validCronExpr(const std::string &expr, std::string &err) {
       err = "Cron 表达式包含非法字符：" + f;
       return false;
     }
-    for (auto &part : util::split(f, '/')) {
-      (void)part;
-    }
-    for (char c : f) {
-      if (isdigit((unsigned char)c)) {
-        // handled by range scan below
-      }
-    }
-    std::string num;
-    for (size_t j = 0; j <= f.size(); ++j) {
-      char c = j < f.size() ? f[j] : ',';
-      if (isdigit((unsigned char)c)) num += c;
-      else {
-        if (!num.empty()) {
-          int v = 0;
-          try {
-            v = std::stoi(num);
-          } catch (...) {
-            v = 999999;
-          }
-          int lo = i == 4 ? 0 : i == 2 || i == 3 ? 1 : 0;
-          if (v < lo || v > maxv[i]) {
-            err = "Cron 字段超出范围：" + f;
-            return false;
-          }
+    auto parseNum = [&](const std::string &t, int &out) {
+      if (t.empty() || t.size() > 6 || t.find_first_not_of("0123456789") != std::string::npos) return false;
+      out = std::stoi(t);
+      return true;
+    };
+    for (const auto &item : util::split(f, ',')) {
+      auto slash = item.find('/');
+      std::string base = slash == std::string::npos ? item : item.substr(0, slash);
+      if (slash != std::string::npos) {
+        std::string stepText = item.substr(slash + 1);
+        if (stepText.empty() || stepText.find('/') != std::string::npos) {
+          err = "Cron 步长格式无效：" + f;
+          return false;
         }
-        num.clear();
+        int step = 0;
+        if (!parseNum(stepText, step) || step < 1 || step > maxv[i]) {
+          err = "Cron 步长超出范围：" + f;
+          return false;
+        }
+      }
+      if (base == "*") continue;
+      auto dash = base.find('-');
+      std::string loText = dash == std::string::npos ? base : base.substr(0, dash);
+      std::string hiText = dash == std::string::npos ? base : base.substr(dash + 1);
+      int lo = 0, hi = 0;
+      if (!parseNum(loText, lo) || !parseNum(hiText, hi)) {
+        err = "Cron 字段格式无效：" + f;
+        return false;
+      }
+      if (lo < minv[i] || lo > maxv[i] || hi < minv[i] || hi > maxv[i]) {
+        err = "Cron 字段超出范围：" + f;
+        return false;
+      }
+      if (dash != std::string::npos && lo > hi) {
+        err = "Cron 范围起点大于终点：" + f;
+        return false;
       }
     }
   }

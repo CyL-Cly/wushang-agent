@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -211,7 +212,25 @@ int runProcess(const std::vector<std::string> &argv, const ProcOptions &opts,
   if (!pending.empty() && onLine) onLine(pending);
   close(pfd[0]);
   int status = 0;
-  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  // A child can close stdout and keep running; don't block forever waiting for
+  // it - keep honouring the timeout until it exits.
+  while (true) {
+    pid_t w = waitpid(pid, &status, WNOHANG);
+    if (w == pid) break;
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      status = 0;
+      break;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+      if (timedOut) *timedOut = true;
+      kill(-pid, SIGKILL);
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
   return -1;
@@ -298,6 +317,7 @@ std::string base64Decode(const std::string &data) {
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' ||
         c == '=')
       clean += c;
+  if (clean.empty()) return {};
   while (clean.size() % 4) clean += '=';
   std::string out(clean.size() / 4 * 3 + 3, '\0');
   int n = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(out.data()),
@@ -306,14 +326,17 @@ std::string base64Decode(const std::string &data) {
   size_t pad = 0;
   if (clean.size() >= 1 && clean[clean.size() - 1] == '=') ++pad;
   if (clean.size() >= 2 && clean[clean.size() - 2] == '=') ++pad;
+  if (size_t(n) < pad) return {};
   out.resize(size_t(n) - pad);
   return out;
 }
 
 std::string pbkdf2(const std::string &password, const std::string &salt, int iterations, int len) {
   std::string out(size_t(len), '\0');
-  PKCS5_PBKDF2_HMAC(password.data(), int(password.size()), reinterpret_cast<const unsigned char *>(salt.data()),
-                    int(salt.size()), iterations, EVP_sha256(), len, reinterpret_cast<unsigned char *>(out.data()));
+  if (PKCS5_PBKDF2_HMAC(password.data(), int(password.size()), reinterpret_cast<const unsigned char *>(salt.data()),
+                        int(salt.size()), iterations, EVP_sha256(), len,
+                        reinterpret_cast<unsigned char *>(out.data())) != 1)
+    throw std::runtime_error("pbkdf2 failed");
   return out;
 }
 
@@ -381,6 +404,7 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
   size_t off = 0;
   while (off < content.size()) {
     ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       if (err) *err = std::strerror(errno);
       ::close(fd);
@@ -396,6 +420,14 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
     if (err) *err = std::strerror(errno);
     ::unlink(tmp.c_str());
     return false;
+  }
+  // Persist the directory entry so the rename survives a power loss.
+  auto slash = path.find_last_of('/');
+  std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dfd >= 0) {
+    ::fsync(dfd);
+    ::close(dfd);
   }
   return true;
 }
@@ -424,7 +456,7 @@ std::string realPath(const std::string &path) {
   return ec ? path : p.string();
 }
 
-std::string urlDecode(const std::string &s) {
+std::string urlDecode(const std::string &s, bool plusAsSpace) {
   std::string out;
   for (size_t i = 0; i < s.size(); ++i) {
     if (s[i] == '%' && i + 2 < s.size()) {
@@ -441,7 +473,7 @@ std::string urlDecode(const std::string &s) {
         continue;
       }
     }
-    if (s[i] == '+') out.push_back(' ');
+    if (s[i] == '+' && plusAsSpace) out.push_back(' ');
     else out.push_back(s[i]);
   }
   return out;

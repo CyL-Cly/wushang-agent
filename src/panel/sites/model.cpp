@@ -28,7 +28,9 @@ std::string normalizeDomain(const std::string &in) {
     if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '*' || c == '_')) fail("域名格式无效：" + in);
   if (host.find("..") != std::string::npos) fail("域名格式无效：" + in);
   auto star = host.find('*');
-  if (star != std::string::npos && !(star == 0 && host.size() > 2 && host[1] == '.')) fail("通配符只能出现在开头：*." + in);
+  if (star != std::string::npos &&
+      !(star == 0 && host.size() > 2 && host[1] == '.' && host.find('*', star + 1) == std::string::npos))
+    fail("通配符只能出现在开头：*." + in);
   return port.empty() ? host : host + ":" + port;
 }
 

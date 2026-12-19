@@ -3,6 +3,7 @@
 #include "store.hpp"
 #include "util.hpp"
 #include <cctype>
+#include <cstring>
 
 namespace panel {
 
@@ -35,7 +36,14 @@ std::string maskAssignments(const std::string &in) {
       out += "******";
       size_t v = j + 1;
       while (v < in.size() && (in[v] == ' ' || in[v] == '\t')) ++v;
-      while (v < in.size() && !isspace((unsigned char)in[v]) && in[v] != ',' && in[v] != ';' && in[v] != '"') ++v;
+      if (v < in.size() && (in[v] == '"' || in[v] == '\'')) {
+        // Quoted value: mask through the closing quote instead of stopping at it.
+        char q = in[v++];
+        while (v < in.size() && in[v] != q) ++v;
+        if (v < in.size()) ++v;
+      } else {
+        while (v < in.size() && in[v] != '\n' && in[v] != '\r' && in[v] != ',' && in[v] != ';' && in[v] != '&') ++v;
+      }
       i = v;
       continue;
     }
@@ -58,7 +66,9 @@ std::string maskPemBlocks(const std::string &in) {
     if (b == std::string::npos) break;
     size_t e = in.find(endMarker, b);
     if (e == std::string::npos) break;
-    size_t lineEnd = in.find('\n', e);
+    // Skip the base64 body as well: find the closing "-----" of the END line.
+    size_t close = in.find("-----", e + std::strlen(endMarker.c_str()));
+    size_t lineEnd = in.find('\n', close == std::string::npos ? e : close);
     if (lineEnd == std::string::npos) lineEnd = in.size();
     out += in.substr(pos, b - pos);
     out += "[private key redacted]";

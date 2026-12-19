@@ -319,9 +319,20 @@ Response sitesConfigSet(Request &req) {
     s.customConfig = 1;
     s.customConf = content;
   }
+  int oldCustom = s.customConfig;
+  std::string oldConf = s.customConf;
   db().insert("UPDATE sites SET custom_config=?,custom_conf=? WHERE id=?",
               {std::to_string(s.customConfig), s.customConf, std::to_string(s.id)});
-  applySite(s, ws);
+  try {
+    applySite(s, ws);
+  } catch (...) {
+    // applySite rolled the configuration file back; keep the database in sync.
+    s.customConfig = oldCustom;
+    s.customConf = oldConf;
+    db().insert("UPDATE sites SET custom_config=?,custom_conf=? WHERE id=?",
+                {std::to_string(oldCustom), oldConf, std::to_string(s.id)});
+    throw;
+  }
   recordSiteHistory(ws, s, "save", req.user);
   Json j = Json::object();
   j["saved"] = true;
@@ -530,9 +541,9 @@ Response sitesStats(Request &req) {
       auto qm = uri.find('?');
       if (qm != std::string::npos) uri = uri.substr(0, qm);
       paths[uri]++;
-      // "18/Dec/2026:01:23:45 +0800" -> "12-18 01:00"
+      // "18/Dec/2026:01:23:45 +0800" -> "Dec 18 01:00"
       if (tm.size() >= 17) {
-        std::string key = tm.substr(3, 3) + " " + tm.substr(7, 2) + " " + tm.substr(12, 2) + ":00";
+        std::string key = tm.substr(3, 3) + " " + tm.substr(0, 2) + " " + tm.substr(12, 2) + ":00";
         hours[key]++;
       }
       auto lq = line.rfind('"');
@@ -650,16 +661,37 @@ Response sitesSslSet(Request &req) {
     std::string cert = body.at("cert").str(), key = body.at("key").str();
     check(cert.find("BEGIN CERTIFICATE") != std::string::npos, "证书内容无效（需要 PEM 格式）");
     check(key.find("PRIVATE KEY") != std::string::npos, "私钥内容无效（需要 PEM 格式）");
-    check(util::writeFileAtomic(certPath(s.name), cert, 0644), "无法写入证书");
-    check(util::writeFileAtomic(keyPath(s.name), key, 0600), "无法写入私钥");
-    auto c = util::execArgs({"openssl", "x509", "-in", certPath(s.name), "-noout"}, 10);
-    if (c.code != 0) fail("证书解析失败：" + c.out);
-    auto k = util::execArgs({"openssl", "pkey", "-in", keyPath(s.name), "-noout"}, 10);
-    if (k.code != 0) fail("私钥解析失败：" + k.out);
-    auto m1 = util::execArgs({"openssl", "x509", "-in", certPath(s.name), "-noout", "-pubkey"}, 10);
-    auto m2 = util::execArgs({"openssl", "pkey", "-in", keyPath(s.name), "-pubout"}, 10);
-    if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out))
-      fail("证书与私钥不匹配");
+    // Validate the uploaded pair on staging files first so an invalid upload
+    // never clobbers the certificate the site is currently serving.
+    std::string stageCert = certPath(s.name) + ".upload." + util::randomHex(4);
+    std::string stageKey = keyPath(s.name) + ".upload." + util::randomHex(4);
+    auto cleanupStage = [&] {
+      ::unlink(stageCert.c_str());
+      ::unlink(stageKey.c_str());
+    };
+    if (!util::writeFileAtomic(stageCert, cert, 0644) || !util::writeFileAtomic(stageKey, key, 0600)) {
+      cleanupStage();
+      fail("无法写入证书");
+    }
+    auto c = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout"}, 10);
+    auto k = util::execArgs({"openssl", "pkey", "-in", stageKey, "-noout"}, 10);
+    auto m1 = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout", "-pubkey"}, 10);
+    auto m2 = util::execArgs({"openssl", "pkey", "-in", stageKey, "-pubout"}, 10);
+    std::string bad;
+    if (c.code != 0) bad = "证书解析失败：" + c.out;
+    else if (k.code != 0) bad = "私钥解析失败：" + k.out;
+    else if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out)) bad = "证书与私钥不匹配";
+    if (!bad.empty()) {
+      cleanupStage();
+      fail(bad);
+    }
+    bool moved = ::rename(stageCert.c_str(), certPath(s.name).c_str()) == 0;
+    bool movedKey = moved && ::rename(stageKey.c_str(), keyPath(s.name).c_str()) == 0;
+    if (!moved || !movedKey) {
+      cleanupStage();
+      fail("无法写入证书");
+    }
+    ::chmod(keyPath(s.name).c_str(), 0600);
     s.ssl = 1;
     s.sslMode = "custom";
   } else if (mode == "letsencrypt") {
@@ -723,20 +755,44 @@ bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, 
     }
     std::string dir = certsDir() + "/" + s.name;
     util::mkdirp(dir);
-    if (!util::writeFileAtomic(certPath(s.name), cert, 0644) || !util::writeFileAtomic(keyPath(s.name), key, 0600)) {
+    // Validate the pair on staging files before touching the live certificate.
+    std::string stageCert = certPath(s.name) + ".stage." + util::randomHex(4);
+    std::string stageKey = keyPath(s.name) + ".stage." + util::randomHex(4);
+    auto cleanupStage = [&] {
+      ::unlink(stageCert.c_str());
+      ::unlink(stageKey.c_str());
+    };
+    if (!util::writeFileAtomic(stageCert, cert, 0644) || !util::writeFileAtomic(stageKey, key, 0600)) {
+      cleanupStage();
       err = "写入站点证书失败";
       return false;
     }
-    auto c = util::execArgs({"openssl", "x509", "-in", certPath(s.name), "-noout"}, 10);
+    auto c = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout"}, 10);
+    auto k = util::execArgs({"openssl", "pkey", "-in", stageKey, "-noout"}, 10);
+    auto m1 = util::execArgs({"openssl", "x509", "-in", stageCert, "-noout", "-pubkey"}, 10);
+    auto m2 = util::execArgs({"openssl", "pkey", "-in", stageKey, "-pubout"}, 10);
     if (c.code != 0) {
+      cleanupStage();
       err = "证书解析失败：" + c.out;
       return false;
     }
-    auto k = util::execArgs({"openssl", "pkey", "-in", keyPath(s.name), "-noout"}, 10);
     if (k.code != 0) {
+      cleanupStage();
       err = "私钥解析失败：" + k.out;
       return false;
     }
+    if (m1.code == 0 && m2.code == 0 && util::trim(m1.out) != util::trim(m2.out)) {
+      cleanupStage();
+      err = "证书与私钥不匹配";
+      return false;
+    }
+    if (::rename(stageCert.c_str(), certPath(s.name).c_str()) != 0 ||
+        ::rename(stageKey.c_str(), keyPath(s.name).c_str()) != 0) {
+      cleanupStage();
+      err = "写入站点证书失败";
+      return false;
+    }
+    ::chmod(keyPath(s.name).c_str(), 0600);
     s.ssl = 1;
     s.sslMode = "dns";
     db().insert("UPDATE sites SET ssl=1,ssl_mode='dns' WHERE id=?", {siteId});

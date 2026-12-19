@@ -470,8 +470,20 @@ Response nodeSetDefault(Request &req) {
   check(util::exists(base + "/bin/node"), "该 Node.js 版本未安装", 404);
   for (auto &bin : {"node", "npm", "npx"}) {
     std::string target = base + "/bin/" + bin;
+    std::string link = std::string("/usr/local/bin/") + bin;
+    if (!util::exists(target)) continue;
+    // create_symlink fails when the link already exists; build the new link
+    // under a temporary name and rename it over the old one atomically.
+    std::string tmp = link + ".wushang-new";
     std::error_code ec;
-    if (util::exists(target)) fs::create_symlink(target, std::string("/usr/local/bin/") + bin, ec);
+    fs::remove(tmp, ec);
+    fs::create_symlink(target, tmp, ec);
+    if (ec) fail("创建软链接失败：" + ec.message());
+    fs::rename(tmp, link, ec);
+    if (ec) {
+      fs::remove(tmp, ec);
+      fail("更新软链接失败：" + ec.message());
+    }
   }
   auto r = util::execArgs({"node", "-v"}, 5);
   Json j = Json::object();
@@ -583,8 +595,10 @@ Response nodeProjectsAction(Request &req) {
     std::string env = body.contains("env") ? body.at("env").str() : rows[0].get("env");
     int port = body.contains("port") ? int(body.at("port").asInt(0)) : int(rows[0].getInt("port"));
     std::string remark = body.contains("remark") ? body.at("remark").str() : rows[0].get("remark");
+    check(!path.empty() && path[0] == '/', "项目目录必须是绝对路径");
     check(util::isDir(path), "项目目录不存在");
     check(!command.empty(), "请填写启动命令");
+    if (!nodeVersion.empty()) validateVersion(nodeVersion);
     db().insert("UPDATE node_projects SET path=?,command=?,env=?,node_version=?,port=?,remark=? WHERE id=?",
                 {path, command, env, nodeVersion, std::to_string(port), remark, std::to_string(id)});
     writeNodeUnit(rows[0].get("name"), path, command, nodeVersion, env, port);

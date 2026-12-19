@@ -69,11 +69,13 @@ Response deleteUser(Request &req) {
   } catch (...) {
     fail("无效的用户");
   }
-  auto rows = db().query("SELECT name FROM users WHERE id=?", {std::to_string(id)});
+  auto rows = db().query("SELECT name,role FROM users WHERE id=?", {std::to_string(id)});
   if (rows.empty()) fail("用户不存在", 404);
   if (rows[0].get("name") == req.user) fail("不能删除当前登录的账号");
-  auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin'");
-  if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
+  if (rows[0].get("role") == "admin") {
+    auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin'");
+    if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
+  }
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   db().insert("DELETE FROM users WHERE id=?", {std::to_string(id)});
   auditLog("user.delete", rows[0].get("name"), "ok", "", &req);
@@ -94,6 +96,10 @@ Response updateUser(Request &req) {
   }
   if (body.contains("role")) {
     std::string role = body.at("role").str("admin") == "readonly" ? "readonly" : "admin";
+    if (rows[0].get("role") == "admin" && role != "admin") {
+      auto admins = db().query("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND disabled=0");
+      if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
+    }
     db().insert("UPDATE users SET role=? WHERE id=?", {role, id});
     auditLog("user.update", rows[0].get("name"), "ok", "role=" + role, &req);
   }
@@ -290,7 +296,6 @@ Response backupList(Request &req) {
     Json j = Json::object();
     j["name"] = name;
     j["size"] = int64_t(e.file_size());
-    j["mtime"] = int64_t(fs::last_write_time(e.path(), ec).time_since_epoch().count());
     j["mtime"] = 0;
     struct stat bst{};
     if (::stat(e.path().c_str(), &bst) == 0) j["mtime"] = int64_t(bst.st_mtime);
@@ -387,8 +392,8 @@ Response logsList(Request &req) {
         f["path"] = e.path().string();
         f["name"] = name;
         f["size"] = int64_t(e.file_size());
-        auto ft = fs::last_write_time(e.path(), ec);
-        f["mtime"] = int64_t(std::chrono::duration_cast<std::chrono::seconds>(ft.time_since_epoch()).count());
+        struct stat fst{};
+        f["mtime"] = ::stat(e.path().c_str(), &fst) == 0 ? int64_t(fst.st_mtime) : 0;
         files.push(f);
       }
     }
@@ -413,6 +418,9 @@ std::vector<std::string> tailLines(const std::string &path, size_t want, size_t 
   in.read(content.data(), std::streamsize(content.size()));
   content.resize(size_t(in.gcount()));
   lines = util::splitLines(content);
+  // splitLines appends an empty trailing element for content ending in '\n';
+  // that is a separator, not a real log line.
+  if (!lines.empty() && lines.back().empty()) lines.pop_back();
   if (lines.size() > want) lines.erase(lines.begin(), lines.end() - want);
   return lines;
 }
@@ -456,7 +464,7 @@ Response logsClear(Request &req) {
 Response logsDmesg(Request &req) {
   auto r = util::execArgs({"dmesg"}, 10);
   Json arr = Json::array();
-  auto lines = util::splitLines(r.out);
+  auto lines = util::splitLines(util::trim(r.out));
   size_t start = lines.size() > 300 ? lines.size() - 300 : 0;
   for (size_t i = start; i < lines.size(); ++i) arr.push(lines[i]);
   Json data = Json::object();
@@ -567,6 +575,20 @@ bool sendMail(const std::string &to, const std::string &subject, const std::stri
     err = "请先配置 SMTP 服务器与账号";
     return false;
   }
+  // Addresses are placed in the SMTP envelope and headers verbatim; CR/LF would
+  // let a caller inject extra header or command lines into the session.
+  auto cleanAddress = [](const std::string &v) {
+    return !v.empty() && v.find_first_of("\r\n<>") == std::string::npos && v.size() <= 320;
+  };
+  if (!cleanAddress(to) || !cleanAddress(from)) {
+    err = "邮件地址格式无效";
+    return false;
+  }
+  if (smtp.find_first_of(" \t\r\n/?#@") != std::string::npos ||
+      port.empty() || port.find_first_not_of("0123456789") != std::string::npos) {
+    err = "SMTP 服务器或端口无效";
+    return false;
+  }
   std::string url = ((tls == "ssl" || tls == "1") ? "smtps://" : "smtp://") + smtp + ":" + port;
   MailCurl m;
   m.payload = "From: " + from + "\r\nTo: " + to + "\r\nSubject: =?UTF-8?B?" + util::base64(subject) +
@@ -589,6 +611,7 @@ bool sendMail(const std::string &to, const std::string &subject, const std::stri
   curl_easy_setopt(curl, CURLOPT_READFUNCTION, &MailCurl::read);
   curl_easy_setopt(curl, CURLOPT_READDATA, &m);
   curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)m.payload.size());
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
   if (tls == "starttls" || tls == "none") {

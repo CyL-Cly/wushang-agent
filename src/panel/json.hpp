@@ -224,6 +224,7 @@ private:
   struct Parser {
     const std::string &s;
     size_t p = 0;
+    size_t depth = 0;
     void ws() {
       while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
     }
@@ -282,7 +283,10 @@ private:
             if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
               p += 2;
               unsigned lo = hex4();
+              if (lo < 0xDC00 || lo > 0xDFFF) fail(); // unpaired high surrogate
               cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+              fail(); // lone surrogate cannot be encoded as UTF-8
             }
             utf8(out, cp);
             break;
@@ -298,6 +302,11 @@ private:
     Json value() {
       ws();
       if (p >= s.size()) fail();
+      if (++depth > 128) fail(); // bound recursion so hostile input cannot smash the stack
+      struct DepthGuard {
+        size_t &d;
+        ~DepthGuard() { --d; }
+      } guard{depth};
       char c = s[p];
       if (c == '{') {
         ++p;
