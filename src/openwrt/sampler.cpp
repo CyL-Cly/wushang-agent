@@ -1,6 +1,12 @@
 #include "openwrt.hpp"
 #include "wol.hpp"
 
+namespace agent::openwrt {
+bool linkIsUp(const string &operstate, bool pointToPoint, bool adminUp, bool carrier) {
+  return operstate == "up" || (operstate == "unknown" && pointToPoint && adminUp && carrier);
+}
+} // namespace agent::openwrt
+
 #ifdef OPENWRT
 extern "C" {
 #include <libubus.h>
@@ -63,7 +69,14 @@ template <class F> void forEachEntry(const string &dir, F &&fn) {
   }
   closedir(handle);
 }
-bool isUp(const string &name) { return readFile("/sys/class/net/" + name + "/operstate") == "up"; }
+bool isUp(const string &name) {
+  const auto base = "/sys/class/net/" + name + "/";
+  const auto state = readFile(base + "operstate");
+  // sysfs flags are hexadecimal. Only consult them for ambiguous link states.
+  const auto flags = state == "unknown" ? std::strtoul(readFile(base + "flags").c_str(), nullptr, 0) : 0UL;
+  return linkIsUp(state, flags & IFF_POINTOPOINT, flags & IFF_UP,
+                  state == "unknown" && readFile(base + "carrier") == "1");
+}
 bool exists(const string &path) { return access(path.c_str(), F_OK) == 0; }
 
 // Every sample is serialized, so the rate baselines need no extra locking.
@@ -797,6 +810,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
   }
 
   // Path nodes: WAN, gateway, LAN bridge and every wired port.
+  const bool routeUp = !route.device.empty() && isUp(route.device);
   uint64_t totalRx = 0, totalTx = 0;
   forEachEntry("/sys/class/net", [&](const string &name) {
     if (name == "lo" || wireless.contains(name))
@@ -811,7 +825,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
       return;
     auto *node = net.add_interfaces();
     node->set_name(name);
-    node->set_up(isUp(name));
+    node->set_up(name == route.device ? routeUp : isUp(name));
     node->set_mac(normalizeMac(readFile(base + "address")));
     auto found = addresses.find(name);
     if (found != addresses.end()) {
@@ -849,7 +863,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
     gateway->set_kind("gateway");
     gateway->set_name(route.gateway);
     gateway->set_label("网关");
-    gateway->set_up(!route.device.empty() && isUp(route.device));
+    gateway->set_up(routeUp);
     for (const auto &entry : neighbours)
       if (entry.ip == route.gateway) {
         gateway->set_peer(entry.mac);
@@ -858,7 +872,7 @@ bool sample(OpenWrtNetwork &net, string &error) {
       }
   }
   net.set_gateway(route.gateway);
-  net.set_internet(!route.device.empty() && isUp(route.device) && !net.wan_ip().empty());
+  net.set_internet(routeUp && !net.wan_ip().empty());
   return true;
 }
 } // namespace agent::openwrt

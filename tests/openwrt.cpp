@@ -19,6 +19,17 @@ OpenWrtNetwork round(std::initializer_list<std::tuple<string, bool, string, stri
 }
 } // namespace
 
+TEST(OpenWrt, PointToPointLinkWithUnknownOperstateNeedsAdminUpAndCarrier) {
+  EXPECT_TRUE(linkIsUp("up", false, false, false));
+  EXPECT_TRUE(linkIsUp("unknown", true, true, true));
+  EXPECT_FALSE(linkIsUp("unknown", true, true, false));
+  EXPECT_FALSE(linkIsUp("unknown", true, false, true));
+  EXPECT_FALSE(linkIsUp("unknown", false, true, true));
+  EXPECT_FALSE(linkIsUp("down", true, true, true));
+  EXPECT_FALSE(linkIsUp("lowerlayerdown", true, true, true));
+  EXPECT_FALSE(linkIsUp("", true, true, true));
+}
+
 TEST(OpenWrt, NormalizesMacSpellings) {
   EXPECT_EQ(normalizeMac("AA-BB-CC-DD-EE-FF"), "aa:bb:cc:dd:ee:ff");
   EXPECT_EQ(normalizeMac("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd:ee:ff");
