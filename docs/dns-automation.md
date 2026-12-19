@@ -26,7 +26,9 @@
 - 修改前冲突检测：CNAME 不能与其他记录共存，重复记录会被提示。
 - 写入前进行值校验：A/AAAA 必须是有效地址，CNAME/NS/MX 必须是域名等。
 - 每次变更写入 `dns_record_history` 与操作审计日志。
-- 创建网站时传入 `create_dns: true`（可选 `dns_ip`，否则取设置项 `server_ip`），面板会自动为该站点中属于已同步托管域名的域名创建 A / AAAA 记录。
+- 在「全部网站 → 新建站点」开启「同时创建 DNS 解析」，默认探测本机公网 IPv4，也可切换 IPv6 或手动填写。面板调用 `POST /api/sites/dns-ip`（`source` 为 `public4` 或 `public6`），由服务器通过 IPCheck Lite 查询出口地址。若服务器位于 NAT 后，请先确认该地址能接收入站流量。
+- 提交 `POST /api/sites` 时，`create_dns: true` 和 `dns_ip` 指定要写入的地址，未传地址时沿用设置项 `server_ip`。同一域名的多个端口只处理一次。仅在建站时写入一次 A 或 AAAA 记录，后续自动跟踪地址变化需要单独配置 DDNS。
+- 返回的 `dns.created`、`dns.existing`、`dns.errors` 分别列出新建、已指向目标的域名和错误。已有其他同类型地址或 CNAME、泛域名、未托管域名均跳过并提示。解析失败不撤销已创建的站点。
 
 ## 2. DDNS
 
@@ -44,7 +46,7 @@
 规则字段：
 
 - `zone_id`、`name`、`type`：`A`（IPv4）或 `AAAA`（IPv6）。
-- `source`：`public4` / `public6`（通过外部回显服务检测公网地址）或 `interface`（读取指定网卡地址；网卡留空时使用默认路由网卡）。
+- `source`：`public4` / `public6` 分别通过 IPv4 / IPv6 直连 IPCheck Lite（`https://lite.ipcheck.ing/ip`）获取出口地址，超时 5 秒。请求失败或返回地址类型不符时不更新 DNS。`interface` 读取指定网卡地址，网卡留空时使用默认路由网卡。
 - `iface`：指定网卡名，仅 `interface` 来源使用。
 - `interval`：检测周期，默认 300 秒（30–86400）。
 

@@ -270,7 +270,9 @@ export interface Site extends Row {
 
 export const siteApi = {
   list: () => get<Site[]>('/api/sites'),
-  create: (body: Row) => post<Site>('/api/sites', body),
+  create: (body: Row) =>
+    post<Site & { dns?: { count: number; created: string[]; existing: string[]; errors: string[] } }>('/api/sites', body),
+  dnsIp: (source: 'public4' | 'public6') => post<{ ip: string }>('/api/sites/dns-ip', { source }),
   detail: (id: number | string) => get<Site>(`/api/sites/${id}`),
   update: (id: number | string, body: Row) => post<Site>(`/api/sites/${id}`, body),
   action: (id: number | string, action: string) => post<Row>(`/api/sites/${id}/action`, { action }),

@@ -7,6 +7,7 @@
 // values before anything is written, records every change in
 // `dns_record_history` and can check what a name actually resolves to.
 #include "provider.hpp"
+#include <set>
 #include <string>
 #include <vector>
 
@@ -83,9 +84,8 @@ struct ReplaceSummary {
 bool replaceAddress(const ZoneRef &zone, const std::string &oldIp, const std::string &newIp, bool dryRun,
                     ReplaceSummary &out, std::string &err);
 
-// Creates A records for the given hosts (used when a site is created).
-int createSiteRecords(const ZoneRef &zone, const std::vector<std::string> &domains, const std::string &ip,
-                      const std::string &user, std::vector<std::string> &errors);
+// Create missing A / AAAA records without overwriting existing DNS targets.
+Json createSiteRecords(const std::set<std::string> &hosts, const std::string &ip, const std::string &user);
 
 // Writes one row into `dns_record_history`.
 void recordHistory(const ZoneRef &zone, const std::string &action, const Record &before, const Record &after,

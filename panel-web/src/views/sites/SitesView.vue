@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -12,6 +12,8 @@ import {
   NInput,
   NModal,
   NPopconfirm,
+  NRadioButton,
+  NRadioGroup,
   NSelect,
   NSpace,
   NSwitch,
@@ -44,8 +46,32 @@ const creator = reactive({
   proxyTarget: '',
   remark: '',
   createDns: false,
+  dnsSource: 'public4' as 'public4' | 'public6' | 'manual',
   dnsIp: '',
+  dnsLoading: false,
+  dnsError: '',
 })
+
+const dnsWarnings = ref<string[]>([])
+let dnsRequest = 0
+async function detectDnsIp() {
+  const request = ++dnsRequest
+  creator.dnsIp = ''
+  creator.dnsError = ''
+  creator.dnsLoading = false
+  if (!creator.show || !creator.createDns || creator.dnsSource === 'manual') return
+  creator.dnsLoading = true
+  try {
+    const { ip } = await siteApi.dnsIp(creator.dnsSource)
+    if (request === dnsRequest) creator.dnsIp = ip
+  } catch (e) {
+    if (request === dnsRequest) creator.dnsError = errorMessage(e)
+  } finally {
+    if (request === dnsRequest) creator.dnsLoading = false
+  }
+}
+watch(() => [creator.show, creator.createDns, creator.dnsSource], detectDnsIp)
+const dnsReady = computed(() => !creator.createDns || (!creator.dnsLoading && !!creator.dnsIp.trim()))
 
 const detail = reactive({
   show: false,
@@ -79,11 +105,13 @@ function openCreate() {
   creator.proxyTarget = ''
   creator.remark = ''
   creator.createDns = false
+  creator.dnsSource = 'public4'
   creator.dnsIp = ''
   creator.show = true
 }
 
 async function submitCreate() {
+  if (!dnsReady.value || creator.saving) return
   const domains = creator.domains
     .split('\n')
     .map((d) => d.trim())
@@ -102,12 +130,13 @@ async function submitCreate() {
       proxy_target: creator.proxyTarget,
       remark: creator.remark,
       create_dns: creator.createDns,
-      dns_ip: creator.dnsIp,
+      dns_ip: creator.createDns ? creator.dnsIp.trim() : '',
     })
-    const dns = (r as any).dns
-    message.success(
-      dns ? `站点已创建，联动解析：成功 ${dns.count} 条${dns.errors?.length ? `，失败 ${dns.errors.length} 条` : ''}` : '站点已创建',
-    )
+    const dns = r.dns
+    dnsWarnings.value = dns?.errors || []
+    const summary = dns ? `站点已创建，新增 ${dns.count} 条解析，${dns.existing?.length || 0} 条已指向目标地址` : '站点已创建'
+    if (dnsWarnings.value.length) message.warning(summary + '，部分解析需要处理')
+    else message.success(summary)
     creator.show = false
     await sites.run()
   } catch (e) {
@@ -370,6 +399,10 @@ onMounted(async () => {
       尚未安装 Web 服务器。请先到「软件商店」安装 Nginx 或 OpenResty，再创建站点。
     </n-alert>
     <n-alert v-if="sites.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ sites.error.value }}</n-alert>
+    <n-alert v-if="dnsWarnings.length" type="warning" title="站点已创建，以下 DNS 解析需要处理" closable
+      style="margin-bottom: 12px" @close="dnsWarnings = []">
+      <div v-for="(warning, index) in dnsWarnings" :key="index">{{ warning }}</div>
+    </n-alert>
 
     <n-card :bordered="true" content-style="padding: 0">
       <n-data-table
@@ -409,17 +442,35 @@ onMounted(async () => {
         <n-form-item label="备注（可选）">
           <n-input v-model:value="creator.remark" />
         </n-form-item>
-        <n-form-item label="同时创建 DNS 解析（仅对已同步的托管域名生效）">
-          <n-switch v-model:value="creator.createDns" />
+        <n-form-item label="同时创建 DNS 解析">
+          <n-space align="center">
+            <n-switch v-model:value="creator.createDns" aria-label="同时创建 DNS 解析" />
+            <span class="ws-muted">仅适用于已同步的托管域名，不覆盖已有记录</span>
+          </n-space>
         </n-form-item>
-        <n-form-item v-if="creator.createDns" label="解析指向 IP">
-          <n-input v-model:value="creator.dnsIp" placeholder="留空使用设置中的服务器 IP" />
+        <n-form-item v-if="creator.createDns" label="解析目标" :feedback="creator.dnsError"
+          :validation-status="creator.dnsError ? 'error' : undefined">
+          <n-space vertical style="width: 100%">
+            <n-radio-group v-model:value="creator.dnsSource" size="small">
+              <n-radio-button value="public4">本机 IPv4</n-radio-button>
+              <n-radio-button value="public6">本机 IPv6</n-radio-button>
+              <n-radio-button value="manual">手动填写</n-radio-button>
+            </n-radio-group>
+            <n-input v-if="creator.dnsSource === 'manual'" v-model:value="creator.dnsIp" placeholder="输入 IPv4 或 IPv6 地址" />
+            <template v-else>
+              <div style="display: flex; gap: 8px">
+                <n-input :value="creator.dnsIp" readonly :placeholder="creator.dnsLoading ? '正在探测本机公网 IP…' : '未获取到地址'" />
+                <n-button :loading="creator.dnsLoading" @click="detectDnsIp">重新探测</n-button>
+              </div>
+              <div class="ws-muted">通过 IPCheck Lite 获取公网出口地址，创建 {{ creator.dnsSource === 'public4' ? 'A' : 'AAAA' }} 记录。请确认该地址可从公网访问。</div>
+            </template>
+          </n-space>
         </n-form-item>
       </n-form>
       <template #footer>
         <n-space justify="end">
           <n-button quaternary @click="creator.show = false">取消</n-button>
-          <n-button type="primary" :loading="creator.saving" @click="submitCreate">创建</n-button>
+          <n-button type="primary" :disabled="!dnsReady" :loading="creator.saving" @click="submitCreate">创建</n-button>
         </n-space>
       </template>
     </n-modal>
