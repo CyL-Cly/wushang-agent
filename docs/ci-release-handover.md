@@ -248,7 +248,7 @@ RELEASE_ED25519_KEY: <`.signature/update-ed25519.pem` 的 base64，单行 164 �
 - 获取该 base64 的方法（PowerShell）：`[Convert]::ToBase64String([IO.File]::ReadAllBytes("E:\code\multi-platform\wushang\agent\.signature\update-ed25519.pem"))`（与 GitHub secret `RELEASE_ED25519_KEY` 的值完全相同）。
 - 本地 `.signature/update-ed25519.pem` 存在（122 字节），已被 `.gitignore` 排除（`/.signature/`、`*.pem`），**不要提交**。
 - 未配置前：`.cnb.yml` 中 `release-linux`、`release-openwrt` 的 `imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml` 会导致流水线 prepare/import 失败；`sign` 阶段也会因 `RELEASE_ED25519_KEY` 为空主动报错退出。
-- **2026-12-19 01:35 状态：已配置并校验通过**（经 Ego 浏览器 `ego-browser` CLI，用户已登录 CNB）：
+- **2026-12-19 08:34 状态：已配置并校验通过**（经 Ego 浏览器 `ego-browser` CLI，用户已登录 CNB）：
   - `https://cnb.cool/runner_action/key` 仓库已存在（Secret「密钥」仓库），`main` 分支原有 `README.md`，本次新建 `wushang-agent.yml` 并直接提交到 `main`，commit `243e74f1`（`ci: add release signing key for wushang-agent`）。仓库文件列表现为 `README.md`、`wushang-agent.yml`。
   - 回读 `https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml`：正文匹配 `RELEASE_ED25519_KEY: <key>`，key 长度 164，与 `[Convert]::ToBase64String([IO.File]::ReadAllBytes(...update-ed25519.pem))` 完全一致。
   - 说明：令牌/匿名仍无法访问 Secret 仓库（OpenAPI `errcode:7` / 匿名 404 属正常）；后续需要修改密钥仓库内容时：用已登录 CNB 的 `ego-browser`（`ego-browser skill` 看用法），流程：`createTaskSpace` → `task.newPage()` 打开 `https://cnb.cool/runner_action/key/-/new/main` → 填文件名 `input[placeholder="输入文件名称"]` → `page.focus("textarea.inputarea")` + `keyboard.insertText(内容)`（Monaco 编辑器，直接 click 会被遮罩拦截）→ 点 `button.t-button--theme-primary:has-text("提交")` → 保持默认单选「直接提交到 main 分支」→ 点最后一个同文案按钮提交。注意 `p1`（初始 `chrome://newtab/`）上所有操作都会报 `Not allowed`，必须 `task.newPage()` 新建页再 `goto`。
