@@ -35,17 +35,29 @@ struct Connection {
   std::future<ManagementResult> installResult;
 #endif
   string session, buffer;
-  bool closed = false;
+  bool closed = false, sleeping = false;
   lws *active = nullptr;
   Clock::time_point ping{}, received = Clock::now();
   void enqueue(const Frame &f) {
-    if (closed || queue.size() >= 256 || f.ByteSizeLong() > (2 << 20) ||
-        queued + f.ByteSizeLong() > (12 << 20)) {
+    auto size = f.ByteSizeLong();
+    if (closed || queue.size() >= 256 || size > (2 << 20) || queued + size > (12 << 20)) {
       closed = true;
       return;
     }
     queue.push_back(f.SerializeAsString());
     queued += queue.back().size();
+  }
+  void schedule(lws *w) {
+    auto deadline = std::min({collector.idleDeadline(), ping, received + 25s});
+    auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now());
+    sleeping = delay > 100ms && !access && !logins && !lan && probes.empty() && !updateResult.valid();
+#if defined(_WIN32) && defined(_M_X64)
+    sleeping = sleeping && !installResult.valid();
+#endif
+#ifdef OPENWRT
+    sleeping = sleeping && wakes.empty();
+#endif
+    lws_set_timer_usecs(w, sleeping ? delay.count() : 100000);
   }
   void tick(lws *w) {
     if (Clock::now() - received > 25s) {
@@ -249,14 +261,14 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       h->add_capabilities("update-check-v1");
       s->enqueue(f);
       lws_callback_on_writable(w);
-      lws_set_timer_usecs(w, 100000);
+      s->schedule(w);
       break;
     }
     case LWS_CALLBACK_TIMER:
       s->tick(w);
       if (s->closed)
         return -1;
-      lws_set_timer_usecs(w, 100000);
+      s->schedule(w);
       break;
     case LWS_CALLBACK_CLIENT_RECEIVE: {
       if (!lws_frame_is_binary(w) || s->buffer.size() + len > 65536)
@@ -267,6 +279,11 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
         if (!f.ParseFromString(s->buffer))
           return -1;
         s->buffer.clear();
+        // A subscription or request must not wait for the next routine sample.
+        if (s->sleeping && !f.has_heartbeat()) {
+          s->sleeping = false;
+          lws_set_timer_usecs(w, 1);
+        }
         return s->receive(f);
       }
       break;
@@ -335,6 +352,7 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
   auto *ctx = context.get();
   if (!ctx)
     throw std::runtime_error("TLS initialization failed");
+  std::stop_callback wakeOnStop(stop, [ctx] { lws_cancel_service(ctx); });
   while (!done()) {
     s.received = Clock::now();
     lws_client_connect_info cc{};

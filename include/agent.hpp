@@ -145,6 +145,7 @@ class Collector {
 public:
   void subscribe(const Subscription &);
   void tick(const Send &);
+  Clock::time_point idleDeadline() const { return wanted.empty() ? base : Clock::time_point{}; }
   bool acceptRequest(const ManagementAction &, const string &);
   bool authorize(const ManagementAction &, const string &);
   string manage(const ManagementAction &, const string &);

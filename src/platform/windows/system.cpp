@@ -229,7 +229,8 @@ static void counters(Rows &rows, bool detailed) {
       if (id == "_Total")
         continue;
       if (k == "cpu") {
-        metrics(rows.at("cpu"))["core " + id] = val;
+        if (auto cpu = rows.find("cpu"); cpu != rows.end())
+          metrics(cpu->second)["core " + id] = val;
       } else if (k == "dedicated") {
         metrics(add(rows, "gpu:" + id, id))["dedicated"] = val;
       } else if (k == "gpu") {
@@ -246,6 +247,97 @@ static void counters(Rows &rows, bool detailed) {
       } else
         metrics(add(rows, "disk:" + id, "Disk " + id))[k] = val;
     }
+  }
+}
+static void networkSample(Sample &a, bool detailed, Clock::time_point now) {
+  PMIB_IF_TABLE2 table{};
+  if (GetIfTable2(&table))
+    return;
+  unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> interfaces(table, FreeMibTable);
+  // Keep a rate baseline for every interface across subscription changes.
+  static thread_local Clock::time_point last{};
+  static thread_local map<uint64_t, std::pair<uint64_t, uint64_t>> prev;
+  double dt = chrono::duration<double>(now - last).count();
+  auto &s = a.state;
+  map<uint64_t, Row *> byLuid;
+  decltype(prev) next;
+  for (ULONG i = 0; i < table->NumEntries; i++) {
+    const auto &v = table->Table[i];
+    if (v.Type == IF_TYPE_SOFTWARE_LOOPBACK)
+      continue;
+    auto id = v.InterfaceLuid.Value;
+    next.emplace(id, make_pair(v.InOctets, v.OutOctets));
+    bool physical = v.InterfaceAndOperStatusFlags.HardwareInterface;
+    string name;
+    if (detailed || !config.interfaces.empty())
+      name = utf(v.Alias);
+    bool use = config.interfaces.empty() ? physical : config.interfaces.contains(name);
+    if (use) {
+      s.set_net_in_transfer(s.net_in_transfer() + v.InOctets);
+      s.set_net_out_transfer(s.net_out_transfer() + v.OutOctets);
+    }
+    if (!use && !detailed)
+      continue;
+    Row *row = detailed ? &add(a.performance, "net:" + name, name) : nullptr;
+    auto it = prev.find(id);
+    if (dt > 0 && it != prev.end() && v.InOctets >= it->second.first &&
+        v.OutOctets >= it->second.second) {
+      double rx = (v.InOctets - it->second.first) / dt, tx = (v.OutOctets - it->second.second) / dt;
+      if (use) {
+        s.set_net_in_speed(s.net_in_speed() + uint64_t(rx));
+        s.set_net_out_speed(s.net_out_speed() + uint64_t(tx));
+      }
+      if (row) {
+        auto &m = metrics(*row);
+        m["rx"] = rx;
+        m["tx"] = tx;
+      }
+    }
+    if (!row)
+      continue;
+    auto &r = *row;
+    byLuid.emplace(id, &r);
+    auto &m = metrics(r);
+    m["in"] = double(v.InOctets);
+    m["out"] = double(v.OutOctets);
+    m["mtu"] = v.Mtu;
+    m["packets"] = double(v.InUcastPkts + v.OutUcastPkts);
+    m["dropped"] = double(v.InDiscards + v.OutDiscards);
+    labels(r)["kind"] = physical ? "physical" : "virtual";
+    if (v.PhysicalAddressLength == 6) {
+      char mac[18];
+      auto *x = v.PhysicalAddress;
+      snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X", x[0], x[1], x[2], x[3], x[4], x[5]);
+      labels(r)["MAC"] = mac;
+    }
+    m["speed"] = double(v.ReceiveLinkSpeed);
+    m["errors"] = double(v.InErrors + v.OutErrors);
+    labels(r)["status"] = v.OperStatus == IfOperStatusUp ? "up" : "down";
+  }
+  prev.swap(next);
+  last = now;
+  if (!detailed)
+    return;
+  // Join unicast addresses to the rows above without enumerating adapters again.
+  PMIB_UNICASTIPADDRESS_TABLE list{};
+  if (GetUnicastIpAddressTable(AF_UNSPEC, &list))
+    return;
+  unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> addresses(list, FreeMibTable);
+  for (ULONG i = 0; i < list->NumEntries; ++i) {
+    const auto &addr = list->Table[i];
+    auto it = byLuid.find(addr.InterfaceLuid.Value);
+    if (it == byLuid.end())
+      continue;
+    const auto &sa = addr.Address;
+    bool ipv4 = sa.si_family == AF_INET;
+    char ip[64]{};
+    if (getnameinfo(reinterpret_cast<const sockaddr *>(&sa), ipv4 ? sizeof(sa.Ipv4) : sizeof(sa.Ipv6),
+                    ip, sizeof ip, nullptr, 0, NI_NUMERICHOST))
+      continue;
+    auto &field = labels(*it->second)[ipv4 ? "IPv4" : "IPv6"];
+    if (!field.empty())
+      field += ", ";
+    field += ip;
   }
 }
 Sample systemSample(bool detailed) {
@@ -269,9 +361,9 @@ Sample systemSample(bool detailed) {
   static string model = utf(registry(
       HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString"));
   h.add_cpu(model);
-  auto &cpu = add(rows, "cpu", model);
-  metrics(cpu)["cores"] = thread::hardware_concurrency();
   if (detailed) {
+    auto &cpu = add(rows, "cpu", model);
+    metrics(cpu)["cores"] = thread::hardware_concurrency();
     struct Power {
       ULONG id, maximum, current, limit, maxIdle, idle;
     };
@@ -313,8 +405,11 @@ Sample systemSample(bool detailed) {
   auto activeKernel = ticks(kernel) - free;
   if (old && total > old) {
     s.set_cpu(clamp(100. - 100. * (free - oldFree) / (total - old), 0., 100.));
-    metrics(cpu)["cpu"] = s.cpu();
-    metrics(cpu)["kernel"] = clamp(100. * (activeKernel - oldKernel) / (total - old), 0., 100.);
+    if (detailed) {
+      auto &m = metrics(rows.at("cpu"));
+      m["cpu"] = s.cpu();
+      m["kernel"] = clamp(100. * (activeKernel - oldKernel) / (total - old), 0., 100.);
+    }
   }
   oldKernel = activeKernel;
   old = total;
@@ -329,17 +424,22 @@ Sample systemSample(bool detailed) {
     if (commit > s.mem_used())
       s.set_swap_used(min<uint64_t>(h.swap_total(), commit - s.mem_used()));
   }
-  auto &ram = metrics(add(rows, "memory", "Memory"));
-  ram["memory"] = double(s.mem_used());
-  ram["total"] = double(h.mem_total());
-  ram["available"] = double(mem.ullAvailPhys);
   PERFORMANCE_INFORMATION pi{sizeof pi};
-  if (GetPerformanceInfo(&pi, sizeof pi)) {
+  bool haveInfo = GetPerformanceInfo(&pi, sizeof pi);
+  if (haveInfo)
     s.set_process_count(pi.ProcessCount);
-    metrics(cpu)["handles"] = pi.HandleCount;
-    metrics(cpu)["threads"] = pi.ThreadCount;
-    ram["cached"] = double(pi.SystemCache * pi.PageSize);
-    ram["commit"] = double(pi.CommitTotal * pi.PageSize);
+  if (detailed) {
+    auto &ram = metrics(add(rows, "memory", "Memory"));
+    ram["memory"] = double(s.mem_used());
+    ram["total"] = double(h.mem_total());
+    ram["available"] = double(mem.ullAvailPhys);
+    if (haveInfo) {
+      auto &m = metrics(rows.at("cpu"));
+      m["handles"] = pi.HandleCount;
+      m["threads"] = pi.ThreadCount;
+      ram["cached"] = double(pi.SystemCache * pi.PageSize);
+      ram["commit"] = double(pi.CommitTotal * pi.PageSize);
+    }
   }
   wchar_t drives[512]{};
   GetLogicalDriveStringsW(511, drives);
@@ -350,64 +450,18 @@ Sample systemSample(bool detailed) {
     ULARGE_INTEGER size, avail;
     if (!GetDiskFreeSpaceExW(p, nullptr, &size, &avail))
       continue;
-    auto &d = metrics(add(rows, "volume:" + name, name));
-    d["total"] = double(size.QuadPart);
-    d["used"] = double(size.QuadPart - avail.QuadPart);
+    if (detailed) {
+      auto &d = metrics(add(rows, "volume:" + name, name));
+      d["total"] = double(size.QuadPart);
+      d["used"] = double(size.QuadPart - avail.QuadPart);
+    }
     if (config.disks.empty() || config.disks.contains(name)) {
       h.set_disk_total(h.disk_total() + size.QuadPart);
       s.set_disk_used(s.disk_used() + size.QuadPart - avail.QuadPart);
     }
   }
-  static thread_local auto last = Clock::now();
   auto now = Clock::now();
-  double dt = chrono::duration<double>(now - last).count();
-  last = now;
-  static thread_local map<string, std::pair<uint64_t, uint64_t>> prev;
-  PMIB_IF_TABLE2 table{};
-  if (!GetIfTable2(&table)) {
-    for (ULONG i = 0; i < table->NumEntries; i++) {
-      auto &v = table->Table[i];
-      if (v.Type == IF_TYPE_SOFTWARE_LOOPBACK)
-        continue;
-      string name = utf(v.Alias);
-      auto &r = add(rows, "net:" + name, name);
-      auto &m = metrics(r);
-      m["in"] = double(v.InOctets);
-      m["out"] = double(v.OutOctets);
-      m["mtu"] = v.Mtu;
-      m["packets"] = double(v.InUcastPkts + v.OutUcastPkts);
-      m["dropped"] = double(v.InDiscards + v.OutDiscards);
-      labels(r)["kind"] = v.InterfaceAndOperStatusFlags.HardwareInterface ? "physical" : "virtual";
-      if (v.PhysicalAddressLength == 6) {
-        char mac[18];
-        auto *x = v.PhysicalAddress;
-        snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X", x[0], x[1], x[2], x[3], x[4], x[5]);
-        labels(r)["MAC"] = mac;
-      }
-      m["speed"] = double(v.ReceiveLinkSpeed);
-      m["errors"] = double(v.InErrors + v.OutErrors);
-      labels(r)["status"] = v.OperStatus == IfOperStatusUp ? "up" : "down";
-      bool use = config.interfaces.empty() ? v.InterfaceAndOperStatusFlags.HardwareInterface
-                                           : config.interfaces.contains(name);
-      if (use) {
-        s.set_net_in_transfer(s.net_in_transfer() + v.InOctets);
-        s.set_net_out_transfer(s.net_out_transfer() + v.OutOctets);
-      }
-      if (prev.contains(name) && dt > 0) {
-        auto [rx, tx] = prev[name];
-        if (v.InOctets >= rx && v.OutOctets >= tx) {
-          m["rx"] = (v.InOctets - rx) / dt;
-          m["tx"] = (v.OutOctets - tx) / dt;
-          if (use) {
-            s.set_net_in_speed(s.net_in_speed() + uint64_t(m["rx"]));
-            s.set_net_out_speed(s.net_out_speed() + uint64_t(m["tx"]));
-          }
-        }
-      }
-      prev[name] = {v.InOctets, v.OutOctets};
-    }
-    FreeMibTable(table);
-  }
+  networkSample(a, detailed, now);
   for (auto af : {AF_INET, AF_INET6}) {
     MIB_TCPSTATS t{};
     MIB_UDPSTATS u{};
@@ -429,41 +483,6 @@ Sample systemSample(bool detailed) {
   } else
     rows.insert(gpuCache.begin(), gpuCache.end());
   if (detailed) {
-    ULONG bytes = 16384;
-    vector<BYTE> address(bytes);
-    for (int tries = 0; tries < 3; tries++) {
-      auto *list = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(address.data());
-      auto rc = GetAdaptersAddresses(
-          AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
-          list, &bytes);
-      if (rc == ERROR_BUFFER_OVERFLOW && bytes < (8 << 20)) {
-        address.resize(bytes);
-        continue;
-      }
-      if (rc != NO_ERROR)
-        break;
-      for (auto *dev = list; dev; dev = dev->Next) {
-        if (!dev->FriendlyName)
-          continue;
-        auto it = rows.find("net:" + utf(dev->FriendlyName));
-        if (it == rows.end())
-          continue;
-        auto &l = labels(it->second);
-        for (auto *addr = dev->FirstUnicastAddress; addr; addr = addr->Next) {
-          auto *sa = addr->Address.lpSockaddr;
-          if (!sa)
-            continue;
-          char ip[64]{};
-          if (getnameinfo(sa, addr->Address.iSockaddrLength, ip, sizeof ip, nullptr, 0, NI_NUMERICHOST))
-            continue;
-          auto &field = l[sa->sa_family == AF_INET ? "IPv4" : "IPv6"];
-          if (!field.empty())
-            field += ", ";
-          field += ip;
-        }
-      }
-      break;
-    }
     SYSTEM_POWER_STATUS b;
     if (GetSystemPowerStatus(&b) && b.BatteryLifePercent <= 100 && !(b.BatteryFlag & 128)) {
       auto &r = add(rows, "battery", "Battery");

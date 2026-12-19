@@ -46,10 +46,14 @@ void Collector::publish(const string &topic, Rows rows, const Send &send, string
         std::ranges::equal(it->second.allowed(), r.allowed()))
       continue;
     auto *v = p->add_rows();
-    *v = r;
-    v->mutable_labels()->erase("identity");
-    if (same)
-      v->clear_labels();
+    if (same) {
+      v->set_key(r.key());
+      *v->mutable_metrics() = r.metrics();
+      *v->mutable_allowed() = r.allowed();
+    } else {
+      *v = r;
+      v->mutable_labels()->erase("identity");
+    }
     flush();
   }
   if (delta)
@@ -89,11 +93,11 @@ void Collector::tick(const Send &send) {
     Frame f;
     if (now >= info || a.host.gpu_size() != gpus) {
       gpus = a.host.gpu_size();
-      *f.mutable_host() = a.host;
+      *f.mutable_host() = std::move(a.host);
       send(f);
       info = now + 10min;
     }
-    *f.mutable_state() = a.state;
+    *f.mutable_state() = std::move(a.state);
     send(f);
     if (wanted.contains("performance") && now >= due["performance"]) {
       due["performance"] = now + std::max(minPeriod, interval);

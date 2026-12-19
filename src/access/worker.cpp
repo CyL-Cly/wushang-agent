@@ -82,7 +82,7 @@ AccessReport Store::batch(Number cursor) {
 }
 namespace {
 std::mutex registry;
-std::condition_variable changed;
+std::condition_variable_any changed;
 std::vector<std::weak_ptr<Channel>> clients;
 std::atomic_uint generation{};
 // Disconnecting a panel is not permission to send visitor IPs to a third party.
@@ -170,7 +170,14 @@ void run(std::stop_token stop) {
   string warning;
   while (!stop.stop_requested() && !stopping) {
     std::unique_lock lock(registry);
-    changed.wait_for(lock, 250ms);
+    if (!db && clients.empty() && (preferences.empty() || generation == seenGeneration)) {
+      auto idleGeneration = generation.load();
+      changed.wait(lock, stop, [&] { return generation != idleGeneration || stopping; });
+      if (stop.stop_requested() || stopping)
+        break;
+    } else {
+      changed.wait_for(lock, 250ms);
+    }
     std::erase_if(clients, [](auto &p) { return p.expired(); });
     auto list = clients;
     auto gen = generation.load();

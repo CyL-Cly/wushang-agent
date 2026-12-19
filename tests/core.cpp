@@ -43,6 +43,55 @@ TEST(Monitor, Host) {
   EXPECT_GT(a.state.process_count(), 0);
   EXPECT_FALSE(processes().empty());
 }
+TEST(Monitor, IdleDeadlineTracksSubscriptions) {
+  Collector collector;
+  EXPECT_EQ(collector.idleDeadline(), Clock::time_point{});
+  int states = 0, snapshots = 0;
+  auto receive = [&](const Frame &f) {
+    states += f.has_state();
+    snapshots += f.has_snapshot();
+  };
+  auto start = Clock::now();
+  collector.tick(receive);
+  EXPECT_GT(collector.idleDeadline(), start);
+  EXPECT_EQ(states, 1);
+  EXPECT_EQ(snapshots, 0);
+  Subscription sub;
+  sub.add_topics("performance");
+  sub.set_seconds(1);
+  collector.subscribe(sub);
+  EXPECT_EQ(collector.idleDeadline(), Clock::time_point{});
+  collector.tick(receive);
+  EXPECT_EQ(collector.idleDeadline(), Clock::time_point{});
+  EXPECT_GT(snapshots, 0);
+  collector.subscribe({});
+  EXPECT_EQ(collector.idleDeadline(), Clock::time_point{});
+  collector.tick(receive);
+  EXPECT_GT(collector.idleDeadline(), start);
+  EXPECT_EQ(states, 3);
+}
+#ifdef _WIN32
+TEST(Monitor, SummarySkipsDetailRowsAndKeepsState) {
+  auto summary = systemSample(false);
+  EXPECT_GT(summary.state.process_count(), 0);
+  EXPECT_GT(summary.state.mem_used(), 0);
+  EXPECT_GT(summary.host.mem_total(), 0);
+  for (const auto &[key, row] : summary.performance)
+    EXPECT_TRUE(key.starts_with("disk:") || key.starts_with("gpu:")) << key;
+  auto details = systemSample(true);
+  ASSERT_TRUE(details.performance.contains("cpu"));
+  ASSERT_TRUE(details.performance.contains("memory"));
+  EXPECT_EQ(details.performance.at("memory").metrics().at("memory"), details.state.mem_used());
+  for (const auto &[key, row] : details.performance) {
+    if (!key.starts_with("net:"))
+      continue;
+    EXPECT_EQ(row.key(), key);
+    EXPECT_TRUE(row.metrics().contains("in"));
+    EXPECT_TRUE(row.metrics().contains("out"));
+    EXPECT_EQ(row.metrics().contains("rx"), row.metrics().contains("tx"));
+  }
+}
+#endif
 TEST(Protocol, Golden) {
   Frame f;
   f.mutable_hello()->set_version(2);
