@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "core/audit.hpp"
+#include "dns/automation.hpp"
 #include "dns/records.hpp"
 #include "sites/model.hpp"
 #include "sites/proxy.hpp"
@@ -148,6 +149,17 @@ Response sitesList(Request &req) {
   return Response::ok(arr);
 }
 
+Response siteDnsIp(Request &req) {
+  const auto source = req.json().at("source").str();
+  check(source == "public4" || source == "public6", "请选择本机公网 IPv4 或 IPv6");
+  std::string err;
+  auto ip = dns::detectAddress(source, "", source == "public6" ? "AAAA" : "A", err);
+  check(!ip.empty(), err, 502);
+  Json result = Json::object();
+  result["ip"] = ip;
+  return Response::ok(result);
+}
+
 Response sitesCreate(Request &req) {
   auto body = req.json();
   auto ws = detectWebServer();
@@ -190,35 +202,17 @@ Response sitesCreate(Request &req) {
   if (body.at("create_dns").asBool()) {
     std::string ip = util::trim(body.at("dns_ip").str());
     if (ip.empty()) ip = getSetting("server_ip");
-    Json created = Json::array(), errors = Json::array();
-    int count = 0, errorCount = 0;
-    std::set<std::string> seenZones;
+    std::set<std::string> hosts;
     for (auto &d : s.domains.arr()) {
       std::string host, port;
       splitDomain(d.str(), host, port);
-      if (host.rfind("*.", 0) == 0) continue;
-      dns::ZoneRef zone;
-      std::string err;
-      if (!dns::findZoneForHost(host, zone, err)) continue;
-      seenZones.insert(zone.id);
-      std::vector<std::string> one = {host};
-      std::vector<std::string> recErrors;
-      int n = dns::createSiteRecords(zone, one, ip, req.user, recErrors);
-      count += n;
-      if (n > 0) created.push(host);
-      for (auto &e : recErrors) {
-        errors.push(e);
-        errorCount++;
-      }
+      if (host.ends_with('.')) host.pop_back();
+      hosts.insert(host);
     }
-    if (!seenZones.empty()) {
-      auditLog("dns.site-records", "site:" + std::to_string(s.id), errorCount == 0 ? "ok" : "warn",
-               "创建 " + std::to_string(count) + " 条解析记录，失败 " + std::to_string(errorCount), &req);
-    }
-    Json dnsInfo = Json::object();
-    dnsInfo["created"] = created;
-    dnsInfo["errors"] = errors;
-    dnsInfo["count"] = count;
+    auto dnsInfo = dns::createSiteRecords(hosts, ip, req.user);
+    auto errors = dnsInfo.at("errors").size();
+    auditLog("dns.site-records", "site:" + std::to_string(s.id), errors == 0 ? "ok" : "warn",
+             "创建 " + std::to_string(dnsInfo.at("created").size()) + " 条解析记录，失败 " + std::to_string(errors), &req);
     j["dns"] = dnsInfo;
   }
   return Response::ok(j);
@@ -920,6 +914,7 @@ void registerSiteRoutes() {
   r.add("POST", "/api/webserver/config", webConfigSet);
   r.add("GET", "/api/sites", sitesList);
   r.add("POST", "/api/sites", sitesCreate);
+  r.add("POST", "/api/sites/dns-ip", siteDnsIp);
   r.add("GET", "/api/sites/:id", sitesDetail);
   r.add("POST", "/api/sites/:id", sitesUpdate);
   r.add("POST", "/api/sites/:id/action", sitesAction);

@@ -25,7 +25,8 @@ std::string detectAddress(const std::string &source, const std::string &iface, c
                           std::string &err);
 
 // HTTP GET used for public address detection (injectable in tests).
-using HttpFetcher = std::function<bool(const std::string &url, int timeoutSec, std::string &body, std::string &err)>;
+using HttpFetcher = std::function<bool(const std::string &url, bool ipv6, int timeoutSec, std::string &body,
+                                      std::string &err)>;
 void setHttpFetcher(HttpFetcher f);
 
 // ------------------------- DDNS -------------------------

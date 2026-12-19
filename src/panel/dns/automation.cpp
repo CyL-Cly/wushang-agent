@@ -76,7 +76,7 @@ size_t fetchWrite(char *data, size_t size, size_t count, void *arg) {
   return n;
 }
 
-bool defaultFetch(const std::string &url, int timeoutSec, std::string &body, std::string &err) {
+bool defaultFetch(const std::string &url, bool ipv6, int timeoutSec, std::string &body, std::string &err) {
   CURL *c = curl_easy_init();
   if (!c) {
     err = "初始化 HTTP 客户端失败";
@@ -84,6 +84,7 @@ bool defaultFetch(const std::string &url, int timeoutSec, std::string &body, std
   }
   body.clear();
   curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_IPRESOLVE, long(ipv6 ? CURL_IPRESOLVE_V6 : CURL_IPRESOLVE_V4));
   curl_easy_setopt(c, CURLOPT_PROXY, "");
   curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(timeoutSec));
@@ -454,19 +455,11 @@ std::string detectAddress(const std::string &source, const std::string &iface, c
       err = src == "public4" ? "IPv4 检测源只能用于 A 记录" : "IPv6 检测源只能用于 AAAA 记录";
       return "";
     }
-    std::vector<std::string> urls = src == "public4"
-                                        ? std::vector<std::string>{"https://api.ipify.org", "https://ipv4.icanhazip.com",
-                                                                   "https://ifconfig.me/ip"}
-                                        : std::vector<std::string>{"https://api6.ipify.org", "https://ipv6.icanhazip.com"};
-    std::string lastErr;
-    for (auto &url : urls) {
-      std::string body, ferr;
-      if (!httpFetcher() || !httpFetcher()(url, 5, body, ferr)) {
-        lastErr = ferr;
-        continue;
-      }
+    const bool ipv6 = src == "public6";
+    std::string body, lastErr;
+    if (httpFetcher()("https://lite.ipcheck.ing/ip", ipv6, 5, body, lastErr)) {
       std::string ip = trimIp(body);
-      if (src == "public4" ? validV4(ip) : validV6(ip)) return ip;
+      if (ip.find('\0') == std::string::npos && validAddressForFamily(ip, fam)) return ip;
       lastErr = "返回内容不是有效地址";
     }
     err = std::string(src == "public4" ? "公网 IPv4" : "公网 IPv6") + " 地址检测失败" +

@@ -4,6 +4,8 @@
 #include "util.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cstring>
+#include <map>
 #include <set>
 
 namespace panel::dns {
@@ -530,34 +532,80 @@ bool replaceAddress(const ZoneRef &zone, const std::string &oldIp, const std::st
   return true;
 }
 
-int createSiteRecords(const ZoneRef &zone, const std::vector<std::string> &domains, const std::string &ip,
-                      const std::string &user, std::vector<std::string> &errors) {
-  std::string address = util::trim(ip);
-  if (address.empty()) return 0;
-  bool v6 = validIpv6(address);
-  if (!v6 && !validIpv4(address)) {
-    errors.push_back("服务器 IP 无效：" + address);
-    return 0;
+Json createSiteRecords(const std::set<std::string> &hosts, const std::string &ip, const std::string &user) {
+  Json result = Json::object();
+  result["created"] = Json::array();
+  result["existing"] = Json::array();
+  result["errors"] = Json::array();
+  result["count"] = 0;
+  auto &errors = result["errors"];
+  const auto address = util::trim(ip);
+  in6_addr target{};
+  const bool v6 = inet_pton(AF_INET6, address.c_str(), &target) == 1;
+  if (address.find('\0') != std::string::npos || (!v6 && !validIpv4(address))) {
+    errors.push("请提供有效的服务器 IP");
+    return result;
   }
-  int created = 0;
-  for (auto &raw : domains) {
-    std::string nameErr;
-    std::string name = normalizeRecordName(zone, raw, nameErr);
-    if (name.empty()) {
-      errors.push_back(nameErr);
-      continue;
+  const std::string type = v6 ? "AAAA" : "A";
+  struct ZoneState {
+    std::vector<Record> records;
+    std::string error;
+  };
+  std::map<std::string, ZoneState> zones;
+  for (const auto &host : hosts) {
+    try {
+      if (host.starts_with("*.")) {
+        errors.push(host + "：请在 DNS 管理中单独设置泛域名解析");
+        continue;
+      }
+      ZoneRef zone;
+      std::string err;
+      if (!findZoneForHost(host, zone, err)) {
+        errors.push(err);
+        continue;
+      }
+      auto [it, first] = zones.try_emplace(zone.id);
+      auto &state = it->second;
+      if (first) {
+        state.error = "读取 DNS 记录失败";
+        if (refreshRecords(zone, state.records, err)) state.error.clear();
+        else if (!err.empty()) state.error = err;
+      }
+      if (!state.error.empty()) {
+        errors.push(host + "：" + state.error);
+        continue;
+      }
+      bool matched = false, conflict = false;
+      for (const auto &record : state.records) {
+        if (record.name != host) continue;
+        if (record.type == "CNAME") conflict = true;
+        if (record.type != type) continue;
+        in6_addr current{};
+        const bool same = v6 ? inet_pton(AF_INET6, record.value.c_str(), &current) == 1 &&
+                                   std::memcmp(&target, &current, sizeof(target)) == 0
+                             : record.value == address;
+        if (same && record.values.size() <= 1) matched = true;
+        else conflict = true;
+      }
+      if (conflict) {
+        errors.push(host + "：已存在其他 " + type + " 地址或 CNAME，请在 DNS 管理中确认");
+      } else if (matched) {
+        result["existing"].push(host);
+      } else {
+        Record rec;
+        rec.type = type;
+        rec.name = host;
+        rec.value = address;
+        if (createRecord(zone, rec, user, err)) result["created"].push(host);
+        else errors.push(host + "：" + err);
+      }
+    } catch (const std::exception &e) {
+      // The website has already been created. Report DNS failures separately.
+      errors.push(host + "：" + e.what());
     }
-    Record rec;
-    rec.type = v6 ? "AAAA" : "A";
-    rec.name = name;
-    rec.value = address;
-    std::string err;
-    if (createRecord(zone, rec, user, err))
-      created++;
-    else
-      errors.push_back(name + "：" + err);
   }
-  return created;
+  result["count"] = int(result.at("created").size());
+  return result;
 }
 
 void recordHistory(const ZoneRef &zone, const std::string &action, const Record &before, const Record &after,

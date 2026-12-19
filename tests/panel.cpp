@@ -1263,12 +1263,22 @@ TEST(PanelDnsAutomation, StatusMatching) {
 TEST(PanelDnsAutomation, AddressDetection) {
   FetcherGuard guard;
   std::string current = "203.0.113.10";
-  dns::setHttpFetcher([&](const std::string &, int, std::string &body, std::string &) {
+  bool ipv6 = false;
+  dns::setHttpFetcher([&](const std::string &url, bool useV6, int timeout, std::string &body, std::string &) {
+    EXPECT_EQ(url, "https://lite.ipcheck.ing/ip");
+    EXPECT_EQ(useV6, ipv6);
+    EXPECT_EQ(timeout, 5);
     body = current + "\n";
     return true;
   });
   std::string err;
   EXPECT_EQ(dns::detectAddress("public4", "", "A", err), "203.0.113.10");
+  ipv6 = true;
+  EXPECT_EQ(dns::detectAddress("public6", "", "AAAA", err), "");
+  current = "2001:db8::10";
+  EXPECT_EQ(dns::detectAddress("public6", "", "AAAA", err), current);
+  ipv6 = false;
+  EXPECT_EQ(dns::detectAddress("public4", "", "A", err), "");
   // IPv4 source cannot feed an AAAA record and an invalid reply is rejected.
   EXPECT_EQ(dns::detectAddress("public4", "", "AAAA", err), "");
   EXPECT_FALSE(err.empty());
@@ -1281,6 +1291,60 @@ TEST(PanelDnsAutomation, AddressDetection) {
   EXPECT_EQ(dns::detectAddress("bogus", "", "A", err), "");
 }
 
+TEST(PanelDnsAutomation, SiteAddressPreview) {
+  FetcherGuard guard;
+  registerSiteRoutes();
+  Request req;
+  req.method = "POST";
+  req.path = "/api/sites/dns-ip";
+  req.body = R"({"source":"public6"})";
+  Response response;
+  bool matched = false;
+  int calls = 0;
+  dns::setHttpFetcher([&](const std::string &, bool ipv6, int, std::string &body, std::string &) {
+    ++calls;
+    EXPECT_TRUE(ipv6);
+    body = "2001:db8::2\n";
+    return true;
+  });
+  ASSERT_TRUE(router().dispatch(req, response, matched));
+  ASSERT_TRUE(matched);
+  EXPECT_EQ(Json::parse(response.body).at("data").at("ip").str(), "2001:db8::2");
+  req.body = R"({"source":"interface"})";
+  EXPECT_THROW(router().dispatch(req, response, matched), ApiError);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST(PanelDnsAutomation, SiteRecordsPreserveExistingTargets) {
+  ensureDb();
+  useTempKey();
+  std::string err;
+  ASSERT_TRUE(crypto::ensureMasterKey(err)) << err;
+  seedZone("example.com", "zone-site");
+  CfRecordStub cf;
+  cf.store = {{"old", "A", "old.example.com", "192.0.2.5"},
+              {"alias", "CNAME", "alias.example.com", "example.com"},
+              {"v6", "AAAA", "example.com", "2001:db8:0:0:0:0:0:2"}};
+  const std::set<std::string> hosts = {"example.com", "www.example.com", "old.example.com", "alias.example.com",
+                                       "*.example.com", "unmanaged.test"};
+  auto result = dns::createSiteRecords(hosts, "192.0.2.1", "admin");
+  EXPECT_EQ(result.at("count").asInt(), 2);
+  EXPECT_EQ(result.at("errors").size(), 4u);
+  EXPECT_EQ(cf.creates, 2);
+  auto again = dns::createSiteRecords(hosts, "192.0.2.1", "admin");
+  EXPECT_EQ(again.at("existing").size(), 2u);
+  EXPECT_EQ(again.at("count").asInt(), 0);
+  auto v6 = dns::createSiteRecords({"example.com", "www.example.com"}, "2001:db8::2", "admin");
+  EXPECT_EQ(v6.at("existing").size(), 1u);
+  EXPECT_EQ(v6.at("count").asInt(), 1);
+  EXPECT_EQ(cf.store.back().type, "AAAA");
+  EXPECT_EQ(cf.store.back().content, "2001:db8::2");
+  EXPECT_EQ(dns::createSiteRecords(hosts, "", "admin").at("errors").size(), 1u);
+  EXPECT_EQ(cf.creates, 3);
+  EXPECT_EQ(cf.updates, 0);
+  EXPECT_EQ(cf.deletes, 0);
+}
+
 TEST(PanelDnsAutomation, DdnsUpdatesOnlyWhenAddressChanges) {
   ensureDb();
   useTempKey();
@@ -1290,7 +1354,7 @@ TEST(PanelDnsAutomation, DdnsUpdatesOnlyWhenAddressChanges) {
   CfRecordStub cf;
   FetcherGuard guard;
   std::string current = "203.0.113.10";
-  dns::setHttpFetcher([&](const std::string &, int, std::string &body, std::string &) {
+  dns::setHttpFetcher([&](const std::string &, bool, int, std::string &body, std::string &) {
     body = current;
     return true;
   });
