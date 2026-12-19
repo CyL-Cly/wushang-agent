@@ -39,8 +39,13 @@ std::vector<Db::Row> Db::query(const std::string &sql, const std::vector<std::st
   sqlite3_stmt *stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
     throw std::runtime_error(sqlite3_errmsg(db_));
-  for (size_t i = 0; i < params.size(); ++i)
-    sqlite3_bind_text(stmt, int(i + 1), params[i].c_str(), int(params[i].size()), SQLITE_TRANSIENT);
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (sqlite3_bind_text(stmt, int(i + 1), params[i].c_str(), int(params[i].size()), SQLITE_TRANSIENT) != SQLITE_OK) {
+      std::string e = sqlite3_errmsg(db_);
+      sqlite3_finalize(stmt);
+      throw std::runtime_error(e);
+    }
+  }
   int cols = sqlite3_column_count(stmt);
   int rc;
   while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -67,8 +72,13 @@ int64_t Db::insert(const std::string &sql, const std::vector<std::string> &param
   sqlite3_stmt *stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
     throw std::runtime_error(sqlite3_errmsg(db_));
-  for (size_t i = 0; i < params.size(); ++i)
-    sqlite3_bind_text(stmt, int(i + 1), params[i].c_str(), int(params[i].size()), SQLITE_TRANSIENT);
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (sqlite3_bind_text(stmt, int(i + 1), params[i].c_str(), int(params[i].size()), SQLITE_TRANSIENT) != SQLITE_OK) {
+      std::string e = sqlite3_errmsg(db_);
+      sqlite3_finalize(stmt);
+      throw std::runtime_error(e);
+    }
+  }
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   if (rc != SQLITE_DONE && rc != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(db_));

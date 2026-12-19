@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <curl/curl.h>
+#include <mutex>
 #include <fstream>
 #include <ifaddrs.h>
 #include <netdb.h>
@@ -191,19 +192,28 @@ bool setRecordValue(const ZoneRef &zone, std::string &recordId, const std::strin
   if (!refreshRecords(zone, recs, err)) return false;
   std::string wantName = lowerStr(util::trim(name));
   std::string wantType = upperStr(util::trim(type));
+  Record *found = nullptr;
   for (auto &r : recs) {
     if (upperStr(r.type) != wantType) continue;
     if (lowerStr(r.name) != wantName) continue;
-    if (!recordId.empty() && r.id != recordId) continue;
-    recordId = r.id;
-    if (r.value == newIp) return true;
-    Record upd = r;
-    upd.value = newIp;
-    upd.values.clear();
-    return updateRecord(zone, upd, r.value, user, err);
+    if (!recordId.empty() && r.id == recordId) {
+      found = &r;
+      break;
+    }
+    // Stored record id may be stale (record re-created at the provider);
+    // fall back to the first record matching name + type.
+    if (!found) found = &r;
   }
-  err = "未在域名 " + zone.domain + " 中找到记录 " + name + " (" + type + ")";
-  return false;
+  if (!found) {
+    err = "未在域名 " + zone.domain + " 中找到记录 " + name + " (" + type + ")";
+    return false;
+  }
+  recordId = found->id;
+  if (found->value == newIp) return true;
+  Record upd = *found;
+  upd.value = newIp;
+  upd.values.clear();
+  return updateRecord(zone, upd, found->value, user, err);
 }
 
 void insertDdnsHistory(int64_t ruleId, int64_t now, const std::string &oldIp, const std::string &newIp, bool ok,
@@ -420,6 +430,14 @@ void saveFoRule(const FoRule &r, int64_t now) {
                std::to_string(now), std::to_string(r.id)});
 }
 
+// Serializes DDNS / failover evaluations: the background scheduler and API
+// handlers (manual run/check/switch) may otherwise drive the same rule at once
+// and double-write the provider record or history table.
+std::mutex &ruleMutex() {
+  static std::mutex m;
+  return m;
+}
+
 } // namespace
 
 // ------------------------- public API: address -------------------------
@@ -463,6 +481,7 @@ std::string detectAddress(const std::string &source, const std::string &iface, c
 // ------------------------- public API: DDNS -------------------------
 
 DdnsResult runDdnsRule(int64_t ruleId) {
+  std::lock_guard ruleLock(ruleMutex());
   DdnsResult out;
   auto rows = db().query("SELECT * FROM ddns_rules WHERE id=?", {std::to_string(ruleId)});
   if (rows.empty()) {
@@ -623,6 +642,7 @@ HealthResult probeTarget(const std::string &proto, const std::string &targetIp, 
 // ------------------------- public API: failover -------------------------
 
 FailoverOutcome evaluateFailoverRule(int64_t ruleId, int64_t now) {
+  std::lock_guard ruleLock(ruleMutex());
   FailoverOutcome out;
   if (now == 0) now = util::nowSec();
   FoRule r;
@@ -744,6 +764,7 @@ FailoverOutcome evaluateFailoverRule(int64_t ruleId, int64_t now) {
 }
 
 bool manualSwitchFailover(int64_t ruleId, const std::string &targetIp, const std::string &user, std::string &err) {
+  std::lock_guard ruleLock(ruleMutex());
   FoRule r;
   if (!loadFoRule(ruleId, r, err)) return false;
   std::string target = util::trim(targetIp);

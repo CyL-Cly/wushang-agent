@@ -122,7 +122,10 @@ void buildWafConfigFile(const WebServer &ws) {
   for (auto &c : custom.arr()) {
     std::string pat = c.str();
     if (pat.empty()) continue;
-    // Lua long-bracket string: use [==[ ]==] to avoid collisions
+    // Lua long-bracket string: use [==[ ]==] to avoid collisions; a pattern
+    // that contains the closing sequence would terminate the literal early
+    // and turn the rest of the regex into executable Lua code.
+    if (pat.find("]==]") != std::string::npos) continue;
     s += "    [==[" + pat + "]==],\n";
   }
   s += "  },\n}\n";

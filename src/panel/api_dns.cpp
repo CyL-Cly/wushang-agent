@@ -988,7 +988,7 @@ Response dnsCertsRenew(Request &req) {
     check(!opt.accountId.empty() && opt.accountId != "0", "证书 " + opt.domain + " 没有关联的 DNS 账号");
     opt.email = getSetting("dns_acme_email", "");
     opt.keyType = keyType;
-    opt.staging = body.at("staging").asBool();
+    opt.staging = body.contains("staging") ? body.at("staging").asBool() : rows[0].getInt("staging") == 1;
     opt.force = body.contains("force") && body.at("force").asBool();
     opt.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
     tasks.push(taskToJson(*startCertTask("续期证书 " + opt.domain, opt, req)));
@@ -1056,11 +1056,20 @@ Response dnsCertsApply(Request &req) {
   // The message must be built after the call: argument evaluation order is
   // unspecified, so reading `err` inside the same call can see it still empty.
   std::string err;
+  std::string backupCert, backupKey;
+  bool hadCert = util::readFile(certPath(siteId), backupCert, 4 << 20);
+  bool hadKey = util::readFile(keyPath(siteId), backupKey, 4 << 20);
   bool staged = stageSiteCertFiles(siteId, certFile, keyFile, err);
   check(staged, "套用失败：" + err);
   std::string out;
   bool configOk = testWebServerConfig(out);
-  if (!configOk) fail("配置测试失败，已保留原证书：\n" + out);
+  if (!configOk) {
+    // stageSiteCertFiles already replaced the site certificate files; put the
+    // previous pair back so the running site keeps a matching cert/key.
+    if (hadCert) util::writeFileAtomic(certPath(siteId), backupCert, 0644);
+    if (hadKey) util::writeFileAtomic(keyPath(siteId), backupKey, 0600);
+    fail("配置测试失败：" + out);
+  }
   bool reloaded = reloadWebServer(err);
   check(reloaded, "重载失败：" + err);
   db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"
@@ -1146,6 +1155,7 @@ Response dnsCertDel(Request &req) {
   }
   db().insert("DELETE FROM certificate_versions WHERE domain=?", {domain});
   db().insert("DELETE FROM certificate_bindings WHERE domain=?", {domain});
+  db().insert("UPDATE sites SET cert_id=0 WHERE cert_id=?", {id});
   db().insert("DELETE FROM dns_certs WHERE id=?", {id});
   auditLog("ssl.delete", "cert:" + domain, "ok", "", &req);
   return Response::ok();
@@ -1200,7 +1210,7 @@ Response dnsCertUpload(Request &req) {
   }
   db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
               "auto_renew,created,staging) VALUES(?,0,'manual','issued','',?,?,?,?,0,?,0) ON CONFLICT(domain) DO UPDATE "
-              "SET provider='manual',status='issued',message='',cert_path=excluded.cert_path,"
+              "SET account_id=0,provider='manual',status='issued',message='',cert_path=excluded.cert_path,"
               "key_path=excluded.key_path,issued=excluded.issued,expires=excluded.expires,auto_renew=0,staging=0",
               {domain, ssl::currentCertPath(domain), ssl::currentKeyPath(domain), std::to_string(info.notBefore),
                std::to_string(info.notAfter), std::to_string(now)});

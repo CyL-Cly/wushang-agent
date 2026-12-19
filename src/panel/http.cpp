@@ -349,9 +349,10 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
       req.target = ph.target;
       auto qpos = ph.target.find('?');
       if (qpos == std::string::npos) {
-        req.path = util::urlDecode(ph.target);
+        // '+' is a literal character in a path, only a space in the query string.
+        req.path = util::urlDecode(ph.target, false);
       } else {
-        req.path = util::urlDecode(ph.target.substr(0, qpos));
+        req.path = util::urlDecode(ph.target.substr(0, qpos), false);
         req.query = ph.target.substr(qpos + 1);
       }
       req.q = util::parseQuery(req.query);
@@ -364,9 +365,13 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
       bool hasLength = false;
       if (!req.header("content-length").empty()) {
         try {
-          contentLength = std::stoull(req.header("content-length"));
+          size_t used = 0;
+          std::string cl = util::trim(req.header("content-length"));
+          contentLength = std::stoull(cl, &used);
+          if (used != cl.size()) throw std::invalid_argument("trailing characters");
         } catch (...) {
-          Response r = Response::error("invalid content-length", 400);
+          std::string out = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+          c->writeAll(out);
           break;
         }
         hasLength = true;
@@ -404,7 +409,12 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
             if (util::startsWith(buf, "\r\n")) buf.erase(0, 2);
             break;
           }
-          if (req.body.size() + chunk > maxBody_) break;
+          if (req.body.size() + chunk > maxBody_) {
+            std::string out = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            c->writeAll(out);
+            delete c;
+            return;
+          }
           while (buf.size() < chunk + 2) {
             if (!readMore(c, buf, idle)) {
               delete c;
@@ -449,12 +459,13 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
       }
       if (resp.close) keepAlive = false;
 
-      std::string headOut = "HTTP/1.1 " + std::to_string(resp.status) + " " + statusText(resp.status) + "\r\n";
+      std::string headOut;
       if (!resp.file_path.empty()) {
         struct stat st{};
         if (::stat(resp.file_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
           resp = Response::error("file not found", 404);
         } else {
+          headOut = "HTTP/1.1 " + std::to_string(resp.status) + " " + statusText(resp.status) + "\r\n";
           headOut += "Content-Type: " + util::mimeType(resp.file_path) + "\r\n";
           headOut += "Content-Length: " + std::to_string(st.st_size) + "\r\n";
           if (!resp.file_name.empty()) {
@@ -493,6 +504,9 @@ void HttpServer::serveConn(Conn *c, Handler handler, WsHandler wsHandler) {
           if (!keepAlive) break;
           continue;
         }
+      }
+      if (resp.file_path.empty()) {
+        headOut = "HTTP/1.1 " + std::to_string(resp.status) + " " + statusText(resp.status) + "\r\n";
       }
       headOut += "Content-Type: " + resp.content_type + "\r\n";
       headOut += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
@@ -562,10 +576,11 @@ int wsRecv(Conn &c, std::string &payload) {
     unsigned char ext[8];
     size_t extLen = len == 126 ? 2 : len == 127 ? 8 : 0;
     size_t eoff = 0;
+    int extStalls = 0;
     while (eoff < extLen) {
       int n = c.readRaw(reinterpret_cast<char *>(ext) + eoff, extLen - eoff);
-      if (n > 0) eoff += size_t(n);
-      else if (n == -2) continue;
+      if (n > 0) { eoff += size_t(n); extStalls = 0; }
+      else if (n == -2) { if (++extStalls > 1200) return -1; }
       else return -1;
     }
     if (len == 126) len = (uint64_t(ext[0]) << 8) | ext[1];
@@ -577,24 +592,29 @@ int wsRecv(Conn &c, std::string &payload) {
     unsigned char mask[4] = {0, 0, 0, 0};
     if (masked) {
       size_t moff = 0;
+      int maskStalls = 0;
       while (moff < 4) {
         int n = c.readRaw(reinterpret_cast<char *>(mask) + moff, 4 - moff);
-        if (n > 0) moff += size_t(n);
-        else if (n == -2) continue;
+        if (n > 0) { moff += size_t(n); maskStalls = 0; }
+        else if (n == -2) { if (++maskStalls > 1200) return -1; }
         else return -1;
       }
     }
     std::string data(size_t(len), '\0');
     size_t off = 0;
+    int payloadStalls = 0;
     while (off < len) {
       int n = c.readRaw(data.data() + off, size_t(len - off));
-      if (n > 0) off += size_t(n);
-      else if (n == -2) continue;
+      if (n > 0) { off += size_t(n); payloadStalls = 0; }
+      else if (n == -2) { if (++payloadStalls > 1200) return -1; }
       else return -1;
     }
     if (masked)
       for (size_t i = 0; i < data.size(); ++i) data[i] = char(data[i] ^ mask[i & 3]);
-    if (opcode == 9 || opcode == 10) return opcode; // ping/pong handled by caller
+    if (opcode == 9 || opcode == 10) {
+      payload = data; // ping payload is echoed back by the caller as pong
+      return opcode;
+    }
     if (opcode == 8) return 8;
     if (opcode != 0) firstOpcode = opcode;
     payload += data;

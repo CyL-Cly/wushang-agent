@@ -144,8 +144,12 @@ const Zone *zoneFor(const std::vector<Zone> &zones, const std::string &name) {
 
 // "_acme-challenge" plus the sub domain part below the zone apex.
 std::string challengeName(const Zone &zone, const std::string &domain) {
+  // Wildcard certificates validate the base domain: _acme-challenge.example.com.
+  std::string d = domain;
+  if (d.rfind("*.", 0) == 0) d = d.substr(2);
   std::string sub = "_acme-challenge";
-  if (domain.size() > zone.domain.size()) sub += domain.substr(0, domain.size() - zone.domain.size() - 1);
+  if (!zone.domain.empty() && d.size() > zone.domain.size() + 1)
+    sub += "." + d.substr(0, d.size() - zone.domain.size() - 1);
   return sub + "." + zone.domain;
 }
 

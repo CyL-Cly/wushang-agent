@@ -31,6 +31,7 @@ int taskLegacyStatus(TaskState s);
 
 struct Task {
   std::string id, name, kind;
+  bool lockOwned = false; // guarded by the task-system mutex; true while this task holds its lockKey in g_locks
   std::atomic<int> status{0}; // legacy numeric mirror of `state`
   TaskState state = TaskState::Pending;
   int progress = 0; // 0..100

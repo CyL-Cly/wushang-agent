@@ -200,8 +200,12 @@ std::string serverDirectives(const Site &s, const WebServer &ws, const WebCaps &
       skipped(out, "gzip", "ngx_http_gzip_module missing");
     } else {
       out += "    gzip on;\n";
-      out += "    gzip_comp_level " + std::to_string(gzip.at("level").asInt(5)) + ";\n";
-      out += "    gzip_min_length " + std::to_string(gzip.at("min_length").asInt(1024)) + ";\n";
+      int level = int(gzip.at("level").asInt(5));
+      if (level < 1 || level > 9) level = 5;
+      out += "    gzip_comp_level " + std::to_string(level) + ";\n";
+      int minLen = int(gzip.at("min_length").asInt(1024));
+      if (minLen < 0) minLen = 0;
+      out += "    gzip_min_length " + std::to_string(minLen) + ";\n";
       out += "    gzip_vary on;\n";
       out += "    gzip_types " + std::string(kCompressTypes) + ";\n";
     }
@@ -213,7 +217,9 @@ std::string serverDirectives(const Site &s, const WebServer &ws, const WebCaps &
       skipped(out, "brotli", "ngx_brotli module missing");
     } else {
       out += "    brotli on;\n";
-      out += "    brotli_comp_level " + std::to_string(brotli.at("level").asInt(5)) + ";\n";
+      int blevel = int(brotli.at("level").asInt(5));
+      if (blevel < 0 || blevel > 11) blevel = 5;
+      out += "    brotli_comp_level " + std::to_string(blevel) + ";\n";
       out += "    brotli_types " + std::string(kCompressTypes) + ";\n";
     }
   }
@@ -237,9 +243,11 @@ std::string serverDirectives(const Site &s, const WebServer &ws, const WebCaps &
   if (rate.at("enabled").asBool()) {
     if (!caps.limitReq)
       skipped(out, "rate_limit", "ngx_http_limit_req_module missing");
-    else
-      out += "    limit_req zone=" + rateZoneName(s) + " burst=" +
-             std::to_string(rate.at("burst").asInt(20)) + " nodelay;\n";
+    else {
+      int burst = int(rate.at("burst").asInt(20));
+      if (burst < 0) burst = 0;
+      out += "    limit_req zone=" + rateZoneName(s) + " burst=" + std::to_string(burst) + " nodelay;\n";
+    }
   }
 
   // Custom error pages: only wired up when the target file really exists,

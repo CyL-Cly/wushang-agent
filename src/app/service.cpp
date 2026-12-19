@@ -17,7 +17,7 @@ namespace {
 // releases it even on a crash. No heartbeat files or writes to flash.
 std::shared_ptr<void> sessionLock(const string &name, bool query, bool &busy) {
 #ifdef _WIN32
-  HANDLE file = CreateFileW(fs::path(name).c_str(), GENERIC_READ,
+  HANDLE file = CreateFileW(fs::path(name).c_str(), GENERIC_READ | (query ? GENERIC_WRITE : 0),
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE)

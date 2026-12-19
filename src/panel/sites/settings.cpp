@@ -534,6 +534,7 @@ Json publicSettings(const Json &settings) {
   Json out = settings;
   if (!out.isObject() || !out.contains("basic_auth")) return out;
   Json b = out.at("basic_auth");
+  if (!b.isObject()) return out;
   Json users = Json::array();
   for (auto &u : b.at("users").arr()) {
     Json o = Json::object();

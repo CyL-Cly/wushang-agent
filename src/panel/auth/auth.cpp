@@ -5,6 +5,7 @@
 #include "store.hpp"
 #include "util.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <set>
 
@@ -144,6 +145,7 @@ bool checkPasswordPolicy(const std::string &pw, std::string &reason) {
 }
 
 std::string generatePassword(size_t len) {
+  if (len < 4) len = 4; // must have room for one character of each class
   static const std::string lower = "abcdefghijkmnpqrstuvwxyz";
   static const std::string upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   static const std::string digits = "23456789";
@@ -262,61 +264,50 @@ bool ipMatches(const std::string &ip, const std::string &rule) {
   bool v6 = ip.find(':') != std::string::npos;
   if (v6 != (base.find(':') != std::string::npos)) return false;
   if (v6) {
-    // Compare the leading prefix bits of the textual forms.
-    auto expand = [](const std::string &s) {
-      std::string full;
-      size_t start = 0;
-      int groups = 0;
-      for (size_t i = 0; i <= s.size(); ++i) {
-        if (i == s.size() || s[i] == ':') {
-          std::string g = s.substr(start, i - start);
-          if (g == "::") {
-            while (groups < 8) {
-              full += "0000";
-              ++groups;
-            }
-          } else {
-            while (g.size() < 4) g.insert(g.begin(), '0');
-            full += g;
-            ++groups;
-          }
-          start = i + 1;
-        }
-      }
-      while (groups < 8) {
-        full += "0000";
-        ++groups;
-      }
-      return full;
+    if (prefix < 0 || prefix > 128) return false;
+    std::string ipText = ip, baseText = base;
+    auto stripZone = [](std::string &t) {
+      auto p = t.find('%');
+      if (p != std::string::npos) t.resize(p);
     };
-    std::string a = expand(ip), b = expand(base);
-    if (a.size() != 32 || b.size() != 32) return false;
+    auto stripBrackets = [](std::string &t) {
+      if (t.size() >= 2 && t.front() == '[' && t.back() == ']') t = t.substr(1, t.size() - 2);
+    };
+    stripBrackets(ipText);
+    stripBrackets(baseText);
+    stripZone(ipText);
+    stripZone(baseText);
+    in6_addr addrA{}, addrB{};
+    if (inet_pton(AF_INET6, ipText.c_str(), &addrA) != 1) return false;
+    if (inet_pton(AF_INET6, baseText.c_str(), &addrB) != 1) return false;
     int bits = prefix;
-    for (size_t i = 0; i < 32 && bits > 0; ++i) {
-      auto va = std::stoi(a.substr(i, 1), nullptr, 16);
-      auto vb = std::stoi(b.substr(i, 1), nullptr, 16);
-      int take = std::min(4, bits);
-      int mask = (0xf << (4 - take)) & 0xf;
-      if ((va & mask) != (vb & mask)) return false;
+    for (size_t i = 0; i < 16 && bits > 0; ++i) {
+      int take = std::min(8, bits);
+      int mask = (0xff << (8 - take)) & 0xff;
+      if ((addrA.s6_addr[i] & mask) != (addrB.s6_addr[i] & mask)) return false;
       bits -= take;
     }
     return true;
   }
-  auto toInt = [](const std::string &s) {
-    unsigned int v = 0;
-    try {
-      v = (unsigned int)std::stoul(s);
-    } catch (...) {
-    }
-    return v;
+  auto toInt = [](const std::string &s, int &out) {
+    if (s.empty() || s.size() > 3 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+    int v = 0;
+    for (char c : s) v = v * 10 + (c - '0');
+    if (v > 255) return false;
+    out = v;
+    return true;
   };
   auto parts = util::split(ip, '.');
   auto baseParts = util::split(base, '.');
   if (parts.size() != 4 || baseParts.size() != 4) return false;
   uint32_t a = 0, b = 0;
   for (int i = 0; i < 4; ++i) {
-    a = (a << 8) | (toInt(parts[i]) & 0xff);
-    b = (b << 8) | (toInt(baseParts[i]) & 0xff);
+    int av = 0, bv = 0;
+    // Reject malformed octets (empty, >255, sign, junk) instead of masking
+    // them into an arbitrary byte.
+    if (!toInt(parts[i], av) || !toInt(baseParts[i], bv)) return false;
+    a = (a << 8) | uint32_t(av);
+    b = (b << 8) | uint32_t(bv);
   }
   if (prefix < 0 || prefix > 32) return false;
   if (prefix == 0) return true;

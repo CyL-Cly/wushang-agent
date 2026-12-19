@@ -65,12 +65,19 @@ Response dockerOverview(Request &req) {
   if (info.code == 0) {
     auto parts = util::split(util::trim(info.out), '|', true);
     if (parts.size() >= 6) {
+      auto toNum = [](const std::string &s) -> int64_t {
+        try {
+          return s.empty() ? 0 : std::stoll(s);
+        } catch (...) {
+          return 0;
+        }
+      };
       Json i = Json::object();
-      i["containers"] = std::stoll(parts[0].empty() ? "0" : parts[0]);
-      i["running"] = std::stoll(parts[1].empty() ? "0" : parts[1]);
-      i["paused"] = std::stoll(parts[2].empty() ? "0" : parts[2]);
-      i["stopped"] = std::stoll(parts[3].empty() ? "0" : parts[3]);
-      i["images"] = std::stoll(parts[4].empty() ? "0" : parts[4]);
+      i["containers"] = toNum(parts[0]);
+      i["running"] = toNum(parts[1]);
+      i["paused"] = toNum(parts[2]);
+      i["stopped"] = toNum(parts[3]);
+      i["images"] = toNum(parts[4]);
       i["driver"] = parts[5];
       data["info"] = i;
     }
@@ -163,7 +170,7 @@ Response containersLogs(Request &req) {
     lines = std::clamp<size_t>(std::stoull(req.queryParam("lines", "200")), 1, 2000);
   } catch (...) {
   }
-  auto r = util::execArgs({"docker", "logs", "--tail", std::to_string(lines), id}, 20);
+  auto r = dk({"docker", "logs", "--tail", std::to_string(lines), id}, 20);
   Json j = Json::object();
   j["output"] = r.out;
   return Response::ok(j);
@@ -255,9 +262,13 @@ Response composeAction(Request &req) {
   std::string name = req.param("name");
   if (name.empty()) name = body.at("name").str();
   name = util::sanitizeName(name, 48);
+  check(!name.empty() && name != "." && name != "..", "项目名称无效");
+  std::string action = body.at("action").str("save");
+  check(action == "save" || action == "up" || action == "down" || action == "restart" || action == "pull" ||
+            action == "ps" || action == "remove",
+        "未知操作");
   std::string dir = composeDir() + "/" + name;
   std::string file = dir + "/docker-compose.yml";
-  std::string action = body.at("action").str("save");
   util::mkdirp(dir);
   if (body.contains("content") && !body.at("content").str().empty()) {
     util::writeFileAtomic(file, body.at("content").str(), 0644);

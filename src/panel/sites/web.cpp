@@ -139,13 +139,32 @@ void ensureWebConfigs(const WebServer &ws) {
   // make sure the pid file path is explicit so the panel can track the master process
   std::string pidLine = "pid " + ws.pidFile + ";";
   if (content.find(pidLine) == std::string::npos) {
-    auto pos = content.find("#pid");
-    if (pos != std::string::npos) {
-      auto eol = content.find('\n', pos);
-      content.replace(pos, eol == std::string::npos ? std::string::npos : eol - pos, pidLine);
-    } else {
-      content = pidLine + "\n" + content;
+    // Replace an active `pid ...;` directive in place: prepending another one
+    // (or only handling the commented `#pid` form) leaves duplicate / stale
+    // pid paths in the main configuration.
+    size_t lineStart = 0;
+    bool replaced = false;
+    while (lineStart <= content.size()) {
+      auto eol = content.find('\n', lineStart);
+      if (eol == std::string::npos) eol = content.size();
+      std::string line = content.substr(lineStart, eol - lineStart);
+      auto first = line.find_first_not_of(" \t");
+      if (first != std::string::npos) {
+        auto last = line.find_last_not_of(" \t\r");
+        std::string trimmed = line.substr(first, last - first + 1);
+        bool activePid = trimmed.rfind("pid", 0) == 0 && trimmed.size() > 3 &&
+                         (trimmed[3] == ' ' || trimmed[3] == '\t') && trimmed.back() == ';';
+        bool commentedPid = trimmed.rfind("#pid", 0) == 0;
+        if (activePid || commentedPid) {
+          content.replace(lineStart + first, eol - lineStart - first, pidLine);
+          replaced = true;
+          break;
+        }
+      }
+      if (eol == content.size()) break;
+      lineStart = eol + 1;
     }
+    if (!replaced) content = pidLine + "\n" + content;
     changed = true;
   }
   if (content.find("wushang/sites") == std::string::npos) {

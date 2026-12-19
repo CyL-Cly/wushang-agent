@@ -478,10 +478,28 @@ bool deployToPanel(const std::string &domain, std::string &err) {
     err = "无法创建面板数据目录";
     return false;
   }
-  bool wroteCert = util::writeFileAtomic(certPath, cert, 0644, &err);
-  if (!wroteCert) return false;
-  bool wroteKey = util::writeFileAtomic(keyPath, key, 0600, &err);
-  if (!wroteKey) return false;
+  // Stage both files first so a failure never leaves a mismatched cert/key pair.
+  std::string certTmp = certPath + ".tmp", keyTmp = keyPath + ".tmp";
+  if (!util::writeFileAtomic(certTmp, cert, 0644, &err) || !util::writeFileAtomic(keyTmp, key, 0600, &err)) {
+    std::error_code ec;
+    fs::remove(certTmp, ec);
+    fs::remove(keyTmp, ec);
+    return false;
+  }
+  std::error_code ec;
+  fs::rename(certTmp, certPath, ec);
+  if (ec) {
+    err = "写入面板证书失败：" + ec.message();
+    fs::remove(certTmp, ec);
+    fs::remove(keyTmp, ec);
+    return false;
+  }
+  fs::rename(keyTmp, keyPath, ec);
+  if (ec) {
+    err = "写入面板私钥失败：" + ec.message();
+    fs::remove(keyTmp, ec);
+    return false;
+  }
   setSetting("panel_cert_file", certPath);
   setSetting("panel_key_file", keyPath);
   // The panel has exactly one certificate bound to it.

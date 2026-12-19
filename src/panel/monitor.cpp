@@ -143,6 +143,9 @@ uint64_t diskSectors(uint64_t &readBytes, uint64_t &writeBytes) {
     uint64_t v[14] = {0};
     ss >> major >> minor >> name;
     if (name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0) continue;
+    // Only whole disks are listed under /sys/block; counting partitions as
+    // well double-counts every byte of I/O.
+    if (!util::isDir("/sys/block/" + name)) continue;
     for (int i = 0; i < 11 && (ss >> v[i]); ++i) {}
     readBytes += v[2] * 512;  // sectors read (field 3)
     writeBytes += v[6] * 512; // sectors written (field 7)

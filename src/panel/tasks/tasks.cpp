@@ -167,20 +167,33 @@ struct KindSlotGuard {
   }
 };
 
+// Releases the task's lockKey only when this task is still the owner, so a
+// late cancellation can never erase a lock that a newer task has already taken.
+void releaseTaskLock(const std::shared_ptr<Task> &task) {
+  std::lock_guard glock(g_mu);
+  if (task->lockOwned) {
+    if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+    task->lockOwned = false;
+  }
+}
+
 // Runs fn in a detached thread, driving the persisted state machine.
 void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
   try {
     std::thread([task, fn]() {
       if (!acquireKindSlot(task)) {
         int64_t now = util::nowSec();
-        std::lock_guard lock(task->mu);
-        task->state = TaskState::Cancelled;
-        task->status = taskLegacyStatus(task->state);
-        task->finished = now;
-        task->append("[" + util::formatLocal(now) + "] 任务已取消");
-        syncTask(task);
-        std::lock_guard glock(g_mu);
-        if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+        {
+          std::lock_guard lock(task->mu);
+          if (task->state != TaskState::Cancelled) {
+            task->state = TaskState::Cancelled;
+            task->status = taskLegacyStatus(task->state);
+            task->finished = now;
+            task->append("[" + util::formatLocal(now) + "] 任务已取消");
+          }
+          syncTask(task);
+        }
+        releaseTaskLock(task);
         return;
       }
       KindSlotGuard slotGuard{task->kind, true};
@@ -256,15 +269,16 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
         // Keep the lock while waiting so a duplicate submission stays blocked.
         std::this_thread::sleep_for(std::chrono::seconds(backoffSeconds(task->attempts)));
         if (task->cancel.load()) {
-          std::lock_guard lock(task->mu);
-          task->state = TaskState::Cancelled;
-          task->status = taskLegacyStatus(task->state);
-          task->finished = util::nowSec();
-          task->retryAt = 0;
-          task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
-          syncTask(task);
-          std::lock_guard glock(g_mu);
-          if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+          {
+            std::lock_guard lock(task->mu);
+            task->state = TaskState::Cancelled;
+            task->status = taskLegacyStatus(task->state);
+            task->finished = util::nowSec();
+            task->retryAt = 0;
+            task->append("[" + util::formatLocal(task->finished) + "] 任务已取消");
+            syncTask(task);
+          }
+          releaseTaskLock(task);
           return;
         }
         task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
@@ -272,8 +286,7 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
         spawn(task, fn);
         return;
       }
-      std::lock_guard glock(g_mu);
-      if (!task->lockKey.empty()) g_locks.erase(task->lockKey);
+      releaseTaskLock(task);
     }).detach();
   } catch (const std::exception &e) {
     std::lock_guard lock(task->mu);
@@ -357,6 +370,7 @@ std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind
     if (!task->lockKey.empty()) {
       if (g_locks.count(task->lockKey) || dbLockBusy(task->lockKey, task->id)) return nullptr;
       g_locks.insert(task->lockKey);
+      task->lockOwned = true;
     }
     g_tasks[task->id] = task;
   }
@@ -422,6 +436,7 @@ void recoverTasks() {
           continue;
         }
         g_locks.insert(task->lockKey);
+        task->lockOwned = true;
       }
       g_tasks[task->id] = task;
     }
@@ -443,12 +458,16 @@ Json taskToJson(const Task &t) {
   j["name"] = t.name;
   j["kind"] = t.kind;
   TaskState s;
-  int progress = 0;
+  int progress = 0, attempts = 0, maxAttempts = 0;
+  int64_t retryAt = 0;
   std::string log, result;
   {
     std::lock_guard lock(t.mu);
     s = t.state;
     progress = t.progress;
+    attempts = t.attempts;
+    maxAttempts = t.maxAttempts;
+    retryAt = t.retryAt;
     log = t.log;
     result = t.result;
   }
@@ -459,9 +478,9 @@ Json taskToJson(const Task &t) {
   j["parent"] = t.parent;
   j["lock_key"] = t.lockKey;
   j["user"] = t.user;
-  j["attempts"] = t.attempts;
-  j["max_attempts"] = t.maxAttempts;
-  j["retry_at"] = t.retryAt;
+  j["attempts"] = attempts;
+  j["max_attempts"] = maxAttempts;
+  j["retry_at"] = retryAt;
   j["resumable"] = t.resumable;
   j["payload"] = t.payload;
   j["created"] = t.created;
@@ -526,16 +545,21 @@ void cancelTask(const std::string &id) {
   t->cancel = true;
   int pid = t->pid->load();
   if (pid > 0) ::kill(-pid, SIGTERM);
-  if (t->state == TaskState::Pending || t->state == TaskState::Paused) {
+  bool released = false;
+  {
+    // t->mu is deliberately not held while touching g_mu: listTasks() takes
+    // g_mu then t->mu, so the reverse order here could deadlock.
     std::lock_guard lock(t->mu);
-    t->state = TaskState::Cancelled;
-    t->status = taskLegacyStatus(t->state);
-    t->finished = util::nowSec();
-    t->append("[" + util::formatLocal(t->finished) + "] 任务已取消");
-    syncTask(t);
-    std::lock_guard glock(g_mu);
-    if (!t->lockKey.empty()) g_locks.erase(t->lockKey);
+    if (t->state == TaskState::Pending || t->state == TaskState::Paused) {
+      t->state = TaskState::Cancelled;
+      t->status = taskLegacyStatus(t->state);
+      t->finished = util::nowSec();
+      t->append("[" + util::formatLocal(t->finished) + "] 任务已取消");
+      syncTask(t);
+      released = true;
+    }
   }
+  if (released) releaseTaskLock(t);
 }
 
 void retryTask(const std::string &id) {
@@ -563,6 +587,7 @@ void retryTask(const std::string &id) {
     if (!t->lockKey.empty()) {
       if (g_locks.count(t->lockKey) || dbLockBusy(t->lockKey, t->id)) throw std::runtime_error("已有相同任务正在执行");
       g_locks.insert(t->lockKey);
+      t->lockOwned = true;
     }
     g_tasks[t->id] = t;
   }
