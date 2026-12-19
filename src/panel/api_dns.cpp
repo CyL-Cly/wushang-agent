@@ -1066,7 +1066,7 @@ Response dnsCertsApply(Request &req) {
     return Response::ok(data);
   }
   // Manual deployment to one site still verifies that every bound domain is covered.
-  auto site = db().query("SELECT id,name,domains FROM sites WHERE id=?", {siteId});
+  auto site = db().query("SELECT id,name,domains,ssl_mode FROM sites WHERE id=?", {siteId});
   check(!site.empty(), "站点不存在", 404);
   std::vector<std::string> hosts;
   // The parsed JSON must outlive the loop: iterating over a member of a
@@ -1082,27 +1082,41 @@ Response dnsCertsApply(Request &req) {
   // The message must be built after the call: argument evaluation order is
   // unspecified, so reading `err` inside the same call can see it still empty.
   std::string err;
-  util::FileBackup backupCert = util::backupFile(sites::certPath(siteId));
-  util::FileBackup backupKey = util::backupFile(sites::keyPath(siteId));
-  auto restorePair = [&] {
-    util::restoreFile(sites::certPath(siteId), backupCert, 0644);
-    util::restoreFile(sites::keyPath(siteId), backupKey, 0600);
+  std::string oldCert, oldKey, backupErr;
+  bool hadCert = false;
+  // The certificate paths are keyed by site *name* (certs/<name>/...), so the
+  // backup has to go through the helpers that resolve the name from the id and
+  // that also put the DB flag and the rendered configuration back.
+  if (!backupSiteCert(siteId, oldCert, oldKey, hadCert, backupErr)) fail("备份站点证书失败：" + backupErr);
+  std::string prevSslMode = site[0].get("ssl_mode");
+  auto rollback = [&] {
+    try {
+      std::string restoreErr;
+      restoreSiteCert(siteId, oldCert, oldKey, hadCert, restoreErr);
+      if (hadCert && prevSslMode != "dns")
+        db().insert("UPDATE sites SET ssl_mode=? WHERE id=?", {prevSslMode, siteId});
+    } catch (...) {
+    }
+    std::string ignored;
+    reloadWebServer(ignored);
   };
   bool staged = stageSiteCertFiles(siteId, certFile, keyFile, err);
-  check(staged, "套用失败：" + err);
+  if (!staged) {
+    rollback();
+    fail("套用失败：" + err);
+  }
   std::string out;
   bool configOk = testWebServerConfig(out);
   if (!configOk) {
-    // stageSiteCertFiles already replaced the site certificate files; put the
-    // previous pair back so the running site keeps a matching cert/key.
-    restorePair();
+    // stageSiteCertFiles already replaced the site certificate files, flipped
+    // the SSL flag and rewrote the site configuration; undo all three so the
+    // running site keeps a matching pair and a valid configuration.
+    rollback();
     fail("配置测试失败：" + out);
   }
   bool reloaded = reloadWebServer(err);
   if (!reloaded) {
-    restorePair();
-    std::string ignored;
-    reloadWebServer(ignored);
+    rollback();
     fail("重载失败：" + err);
   }
   db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"

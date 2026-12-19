@@ -140,6 +140,9 @@ Response serveStatic(const Request &req) {
 }
 
 Response dispatchHttp(Request &req) {
+  // Checked before anything reads a setting: while a backup is being restored
+  // the database connection is closed and must not be touched.
+  if (maintenanceMode().load()) return Response::error("面板正在恢复备份，请稍后重试", 503);
   Response netResp;
   if (!auth::networkGuard(req, netResp)) return netResp;
   std::string stripped;
@@ -173,6 +176,10 @@ void rejectWs(Conn &conn, int status, const char *text) {
 }
 
 void handleWs(Conn &conn, const Request &req) {
+  if (maintenanceMode().load()) {
+    rejectWs(conn, 503, "Service Unavailable");
+    return;
+  }
   Request r = req;
   Response denied;
   std::string stripped;

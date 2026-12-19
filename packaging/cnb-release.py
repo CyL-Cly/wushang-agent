@@ -16,6 +16,7 @@
 import argparse
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -25,9 +26,21 @@ import urllib.request
 API = os.environ.get("CNB_API", "https://api.cnb.cool")
 WEB = os.environ.get("CNB_WEB", "https://cnb.cool")
 ARCHIVE_EXT = {"windows-amd64": "zip"}
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 
-def call(method, url, token, data=None, raw=None, content_type=None, timeout=600):
+class ApiError(SystemExit):
+    """HTTP API 调用失败，保留状态码供并发竞态等场景判断。"""
+
+    def __init__(self, status_code, method, url, detail):
+        self.status_code = status_code
+        self.method = method
+        self.url = url
+        self.detail = detail
+        super().__init__(f"HTTP {status_code} for {method} {url}: {detail}")
+
+
+def call(method, url, token, data=None, raw=None, content_type=None, timeout=600, retries=3):
     headers = {"Accept": "application/vnd.cnb.api+json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -39,13 +52,31 @@ def call(method, url, token, data=None, raw=None, content_type=None, timeout=600
         body = raw
         if content_type:
             headers["Content-Type"] = content_type
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = response.read()
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:500]
-        raise SystemExit(f"HTTP {error.code} for {method} {url}: {detail}") from error
+
+    payload = b""
+    for attempt in range(retries + 1):
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = response.read()
+            break
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:500]
+            if error.code in TRANSIENT_HTTP_CODES and attempt < retries:
+                delay = 2 ** attempt
+                print(f"transient HTTP {error.code} for {method} {url}, retry in {delay}s ({attempt + 1}/{retries})",
+                      flush=True)
+                time.sleep(delay)
+                continue
+            raise ApiError(error.code, method, url, detail) from error
+        except urllib.error.URLError as error:
+            if attempt < retries:
+                delay = 2 ** attempt
+                print(f"transient network error for {method} {url}: {error.reason}, retry in {delay}s ({attempt + 1}/{retries})",
+                      flush=True)
+                time.sleep(delay)
+                continue
+            raise SystemExit(f"network error for {method} {url}: {error.reason}") from error
     if not payload:
         return {}
     try:
@@ -57,10 +88,38 @@ def call(method, url, token, data=None, raw=None, content_type=None, timeout=600
 def find_release(repo, tag, token):
     try:
         return call("GET", f"{API}/{repo}/-/releases/tags/{tag}", token)
-    except SystemExit as error:
-        if "HTTP 404" in str(error):
+    except ApiError as error:
+        if error.status_code == 404:
             return None
         raise
+
+
+def ensure_release(repo, tag, name, body, target, token, retries=3):
+    """查找或创建草稿 Release；多条流水线并发创建冲突时自动回查复用。"""
+    release = find_release(repo, tag, token)
+    if release is not None:
+        print(f"reusing release {tag} (id {release.get('id')}, draft={release.get('draft')})", flush=True)
+        return release
+
+    try:
+        release = call("POST", f"{API}/{repo}/-/releases", token,
+                       data={"tag_name": tag, "name": name, "body": body,
+                             "target_commitish": target or f"refs/tags/{tag}",
+                             "draft": True, "prerelease": False, "make_latest": "false"})
+        print(f"created draft release {tag} (id {release.get('id')})", flush=True)
+        return release
+    except ApiError as error:
+        if error.status_code not in {400, 409, 422}:
+            raise
+        print(f"create release race (HTTP {error.status_code}) for {tag}, checking existing release...", flush=True)
+        for attempt in range(retries):
+            time.sleep(1.5)
+            existing = find_release(repo, tag, token)
+            if existing is not None:
+                print(f"adopted release {tag} (id {existing.get('id')}, draft={existing.get('draft')})", flush=True)
+                return existing
+            if attempt + 1 == retries:
+                raise
 
 
 def asset_names(release):
@@ -123,6 +182,8 @@ def sync_checksums(repo, release_id, tag, path, token, attempts=5):
     上传后重新读取远端内容，一旦发现上传前存在的条目消失就重新合并再上传。
     """
     local = local_checksums(path)
+    last_missing = {}
+    last_lost = []
     for attempt in range(attempts):
         before = remote_checksums(repo, tag)
         merged = dict(before)
@@ -134,12 +195,21 @@ def sync_checksums(repo, release_id, tag, path, token, attempts=5):
             os.unlink(temporary)
         after = remote_checksums(repo, tag)
         lost = [name for name in before if name not in after]
-        missing = [name for name, value in local.items() if after.get(name) != value]
+        missing = {name: value for name, value in local.items() if after.get(name) != value}
         if not lost and not missing:
             return
-        print("checksums raced (lost: %s; missing: %s), retry %d"
-              % (", ".join(lost) or "-", ", ".join(missing) or "-", attempt + 1), flush=True)
-        time.sleep(3)
+        last_lost = lost
+        last_missing = missing
+        if attempt + 1 < attempts:
+            delay = 2.0 + random.uniform(0.5, 2.5)
+            print("checksums raced (lost: %s; missing: %s), retry %d in %.1fs"
+                  % (", ".join(lost) or "-", ", ".join(missing) or "-", attempt + 1, delay), flush=True)
+            time.sleep(delay)
+    if last_missing:
+        raise SystemExit(
+            "failed to sync SHA256SUMS after %d attempts (lost: %s; missing: %s)"
+            % (attempts, ", ".join(last_lost) or "-", ", ".join(last_missing) or "-")
+        )
 
 
 def missing_platforms(expected, names):
@@ -186,22 +256,17 @@ def main():
     if not args.token:
         raise SystemExit("no token: set CNB_TOKEN / CNB_API_TOKEN or pass --token")
 
-    name = args.name or f"Wushang Agent {args.tag}"
-    body = args.body
+    default_body = f"Wushang Agent {args.tag}"
+    name = args.name or default_body
+    raw_body = args.body
     if args.body_file:
         with open(args.body_file, encoding="utf-8") as handle:
-            body = handle.read()
-    body = body or f"Wushang Agent {args.tag}"
+            raw_body = handle.read()
+    trimmed_body = (raw_body or "").strip()
+    custom_body = trimmed_body if trimmed_body and trimmed_body != default_body else None
+    create_body = custom_body or default_body
 
-    release = find_release(args.repo, args.tag, args.token)
-    if release is None:
-        release = call("POST", f"{API}/{args.repo}/-/releases", args.token,
-                       data={"tag_name": args.tag, "name": name, "body": body,
-                             "target_commitish": args.target or f"refs/tags/{args.tag}",
-                             "draft": True, "prerelease": False, "make_latest": "false"})
-        print(f"created draft release {args.tag} (id {release.get('id')})", flush=True)
-    else:
-        print(f"reusing release {args.tag} (id {release.get('id')}, draft={release.get('draft')})", flush=True)
+    release = ensure_release(args.repo, args.tag, name, create_body, args.target, args.token)
     release_id = release.get("id")
     if not release_id:
         raise SystemExit(f"cannot resolve release id: {release}")
@@ -225,9 +290,14 @@ def main():
         print("release kept as draft; missing assets: " + ", ".join(missing), flush=True)
         return 0
 
-    call("PATCH", f"{API}/{args.repo}/-/releases/{release_id}", args.token,
-         data={"name": name, "body": body, "draft": False, "prerelease": False,
-               "make_latest": "true"})
+    patch_data = {"name": name, "draft": False, "prerelease": False, "make_latest": "true"}
+    existing_body = (release.get("body") or "").strip()
+    if custom_body:
+        patch_data["body"] = custom_body
+    elif not existing_body:
+        patch_data["body"] = default_body
+
+    call("PATCH", f"{API}/{args.repo}/-/releases/{release_id}", args.token, data=patch_data)
     print(f"published {args.tag} as latest with {len(names)} assets", flush=True)
     return 0
 

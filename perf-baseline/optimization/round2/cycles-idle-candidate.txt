@@ -1,0 +1,22 @@
+cycles_delta=113526011 cycles_per_s=3771272
+  thread_cycles tid=24640 delta=86168619 (2862475/s)
+  thread_cycles tid=21156 delta=23594358 (783792/s)
+  thread_cycles tid=7260 delta=1162933 (38632/s)
+  thread_cycles tid=23776 delta=828772 (27531/s)
+  thread_cycles tid=7160 delta=249959 (8304/s)
+wall=30.1s total=0.031s
+  tid= 24640 cpu=   0.031s ( 0.104% single core) total=0.812s
+  tid= 27912 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 27600 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 26684 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 23776 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 21156 cpu=   0.000s ( 0.000% single core) total=0.047s
+  tid= 18428 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 13032 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 11276 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 11148 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid= 10664 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid=  9968 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid=  8280 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid=  7260 cpu=   0.000s ( 0.000% single core) total=0.000s
+  tid=  7160 cpu=   0.000s ( 0.000% single core) total=0.000s

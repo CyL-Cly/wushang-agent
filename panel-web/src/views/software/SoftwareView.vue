@@ -5,18 +5,27 @@ import {
   NButton,
   NCard,
   NDataTable,
+  NEmpty,
   NForm,
   NFormItem,
   NInput,
   NModal,
   NPopconfirm,
+  NSelect,
   NSpace,
+  NSwitch,
   NTag,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Download, Play, Square, RotateCw, Trash2 } from 'lucide-vue-next'
-import { settingsApi, softwareApi } from '../../api/modules'
+import { RefreshCw, Download, Play, Square, RotateCw, Trash2, Settings2, Plus, Copy, Code2, ExternalLink } from 'lucide-vue-next'
+import {
+  settingsApi,
+  softwareApi,
+  softwareStoreApi,
+  type AppStoreItem,
+  type AppStoreSource,
+} from '../../api/modules'
 import { errorMessage } from '../../api/client'
 
 const message = useMessage()
@@ -26,6 +35,37 @@ const data = ref<Row | null>(null)
 const webserver = ref('auto')
 const loading = ref(false)
 const installer = reactive({ show: false, id: '', title: '', version: '22.12.0', busy: false })
+
+const storeLoading = ref(false)
+const storeSyncing = ref(false)
+const hostArch = ref('')
+const defaultSourceUrl = ref('https://wushang.dagongren.tech/app-store/apps.json')
+const storeSources = ref<AppStoreSource[]>([])
+const storeApps = ref<AppStoreItem[]>([])
+const storeSearch = ref('')
+const storeCategory = ref<string | null>(null)
+
+const storeInstallModal = reactive({
+  show: false,
+  app: null as AppStoreItem | null,
+  busy: false,
+})
+
+const scriptModal = reactive({
+  show: false,
+  title: '',
+  oneliner: '',
+  script: '',
+})
+
+const sourcesModal = reactive({
+  show: false,
+  editingId: null as number | null,
+  name: '',
+  url: '',
+  enabled: true,
+  saving: false,
+})
 
 const SERVICES = [
   { id: 'openresty', name: 'OpenResty' },
@@ -45,6 +85,193 @@ async function load() {
     message.error('读取软件信息失败：' + errorMessage(e))
   } finally {
     loading.value = false
+  }
+}
+
+async function loadStore(refresh = false) {
+  storeLoading.value = true
+  try {
+    const res = await softwareStoreApi.list(refresh)
+    hostArch.value = res.host_arch || ''
+    if (res.default_source_url) defaultSourceUrl.value = res.default_source_url
+    storeSources.value = res.sources || []
+    storeApps.value = res.apps || []
+  } catch (e) {
+    message.error('读取应用商店失败：' + errorMessage(e))
+  } finally {
+    storeLoading.value = false
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([load(), loadStore(false)])
+}
+
+async function syncStore() {
+  storeSyncing.value = true
+  try {
+    const results = await softwareStoreApi.sync()
+    const failed = results.filter((r) => !r.ok)
+    if (failed.length) {
+      message.warning(`部分商店源同步失败：${failed.map((f) => `${f.name}(${f.error})`).join('；')}`)
+    } else {
+      message.success('应用商店源已同步')
+    }
+    await loadStore(false)
+  } catch (e) {
+    message.error('同步失败：' + errorMessage(e))
+  } finally {
+    storeSyncing.value = false
+  }
+}
+
+const categoryOptions = computed(() => {
+  const set = new Set<string>()
+  for (const app of storeApps.value) {
+    if (app.category) set.add(app.category)
+  }
+  return Array.from(set).map((c) => ({ label: c, value: c }))
+})
+
+const filteredStoreApps = computed(() => {
+  const q = storeSearch.value.trim().toLowerCase()
+  return storeApps.value.filter((app) => {
+    if (storeCategory.value && app.category !== storeCategory.value) return false
+    if (!q) return true
+    return (
+      app.name.toLowerCase().includes(q) ||
+      app.id.toLowerCase().includes(q) ||
+      (app.description || '').toLowerCase().includes(q) ||
+      (app.category || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+const failedSources = computed(() => storeSources.value.filter((s) => s.enabled && s.last_error))
+
+function openStoreInstall(app: AppStoreItem) {
+  storeInstallModal.app = app
+  storeInstallModal.show = true
+}
+
+async function confirmStoreInstall() {
+  if (!storeInstallModal.app) return
+  storeInstallModal.busy = true
+  try {
+    await softwareStoreApi.install(storeInstallModal.app.id, storeInstallModal.app.source_id)
+    message.success(`已创建 ${storeInstallModal.app.name} 安装任务，可在后台任务查看进度与日志`)
+    storeInstallModal.show = false
+  } catch (e) {
+    message.error('安装失败：' + errorMessage(e))
+  } finally {
+    storeInstallModal.busy = false
+  }
+}
+
+async function storeAct(app: AppStoreItem, action: string) {
+  try {
+    const r = await softwareStoreApi.action(app.id, action)
+    if (r.ok) message.success('操作完成')
+    else message.warning(r.output || '操作未成功')
+    await loadStore(false)
+  } catch (e) {
+    message.error('操作失败：' + errorMessage(e))
+  }
+}
+
+async function storeUninstall(app: AppStoreItem) {
+  try {
+    await softwareStoreApi.uninstall(app.id)
+    message.success(`已创建卸载 ${app.name} 的任务`)
+    await loadStore(false)
+  } catch (e) {
+    message.error('卸载失败：' + errorMessage(e))
+  }
+}
+
+function openScriptModal(app: AppStoreItem) {
+  scriptModal.title = `${app.name} v${app.version} 安装脚本`
+  scriptModal.oneliner = app.install_script_url ? `curl -fsSL ${app.install_script_url} | sudo bash` : ''
+  scriptModal.script = app.install_command || (app.install_script_url ? `# 远程脚本：${app.install_script_url}` : '')
+  scriptModal.show = true
+}
+
+async function copyText(text: string, label: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success(`已复制${label}`)
+  } catch {
+    message.warning('复制失败，请手动选择复制')
+  }
+}
+
+function openSourcesModal() {
+  resetSourceForm()
+  sourcesModal.show = true
+}
+
+function resetSourceForm() {
+  sourcesModal.editingId = null
+  sourcesModal.name = ''
+  sourcesModal.url = ''
+  sourcesModal.enabled = true
+}
+
+function editSource(src: AppStoreSource) {
+  sourcesModal.editingId = src.id
+  sourcesModal.name = src.name
+  sourcesModal.url = src.url
+  sourcesModal.enabled = src.enabled
+}
+
+async function saveSource() {
+  if (!sourcesModal.name.trim() || !sourcesModal.url.trim()) {
+    message.warning('请填写商店源名称和 JSON 地址')
+    return
+  }
+  sourcesModal.saving = true
+  try {
+    if (sourcesModal.editingId !== null) {
+      await softwareStoreApi.updateSource(sourcesModal.editingId, {
+        name: sourcesModal.name.trim(),
+        url: sourcesModal.url.trim(),
+        enabled: sourcesModal.enabled,
+      })
+      message.success('已更新商店源')
+    } else {
+      await softwareStoreApi.addSource({
+        name: sourcesModal.name.trim(),
+        url: sourcesModal.url.trim(),
+        enabled: sourcesModal.enabled,
+      })
+      message.success('已添加商店源')
+    }
+    resetSourceForm()
+    await loadStore(false)
+  } catch (e) {
+    message.error('保存失败：' + errorMessage(e))
+  } finally {
+    sourcesModal.saving = false
+  }
+}
+
+async function toggleSource(src: AppStoreSource, enabled: boolean) {
+  try {
+    await softwareStoreApi.updateSource(src.id, { enabled })
+    await loadStore(false)
+  } catch (e) {
+    message.error('更新失败：' + errorMessage(e))
+  }
+}
+
+async function removeSource(src: AppStoreSource) {
+  try {
+    await softwareStoreApi.deleteSource(src.id)
+    message.success('已删除商店源')
+    await loadStore(false)
+  } catch (e) {
+    message.error('删除失败：' + errorMessage(e))
   }
 }
 
@@ -131,7 +358,51 @@ const toolColumns = computed<DataTableColumns<Row>>(() => [
   },
 ])
 
-onMounted(load)
+const sourceColumns = computed<DataTableColumns<AppStoreSource>>(() => [
+  {
+    title: '名称',
+    key: 'name',
+    minWidth: 150,
+    render: (r) =>
+      h(NSpace, { align: 'center', size: 6 }, () => [
+        h('span', r.name),
+        r.builtin ? h(NTag, { size: 'tiny', bordered: false, type: 'info' }, () => '默认') : null,
+      ]),
+  },
+  {
+    title: 'JSON 地址',
+    key: 'url',
+    minWidth: 260,
+    render: (r) => h('span', { class: 'ws-mono', style: 'font-size:12px;word-break:break-all' }, r.url),
+  },
+  {
+    title: '启用',
+    key: 'enabled',
+    width: 80,
+    render: (r) => h(NSwitch, { size: 'small', value: r.enabled, onUpdateValue: (v: boolean) => toggleSource(r, v) }),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 130,
+    render: (r) =>
+      h(NSpace, { size: 4 }, () => [
+        h(NButton, { size: 'tiny', quaternary: true, onClick: () => editSource(r) }, () => '编辑'),
+        r.builtin
+          ? null
+          : h(
+              NPopconfirm,
+              { onPositiveClick: () => removeSource(r) },
+              {
+                trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, () => '删除'),
+                default: () => `删除商店源「${r.name}」？`,
+              },
+            ),
+      ]),
+  },
+])
+
+onMounted(refreshAll)
 </script>
 
 <template>
@@ -139,13 +410,143 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">软件商店</h1>
-        <div class="ws-muted head-sub">受控软件目录：安装与卸载均以任务形式执行，可在后台任务查看进度与日志。</div>
+        <div class="ws-muted head-sub">
+          受控软件目录与远程应用商店源：安装与卸载均以任务形式执行，可在后台任务查看进度与日志。
+        </div>
       </div>
-      <n-button secondary :loading="loading" @click="load">
-        <template #icon><RefreshCw :size="15" /></template>
-        刷新
-      </n-button>
+      <n-space :size="8">
+        <n-button secondary @click="openSourcesModal">
+          <template #icon><Settings2 :size="15" /></template>
+          商店源 ({{ storeSources.length }})
+        </n-button>
+        <n-button secondary :loading="storeSyncing" @click="syncStore">
+          <template #icon><RefreshCw :size="15" /></template>
+          同步商店
+        </n-button>
+        <n-button secondary :loading="loading || storeLoading" @click="refreshAll">
+          <template #icon><RefreshCw :size="15" /></template>
+          刷新
+        </n-button>
+      </n-space>
     </div>
+
+    <n-card :bordered="true" size="small" style="margin-bottom: 12px">
+      <template #header>
+        <div class="store-head">
+          <n-space align="center" :size="8">
+            <span>应用商店</span>
+            <n-tag v-if="hostArch" size="tiny" :bordered="false" type="info">当前架构: {{ hostArch }}</n-tag>
+          </n-space>
+        </div>
+      </template>
+      <template #header-extra>
+        <n-space :size="8" align="center">
+          <n-input v-model:value="storeSearch" size="small" clearable placeholder="搜索软件名称 / 标识" style="width: 210px" />
+          <n-select
+            v-model:value="storeCategory"
+            size="small"
+            clearable
+            placeholder="全部分类"
+            :options="categoryOptions"
+            style="width: 130px"
+          />
+        </n-space>
+      </template>
+
+      <n-alert v-if="failedSources.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
+        部分商店源同步异常（当前可能展示缓存数据）：
+        {{ failedSources.map((s) => `${s.name}: ${s.last_error}`).join('；') }}
+      </n-alert>
+
+      <div v-if="filteredStoreApps.length" class="svc-grid">
+        <n-card
+          v-for="app in filteredStoreApps"
+          :key="`${app.source_id}:${app.id}`"
+          :bordered="true"
+          size="small"
+          class="store-card"
+        >
+          <template #header>
+            <div class="app-title">
+              <span>{{ app.name }}</span>
+              <n-tag size="tiny" :bordered="false" type="info" class="ws-mono">v{{ app.version }}</n-tag>
+            </div>
+          </template>
+          <template #header-extra>
+            <n-tag v-if="app.update_available" size="tiny" :bordered="false" type="warning">可更新</n-tag>
+            <n-tag v-else-if="app.installed" size="tiny" :bordered="false" type="success">已安装</n-tag>
+            <n-tag v-else size="tiny" :bordered="false">未安装</n-tag>
+          </template>
+
+          <div class="app-desc ws-muted">{{ app.description || '暂无简介' }}</div>
+
+          <n-space :size="4" wrap style="margin-top: 8px">
+            <n-tag v-if="app.category" size="tiny" :bordered="false">{{ app.category }}</n-tag>
+            <n-tag v-if="app.arch?.length" size="tiny" :bordered="false" :type="app.arch_supported ? 'default' : 'error'">
+              {{ app.arch.join(', ') }}
+            </n-tag>
+            <n-tag v-if="app.installed && app.service_name" size="tiny" :bordered="false" :type="app.running ? 'success' : 'warning'">
+              {{ app.running ? '运行中' : '未运行' }}
+            </n-tag>
+          </n-space>
+
+          <div v-if="app.installed && app.installed_version" class="svc-line" style="margin-top: 6px">
+            <span class="ws-muted">已装版本</span>
+            <span class="ws-mono">v{{ app.installed_version }}</span>
+          </div>
+
+          <n-space style="margin-top: 10px" :size="6" wrap>
+            <n-button
+              v-if="!app.installed || app.update_available"
+              size="small"
+              type="primary"
+              :disabled="!app.arch_supported"
+              @click="openStoreInstall(app)"
+            >
+              <template #icon><Download :size="14" /></template>
+              {{ app.update_available ? '更新' : '安装' }}
+            </n-button>
+            <n-button v-if="app.installed && app.service_name" size="small" secondary @click="storeAct(app, 'start')">
+              <template #icon><Play :size="13" /></template>
+              启动
+            </n-button>
+            <n-button v-if="app.installed && app.service_name" size="small" quaternary @click="storeAct(app, 'stop')">
+              <template #icon><Square :size="13" /></template>
+              停止
+            </n-button>
+            <n-button v-if="app.installed && app.service_name" size="small" quaternary @click="storeAct(app, 'restart')">
+              <template #icon><RotateCw :size="13" /></template>
+              重启
+            </n-button>
+            <n-button size="small" quaternary @click="openScriptModal(app)">
+              <template #icon><Code2 :size="13" /></template>
+              脚本
+            </n-button>
+            <n-button
+              v-if="app.homepage"
+              size="small"
+              quaternary
+              tag="a"
+              :href="app.homepage"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <template #icon><ExternalLink :size="13" /></template>
+            </n-button>
+            <n-popconfirm v-if="app.installed && app.uninstall_command" @positive-click="storeUninstall(app)">
+              <template #trigger>
+                <n-button size="small" quaternary type="error">
+                  <template #icon><Trash2 :size="13" /></template>
+                  卸载
+                </n-button>
+              </template>
+              确定卸载 {{ app.name }}？
+            </n-popconfirm>
+          </n-space>
+        </n-card>
+      </div>
+      <n-empty v-else :description="storeLoading ? '正在加载应用商店...' : '暂无匹配的应用，请点击「同步商店」或检查商店源配置'" />
+    </n-card>
 
     <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
       当前 Web 服务器：{{ webserver === 'auto' ? '自动选择' : webserver }}
@@ -237,6 +638,74 @@ onMounted(load)
         </n-space>
       </template>
     </n-modal>
+
+    <n-modal
+      v-model:show="storeInstallModal.show"
+      preset="card"
+      :title="`安装 ${storeInstallModal.app?.name || ''} v${storeInstallModal.app?.version || ''}`"
+      style="width: min(680px, 94vw)"
+    >
+      <template v-if="storeInstallModal.app">
+        <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
+          来源：{{ storeInstallModal.app.source_name }}。请确认以下脚本内容后再执行，安装过程可在后台任务查看实时日志。
+        </n-alert>
+        <pre class="script-pre ws-mono">{{ storeInstallModal.app.install_command || storeInstallModal.app.install_script_url }}</pre>
+      </template>
+      <template #footer>
+        <n-space justify="end">
+          <n-button quaternary @click="storeInstallModal.show = false">取消</n-button>
+          <n-button type="primary" :loading="storeInstallModal.busy" @click="confirmStoreInstall">确认并开始安装</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-modal v-model:show="scriptModal.show" preset="card" :title="scriptModal.title" style="width: min(680px, 94vw)">
+      <div v-if="scriptModal.oneliner" style="margin-bottom: 12px">
+        <div class="ws-muted" style="font-size: 12px; margin-bottom: 4px">一键安装命令：</div>
+        <div class="oneliner-box">
+          <code class="ws-mono">{{ scriptModal.oneliner }}</code>
+          <n-button size="tiny" secondary @click="copyText(scriptModal.oneliner, '一键命令')">
+            <template #icon><Copy :size="13" /></template>
+            复制
+          </n-button>
+        </div>
+      </div>
+      <div class="ws-muted" style="font-size: 12px; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center">
+        <span>安装脚本内容：</span>
+        <n-button size="tiny" quaternary @click="copyText(scriptModal.script, '脚本内容')">
+          <template #icon><Copy :size="13" /></template>
+          复制脚本
+        </n-button>
+      </div>
+      <pre class="script-pre ws-mono">{{ scriptModal.script }}</pre>
+    </n-modal>
+
+    <n-modal v-model:show="sourcesModal.show" preset="card" title="应用商店源管理" style="width: min(760px, 94vw)">
+      <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+        默认内置源：<span class="ws-mono">{{ defaultSourceUrl }}</span>
+      </n-alert>
+      <n-data-table :columns="sourceColumns" :data="storeSources" :row-key="(r: AppStoreSource) => r.id" size="small" style="margin-bottom: 16px" />
+      <n-card size="small" :title="sourcesModal.editingId === null ? '添加自定义商店源' : '编辑商店源'">
+        <n-form label-placement="top">
+          <n-form-item label="名称">
+            <n-input v-model:value="sourcesModal.name" placeholder="例如 私有应用商店" />
+          </n-form-item>
+          <n-form-item label="JSON 地址">
+            <n-input v-model:value="sourcesModal.url" placeholder="https://example.com/app-store/apps.json" />
+          </n-form-item>
+          <n-form-item label="启用状态">
+            <n-switch v-model:value="sourcesModal.enabled" />
+          </n-form-item>
+        </n-form>
+        <n-space justify="end">
+          <n-button v-if="sourcesModal.editingId !== null" quaternary @click="resetSourceForm">取消编辑</n-button>
+          <n-button type="primary" :loading="sourcesModal.saving" @click="saveSource">
+            <template #icon><Plus :size="14" /></template>
+            {{ sourcesModal.editingId === null ? '添加商店源' : '保存修改' }}
+          </n-button>
+        </n-space>
+      </n-card>
+    </n-modal>
   </div>
 </template>
 
@@ -245,10 +714,26 @@ onMounted(load)
   font-size: 13px;
   margin-top: 4px;
 }
+.store-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .svc-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
   gap: 12px;
+}
+.store-card .app-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.app-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-height: 36px;
 }
 .svc-line {
   display: flex;
@@ -256,5 +741,30 @@ onMounted(load)
   gap: 10px;
   font-size: 13px;
   padding: 4px 0;
+}
+.oneliner-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 12px;
+  word-break: break-all;
+}
+.script-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>

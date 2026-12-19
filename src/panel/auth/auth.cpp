@@ -332,6 +332,40 @@ Response featureless404() {
   return r;
 }
 
+// Returns the bare address of one X-Forwarded-For element, or an empty string
+// when the element is not a plain IPv4 / IPv6 literal (junk must never be
+// mistaken for a client address).
+std::string normalizeHop(const std::string &raw) {
+  std::string t = util::trim(raw);
+  if (t.empty() || t.size() > 64) return "";
+  if (t.size() >= 2 && t.front() == '[' && t.back() == ']') t = t.substr(1, t.size() - 2);
+  auto zone = t.find('%');
+  if (zone != std::string::npos) t.resize(zone);
+  in_addr a4{};
+  in6_addr a6{};
+  if (inet_pton(AF_INET, t.c_str(), &a4) == 1) return t;
+  if (inet_pton(AF_INET6, t.c_str(), &a6) == 1) return t;
+  return "";
+}
+
+// Resolves the client address from X-Forwarded-For. The peer we actually
+// connected to is a trusted proxy, so it is the one that appended the
+// right-most element; anything further left may have been supplied by the
+// client itself. Walking right to left and stopping at the first address that
+// is not a trusted proxy yields the real client, while a forged
+// "X-Forwarded-For: 1.2.3.4" sent by the client stays ignored.
+// Returns an empty string when no usable address can be derived.
+std::string clientIpFromXff(const std::string &xff, const std::string &proxies) {
+  auto hops = util::split(xff, ',');
+  for (size_t i = hops.size(); i > 0; --i) {
+    std::string hop = normalizeHop(hops[i - 1]);
+    // A malformed element means nothing to its left can be trusted either.
+    if (hop.empty()) return "";
+    if (!listMatches(proxies, hop)) return hop;
+  }
+  return "";
+}
+
 } // namespace
 
 bool networkGuard(Request &req, Response &resp) {
@@ -340,8 +374,8 @@ bool networkGuard(Request &req, Response &resp) {
   if (!proxies.empty() && listMatches(proxies, req.remote_ip)) {
     std::string xff = req.header("x-forwarded-for");
     if (!xff.empty()) {
-      auto first = util::trim(util::split(xff, ',')[0]);
-      if (!first.empty()) req.remote_ip = first;
+      std::string client = clientIpFromXff(xff, proxies);
+      if (!client.empty()) req.remote_ip = client;
     }
   }
   std::string domain = util::lower(util::trim(getSetting("panel_domain")));

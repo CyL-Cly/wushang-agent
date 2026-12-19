@@ -1,0 +1,506 @@
+{
+  "readonly": [
+    {
+      "topic": "processes",
+      "a_snapshots": 8,
+      "b_snapshots": 7,
+      "rows_a": 267,
+      "rows_b": 267,
+      "common": 267,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "name"
+        ],
+        [
+          "name",
+          "path",
+          "user"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "name"
+        ],
+        [
+          "name",
+          "path",
+          "user"
+        ]
+      ],
+      "b_later_snapshot_rows": [
+        267,
+        267,
+        267,
+        267,
+        267
+      ],
+      "b_later_removed": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "topic": "services",
+      "a_snapshots": 3,
+      "b_snapshots": 3,
+      "rows_a": 291,
+      "rows_b": 291,
+      "common": 291,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ]
+      ],
+      "b_later_snapshot_rows": [
+        291,
+        291
+      ],
+      "b_later_removed": [
+        0,
+        0
+      ]
+    },
+    {
+      "topic": "connections",
+      "a_snapshots": 4,
+      "b_snapshots": 4,
+      "rows_a": 145,
+      "rows_b": 145,
+      "common": 145,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "family",
+          "local",
+          "name",
+          "protocol"
+        ],
+        [
+          "family",
+          "local",
+          "name",
+          "protocol",
+          "remote",
+          "status"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "family",
+          "local",
+          "name",
+          "protocol"
+        ],
+        [
+          "family",
+          "local",
+          "name",
+          "protocol",
+          "remote",
+          "status"
+        ]
+      ],
+      "b_later_snapshot_rows": [
+        145,
+        140,
+        140
+      ],
+      "b_later_removed": [
+        0,
+        5,
+        0
+      ]
+    },
+    {
+      "topic": "startup",
+      "a_snapshots": 1,
+      "b_snapshots": 1,
+      "rows_a": 338,
+      "rows_b": 338,
+      "common": 338,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "source",
+          "status",
+          "user"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "source",
+          "status",
+          "user"
+        ]
+      ],
+      "b_later_snapshot_rows": [],
+      "b_later_removed": []
+    }
+  ],
+  "management": [
+    {
+      "topic": "processes",
+      "a_snapshots": 5,
+      "b_snapshots": 5,
+      "rows_a": 267,
+      "rows_b": 267,
+      "common": 267,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "name"
+        ],
+        [
+          "name",
+          "path",
+          "user"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "name"
+        ],
+        [
+          "name",
+          "path",
+          "user"
+        ]
+      ],
+      "b_later_snapshot_rows": [
+        267,
+        267,
+        267,
+        267
+      ],
+      "b_later_removed": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "topic": "services",
+      "a_snapshots": 2,
+      "b_snapshots": 2,
+      "rows_a": 291,
+      "rows_b": 291,
+      "common": 291,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ]
+      ],
+      "b_later_snapshot_rows": [
+        291
+      ],
+      "b_later_removed": [
+        0
+      ]
+    },
+    {
+      "topic": "startup",
+      "a_snapshots": 1,
+      "b_snapshots": 1,
+      "rows_a": 338,
+      "rows_b": 338,
+      "common": 338,
+      "only_a": 0,
+      "only_b": 0,
+      "only_a_sample": [],
+      "only_b_sample": [],
+      "label_diffs": 0,
+      "label_diff_sample": [],
+      "static_metric_diffs": 0,
+      "static_metric_diff_sample": [],
+      "allowed_diffs": 0,
+      "allowed_diff_sample": [],
+      "label_key_shapes_a": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "source",
+          "status",
+          "user"
+        ]
+      ],
+      "label_key_shapes_b": [
+        [
+          "description",
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "service",
+          "source",
+          "status",
+          "user"
+        ],
+        [
+          "mode",
+          "name",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "service",
+          "source",
+          "status"
+        ],
+        [
+          "name",
+          "source",
+          "status",
+          "user"
+        ]
+      ],
+      "b_later_snapshot_rows": [],
+      "b_later_removed": []
+    }
+  ]
+}

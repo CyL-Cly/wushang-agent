@@ -42,6 +42,10 @@ public:
   };
 
   bool open(const std::string &path, std::string &err);
+  // Closes the connection and checkpoints the WAL. Used before the database
+  // file is replaced on disk (backup restore) so no handle stays open on it.
+  // Every later call throws instead of touching a dangling handle.
+  void close();
   void exec(const std::string &sql);
   std::vector<Row> query(const std::string &sql, const std::vector<std::string> &params = {});
   int64_t insert(const std::string &sql, const std::vector<std::string> &params = {});

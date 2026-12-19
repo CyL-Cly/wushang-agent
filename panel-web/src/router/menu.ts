@@ -50,7 +50,7 @@ export const menuItems: MenuItem[] = [
   { key: 'terminal', label: '终端', path: '/terminal', icon: 'terminal', keywords: 'shell ssh 命令行' },
   { key: 'cron', label: '计划任务', path: '/cron', icon: 'cron', keywords: 'cron 定时 计划任务 脚本' },
   { key: 'backup', label: '备份恢复', path: '/backup', icon: 'backup', keywords: 'backup 备份 恢复 下载' },
-  { key: 'software', label: '软件商店', path: '/software', icon: 'software', keywords: 'software 安装 升级 nginx openresty redis node docker' },
+  { key: 'software', label: '软件商店', path: '/software', icon: 'software', keywords: 'software 安装 升级 nginx openresty redis node docker codexrm 应用商店 商店源' },
   { key: 'services', label: '系统服务', path: '/services', icon: 'services', keywords: 'systemd 服务 启动 停止 自启' },
   { key: 'accounts', label: '账号管理', path: '/accounts', icon: 'accounts', keywords: 'user 账号 会话 登录 密码' },
   { key: 'tasks', label: '后台任务', path: '/tasks', icon: 'tasks', keywords: 'task 队列 进度' },

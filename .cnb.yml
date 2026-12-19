@@ -13,7 +13,7 @@
     - name: build-test
       script: |
         set -e
-        JOBS=4 sh build.sh
+        JOBS="${JOBS:-$(nproc)}" sh build.sh
         ls -la dist/
         sha256sum dist/wushang-agent-linux-amd64.tar.gz
 
@@ -33,6 +33,16 @@
     image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env:latest
   imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml
   stages:
+    - name: preflight
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        echo "resolved release version: $version"
+        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
+          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
+          exit 1
+        fi
+        command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 1; }
     - name: build panel-web
       script: |
         set -e
@@ -51,19 +61,21 @@
       script: |
         set -e
         version="$(sh packaging/release-version.sh)"
-        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
-          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
-          exit 1
-        fi
         sh packaging/sign-release.sh --version "$version" --platforms linux-amd64
     - name: publish
       script: |
         set -e
         version="$(sh packaging/release-version.sh)"
-        command -v python3 >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq python3; }
-        python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-          --expect "$(cat packaging/release-platforms.txt)" \
-          --body "Wushang Agent v$version"
+        command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 1; }
+        git tag -l --format='%(contents)' "v$version" > /tmp/release-body.md 2>/dev/null || true
+        if [ -s /tmp/release-body.md ] && [ -n "$(tr -d '[:space:]' < /tmp/release-body.md)" ]; then
+          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+            --expect "$(cat packaging/release-platforms.txt)" \
+            --body-file /tmp/release-body.md
+        else
+          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+            --expect "$(cat packaging/release-platforms.txt)"
+        fi
 
 # 发布流水线（CNB 侧）：OpenWrt aarch64 包。
 # 镜像 .ide/Dockerfile.openwrt 内含 OpenWrt SDK 25.12.6（armsr/armv8）与全部依赖，
@@ -78,6 +90,16 @@
     image: ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest
   imports: https://cnb.cool/runner_action/key/-/blob/main/wushang-agent.yml
   stages:
+    - name: preflight
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh)"
+        echo "resolved release version: $version"
+        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
+          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
+          exit 1
+        fi
+        command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 1; }
     - name: build openwrt package
       timeout: 2h
       script: |
@@ -96,18 +118,20 @@
       script: |
         set -e
         version="$(sh packaging/release-version.sh)"
-        if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
-          echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
-          exit 1
-        fi
         sh packaging/sign-release.sh --version "$version" --platforms openwrt-25.12-arm64
     - name: publish
       script: |
         set -e
         version="$(sh packaging/release-version.sh)"
-        python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-          --expect "$(cat packaging/release-platforms.txt)" \
-          --body "Wushang Agent v$version"
+        git tag -l --format='%(contents)' "v$version" > /tmp/release-body.md 2>/dev/null || true
+        if [ -s /tmp/release-body.md ] && [ -n "$(tr -d '[:space:]' < /tmp/release-body.md)" ]; then
+          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+            --expect "$(cat packaging/release-platforms.txt)" \
+            --body-file /tmp/release-body.md
+        else
+          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
+            --expect "$(cat packaging/release-platforms.txt)"
+        fi
   # 构建失败时也能拿到完整日志（匿名看不到阶段日志，日志推送到 ci/logs 分支）。
   endStages:
     - name: publish build log

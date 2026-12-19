@@ -393,11 +393,33 @@ bool readFile(const std::string &path, std::string &out, size_t maxBytes) {
   f.seekg(0, std::ios::end);
   std::streamoff size = f.tellg();
   if (size < 0) return false;
-  f.seekg(0, std::ios::beg);
-  size_t take = size_t(std::min<int64_t>(size, int64_t(maxBytes)));
-  out.resize(take);
-  f.read(out.data(), std::streamsize(take));
-  out.resize(size_t(f.gcount()));
+  if (size > 0) {
+    f.seekg(0, std::ios::beg);
+    size_t take = size_t(std::min<int64_t>(size, int64_t(maxBytes)));
+    out.resize(take);
+    f.read(out.data(), std::streamsize(take));
+    out.resize(size_t(f.gcount()));
+    return true;
+  }
+  // procfs/sysfs entries such as /proc/<pid>/cmdline report a size of 0, so the
+  // seek-to-end length above would read nothing; stream those with read(2).
+  f.close();
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  out.clear();
+  char buf[8192];
+  while (out.size() < maxBytes) {
+    ssize_t n = ::read(fd, buf, std::min(sizeof buf, maxBytes - out.size()));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      out.clear();
+      return false;
+    }
+    if (n == 0) break;
+    out.append(buf, size_t(n));
+  }
+  ::close(fd);
   return true;
 }
 

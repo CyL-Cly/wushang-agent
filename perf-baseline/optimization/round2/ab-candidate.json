@@ -1,0 +1,1085 @@
+{
+  "meta": {
+    "timestamp": "2026-12-19T10:40:32+08:00",
+    "binary_path": "D:\\Users\\NULL\\AppData\\Local\\Temp\\wushang-perf\\build-final\\wushang-agent.exe",
+    "binary_sha256": "e69d7ad56303e288fb71773731cbdd97031164035ea6a54cf779c3d396b6f61d",
+    "binary_size": 8677376,
+    "binary_mtime": "2026-12-19T10:32:56+08:00",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.13.16",
+    "cpu_count": 16,
+    "hostname": "DESKTOP-DGHQAGM",
+    "seconds_per_scenario": 30.0,
+    "warmup_seconds": 6.0
+  },
+  "results": [
+    {
+      "scenario": "空闲：已连接、无订阅",
+      "seconds": 30.14,
+      "pid": 20944,
+      "cpu_total_s": 0.016,
+      "cpu_pct_of_one_core": 0.052,
+      "cpu_pct_of_all_cores": 0.0032,
+      "ws_start_kb": 26668,
+      "ws_end_kb": 26856,
+      "private_start_kb": 10980,
+      "private_end_kb": 11196,
+      "peak_ws_kb": 26864,
+      "handles_start": 340,
+      "handles_end": 341,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1180,
+      "frames": {
+        "host": 2,
+        "state": 12,
+        "snapshot": 0,
+        "heartbeat_in": 5,
+        "bytes_in": 1878,
+        "snap_bytes": 0
+      },
+      "samples": [
+        {
+          "t": 2.0,
+          "cpu": 0.8125,
+          "ws": 27308032,
+          "peak_ws": 27308032,
+          "private": 11243520,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 2919
+        },
+        {
+          "t": 4.01,
+          "cpu": 0.8125,
+          "ws": 27308032,
+          "peak_ws": 27308032,
+          "private": 11243520,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 6.02,
+          "cpu": 0.8125,
+          "ws": 27308032,
+          "peak_ws": 27308032,
+          "private": 11243520,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 8.03,
+          "cpu": 0.8125,
+          "ws": 27373568,
+          "peak_ws": 27373568,
+          "private": 11300864,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 10.04,
+          "cpu": 0.8125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 12.04,
+          "cpu": 0.8125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 14.05,
+          "cpu": 0.8125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 16.07,
+          "cpu": 0.8125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 18.08,
+          "cpu": 0.8125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 20.09,
+          "cpu": 0.828125,
+          "ws": 27500544,
+          "peak_ws": 27500544,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 22.1,
+          "cpu": 0.828125,
+          "ws": 27508736,
+          "peak_ws": 27508736,
+          "private": 11489280,
+          "handles": 340,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 24.12,
+          "cpu": 0.828125,
+          "ws": 27500544,
+          "peak_ws": 27508736,
+          "private": 11464704,
+          "handles": 341,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 26.12,
+          "cpu": 0.828125,
+          "ws": 27500544,
+          "peak_ws": 27508736,
+          "private": 11464704,
+          "handles": 341,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 28.13,
+          "cpu": 0.828125,
+          "ws": 27500544,
+          "peak_ws": 27508736,
+          "private": 11464704,
+          "handles": 341,
+          "read_bytes": 1367364,
+          "write_bytes": 4099
+        },
+        {
+          "t": 30.14,
+          "cpu": 0.828125,
+          "ws": 27500544,
+          "peak_ws": 27508736,
+          "private": 11464704,
+          "handles": 341,
+          "read_bytes": 1367364,
+          "write_bytes": 4099
+        }
+      ],
+      "scenario_key": "idle"
+    },
+    {
+      "scenario": "订阅 performance@1s",
+      "seconds": 30.12,
+      "pid": 21356,
+      "cpu_total_s": 0.156,
+      "cpu_pct_of_one_core": 0.519,
+      "cpu_pct_of_all_cores": 0.0324,
+      "ws_start_kb": 26148,
+      "ws_end_kb": 26172,
+      "private_start_kb": 11316,
+      "private_end_kb": 11360,
+      "peak_ws_kb": 26184,
+      "handles_start": 334,
+      "handles_end": 335,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1175,
+      "frames": {
+        "host": 2,
+        "state": 33,
+        "snapshot": 33,
+        "heartbeat_in": 5,
+        "bytes_in": 88464,
+        "snap_bytes": 82980
+      },
+      "samples": [
+        {
+          "t": 2.02,
+          "cpu": 0.796875,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3151
+        },
+        {
+          "t": 4.02,
+          "cpu": 0.796875,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3151
+        },
+        {
+          "t": 6.03,
+          "cpu": 0.8125,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3151
+        },
+        {
+          "t": 8.03,
+          "cpu": 0.8125,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3151
+        },
+        {
+          "t": 10.04,
+          "cpu": 0.8125,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3386
+        },
+        {
+          "t": 12.04,
+          "cpu": 0.84375,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3386
+        },
+        {
+          "t": 14.05,
+          "cpu": 0.859375,
+          "ws": 26775552,
+          "peak_ws": 26775552,
+          "private": 11587584,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3386
+        },
+        {
+          "t": 16.05,
+          "cpu": 0.859375,
+          "ws": 26779648,
+          "peak_ws": 26779648,
+          "private": 11591680,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3621
+        },
+        {
+          "t": 18.06,
+          "cpu": 0.859375,
+          "ws": 26779648,
+          "peak_ws": 26779648,
+          "private": 11591680,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3621
+        },
+        {
+          "t": 20.07,
+          "cpu": 0.875,
+          "ws": 26804224,
+          "peak_ws": 26804224,
+          "private": 11661312,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3621
+        },
+        {
+          "t": 22.07,
+          "cpu": 0.90625,
+          "ws": 26812416,
+          "peak_ws": 26812416,
+          "private": 11661312,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3856
+        },
+        {
+          "t": 24.08,
+          "cpu": 0.921875,
+          "ws": 26800128,
+          "peak_ws": 26812416,
+          "private": 11632640,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3856
+        },
+        {
+          "t": 26.1,
+          "cpu": 0.921875,
+          "ws": 26800128,
+          "peak_ws": 26812416,
+          "private": 11632640,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3856
+        },
+        {
+          "t": 28.11,
+          "cpu": 0.9375,
+          "ws": 26800128,
+          "peak_ws": 26812416,
+          "private": 11632640,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4091
+        },
+        {
+          "t": 30.12,
+          "cpu": 0.953125,
+          "ws": 26800128,
+          "peak_ws": 26812416,
+          "private": 11632640,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4091
+        }
+      ],
+      "scenario_key": "performance"
+    },
+    {
+      "scenario": "订阅 processes@1s",
+      "seconds": 30.11,
+      "pid": 28516,
+      "cpu_total_s": 0.609,
+      "cpu_pct_of_one_core": 2.024,
+      "cpu_pct_of_all_cores": 0.1265,
+      "ws_start_kb": 26880,
+      "ws_end_kb": 27020,
+      "private_start_kb": 12040,
+      "private_end_kb": 12128,
+      "peak_ws_kb": 27844,
+      "handles_start": 334,
+      "handles_end": 336,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1180,
+      "frames": {
+        "host": 2,
+        "state": 35,
+        "snapshot": 36,
+        "heartbeat_in": 5,
+        "bytes_in": 312886,
+        "snap_bytes": 307840
+      },
+      "samples": [
+        {
+          "t": 2.01,
+          "cpu": 0.953125,
+          "ws": 27529216,
+          "peak_ws": 28372992,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3144
+        },
+        {
+          "t": 4.02,
+          "cpu": 0.984375,
+          "ws": 27541504,
+          "peak_ws": 28381184,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3144
+        },
+        {
+          "t": 6.02,
+          "cpu": 1.015625,
+          "ws": 27541504,
+          "peak_ws": 28385280,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3144
+        },
+        {
+          "t": 8.03,
+          "cpu": 1.0625,
+          "ws": 27549696,
+          "peak_ws": 28393472,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3380
+        },
+        {
+          "t": 10.05,
+          "cpu": 1.078125,
+          "ws": 27549696,
+          "peak_ws": 28393472,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3380
+        },
+        {
+          "t": 12.05,
+          "cpu": 1.109375,
+          "ws": 27549696,
+          "peak_ws": 28393472,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3380
+        },
+        {
+          "t": 14.06,
+          "cpu": 1.140625,
+          "ws": 27549696,
+          "peak_ws": 28393472,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3616
+        },
+        {
+          "t": 16.07,
+          "cpu": 1.1875,
+          "ws": 27553792,
+          "peak_ws": 28393472,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3616
+        },
+        {
+          "t": 18.07,
+          "cpu": 1.234375,
+          "ws": 27553792,
+          "peak_ws": 28397568,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3616
+        },
+        {
+          "t": 20.09,
+          "cpu": 1.296875,
+          "ws": 27553792,
+          "peak_ws": 28397568,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3852
+        },
+        {
+          "t": 22.1,
+          "cpu": 1.328125,
+          "ws": 27553792,
+          "peak_ws": 28397568,
+          "private": 12328960,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3852
+        },
+        {
+          "t": 24.11,
+          "cpu": 1.390625,
+          "ws": 27549696,
+          "peak_ws": 28397568,
+          "private": 12300288,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 3852
+        },
+        {
+          "t": 26.11,
+          "cpu": 1.46875,
+          "ws": 27668480,
+          "peak_ws": 28512256,
+          "private": 12419072,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 4088
+        },
+        {
+          "t": 28.11,
+          "cpu": 1.515625,
+          "ws": 27668480,
+          "peak_ws": 28512256,
+          "private": 12419072,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 4088
+        },
+        {
+          "t": 30.11,
+          "cpu": 1.53125,
+          "ws": 27668480,
+          "peak_ws": 28512256,
+          "private": 12419072,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 4088
+        }
+      ],
+      "scenario_key": "processes"
+    },
+    {
+      "scenario": "订阅 connections@1s",
+      "seconds": 30.14,
+      "pid": 4916,
+      "cpu_total_s": 0.266,
+      "cpu_pct_of_one_core": 0.881,
+      "cpu_pct_of_all_cores": 0.0551,
+      "ws_start_kb": 26580,
+      "ws_end_kb": 26832,
+      "private_start_kb": 11740,
+      "private_end_kb": 11976,
+      "peak_ws_kb": 27664,
+      "handles_start": 334,
+      "handles_end": 335,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1175,
+      "frames": {
+        "host": 2,
+        "state": 33,
+        "snapshot": 19,
+        "heartbeat_in": 5,
+        "bytes_in": 73843,
+        "snap_bytes": 69115
+      },
+      "samples": [
+        {
+          "t": 2.01,
+          "cpu": 0.875,
+          "ws": 27336704,
+          "peak_ws": 28061696,
+          "private": 12148736,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3132
+        },
+        {
+          "t": 4.02,
+          "cpu": 0.890625,
+          "ws": 27336704,
+          "peak_ws": 28180480,
+          "private": 12148736,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3132
+        },
+        {
+          "t": 6.03,
+          "cpu": 0.90625,
+          "ws": 27344896,
+          "peak_ws": 28180480,
+          "private": 12148736,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3132
+        },
+        {
+          "t": 8.04,
+          "cpu": 0.921875,
+          "ws": 27410432,
+          "peak_ws": 28254208,
+          "private": 12218368,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3132
+        },
+        {
+          "t": 10.05,
+          "cpu": 0.953125,
+          "ws": 27480064,
+          "peak_ws": 28254208,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3367
+        },
+        {
+          "t": 12.05,
+          "cpu": 0.96875,
+          "ws": 27480064,
+          "peak_ws": 28323840,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3367
+        },
+        {
+          "t": 14.06,
+          "cpu": 0.984375,
+          "ws": 27484160,
+          "peak_ws": 28323840,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3367
+        },
+        {
+          "t": 16.07,
+          "cpu": 1.0,
+          "ws": 27484160,
+          "peak_ws": 28323840,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3602
+        },
+        {
+          "t": 18.09,
+          "cpu": 1.03125,
+          "ws": 27484160,
+          "peak_ws": 28327936,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3602
+        },
+        {
+          "t": 20.09,
+          "cpu": 1.046875,
+          "ws": 27484160,
+          "peak_ws": 28327936,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3602
+        },
+        {
+          "t": 22.1,
+          "cpu": 1.0625,
+          "ws": 27484160,
+          "peak_ws": 28327936,
+          "private": 12288000,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3837
+        },
+        {
+          "t": 24.12,
+          "cpu": 1.09375,
+          "ws": 27475968,
+          "peak_ws": 28327936,
+          "private": 12263424,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3837
+        },
+        {
+          "t": 26.13,
+          "cpu": 1.109375,
+          "ws": 27475968,
+          "peak_ws": 28327936,
+          "private": 12263424,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3837
+        },
+        {
+          "t": 28.13,
+          "cpu": 1.109375,
+          "ws": 27475968,
+          "peak_ws": 28327936,
+          "private": 12263424,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4072
+        },
+        {
+          "t": 30.14,
+          "cpu": 1.125,
+          "ws": 27475968,
+          "peak_ws": 28327936,
+          "private": 12263424,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4072
+        }
+      ],
+      "scenario_key": "connections"
+    },
+    {
+      "scenario": "订阅 services@1s",
+      "seconds": 30.14,
+      "pid": 24264,
+      "cpu_total_s": 0.141,
+      "cpu_pct_of_one_core": 0.467,
+      "cpu_pct_of_all_cores": 0.0292,
+      "ws_start_kb": 26852,
+      "ws_end_kb": 27096,
+      "private_start_kb": 12016,
+      "private_end_kb": 12244,
+      "peak_ws_kb": 27372,
+      "handles_start": 334,
+      "handles_end": 335,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1180,
+      "frames": {
+        "host": 2,
+        "state": 33,
+        "snapshot": 13,
+        "heartbeat_in": 5,
+        "bytes_in": 97517,
+        "snap_bytes": 92791
+      },
+      "samples": [
+        {
+          "t": 2.01,
+          "cpu": 0.8125,
+          "ws": 27496448,
+          "peak_ws": 27762688,
+          "private": 12304384,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3152
+        },
+        {
+          "t": 4.02,
+          "cpu": 0.8125,
+          "ws": 27496448,
+          "peak_ws": 27762688,
+          "private": 12304384,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3152
+        },
+        {
+          "t": 6.03,
+          "cpu": 0.828125,
+          "ws": 27496448,
+          "peak_ws": 27762688,
+          "private": 12304384,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3152
+        },
+        {
+          "t": 8.04,
+          "cpu": 0.828125,
+          "ws": 27754496,
+          "peak_ws": 28020736,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3152
+        },
+        {
+          "t": 10.05,
+          "cpu": 0.828125,
+          "ws": 27754496,
+          "peak_ws": 28020736,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3388
+        },
+        {
+          "t": 12.06,
+          "cpu": 0.828125,
+          "ws": 27754496,
+          "peak_ws": 28020736,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3388
+        },
+        {
+          "t": 14.07,
+          "cpu": 0.828125,
+          "ws": 27762688,
+          "peak_ws": 28020736,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3388
+        },
+        {
+          "t": 16.08,
+          "cpu": 0.828125,
+          "ws": 27762688,
+          "peak_ws": 28028928,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3624
+        },
+        {
+          "t": 18.1,
+          "cpu": 0.828125,
+          "ws": 27762688,
+          "peak_ws": 28028928,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3624
+        },
+        {
+          "t": 20.11,
+          "cpu": 0.84375,
+          "ws": 27762688,
+          "peak_ws": 28028928,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3624
+        },
+        {
+          "t": 22.11,
+          "cpu": 0.84375,
+          "ws": 27762688,
+          "peak_ws": 28028928,
+          "private": 12570624,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3860
+        },
+        {
+          "t": 24.12,
+          "cpu": 0.859375,
+          "ws": 27746304,
+          "peak_ws": 28028928,
+          "private": 12537856,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3860
+        },
+        {
+          "t": 26.13,
+          "cpu": 0.859375,
+          "ws": 27746304,
+          "peak_ws": 28028928,
+          "private": 12537856,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 3860
+        },
+        {
+          "t": 28.14,
+          "cpu": 0.90625,
+          "ws": 27746304,
+          "peak_ws": 28028928,
+          "private": 12537856,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4096
+        },
+        {
+          "t": 30.14,
+          "cpu": 0.921875,
+          "ws": 27746304,
+          "peak_ws": 28028928,
+          "private": 12537856,
+          "handles": 335,
+          "read_bytes": 1367364,
+          "write_bytes": 4096
+        }
+      ],
+      "scenario_key": "services"
+    },
+    {
+      "scenario": "订阅全部@1s",
+      "seconds": 30.13,
+      "pid": 27956,
+      "cpu_total_s": 0.844,
+      "cpu_pct_of_one_core": 2.8,
+      "cpu_pct_of_all_cores": 0.175,
+      "ws_start_kb": 28220,
+      "ws_end_kb": 28380,
+      "private_start_kb": 13292,
+      "private_end_kb": 13400,
+      "peak_ws_kb": 29200,
+      "handles_start": 334,
+      "handles_end": 336,
+      "read_bytes_delta": 0,
+      "write_bytes_delta": 1180,
+      "frames": {
+        "host": 2,
+        "state": 35,
+        "snapshot": 102,
+        "heartbeat_in": 5,
+        "bytes_in": 532774,
+        "snap_bytes": 526971
+      },
+      "samples": [
+        {
+          "t": 2.01,
+          "cpu": 0.984375,
+          "ws": 29052928,
+          "peak_ws": 29880320,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 4.02,
+          "cpu": 1.046875,
+          "ws": 29057024,
+          "peak_ws": 29884416,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 6.02,
+          "cpu": 1.09375,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3155
+        },
+        {
+          "t": 8.03,
+          "cpu": 1.171875,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 10.04,
+          "cpu": 1.203125,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 12.05,
+          "cpu": 1.25,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 14.07,
+          "cpu": 1.328125,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3391
+        },
+        {
+          "t": 16.08,
+          "cpu": 1.40625,
+          "ws": 29065216,
+          "peak_ws": 29896704,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 18.09,
+          "cpu": 1.453125,
+          "ws": 29069312,
+          "peak_ws": 29900800,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 20.1,
+          "cpu": 1.5,
+          "ws": 29069312,
+          "peak_ws": 29900800,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3627
+        },
+        {
+          "t": 22.11,
+          "cpu": 1.546875,
+          "ws": 29069312,
+          "peak_ws": 29900800,
+          "private": 13746176,
+          "handles": 334,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 24.12,
+          "cpu": 1.59375,
+          "ws": 29061120,
+          "peak_ws": 29900800,
+          "private": 13721600,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 26.13,
+          "cpu": 1.671875,
+          "ws": 29061120,
+          "peak_ws": 29900800,
+          "private": 13721600,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 3863
+        },
+        {
+          "t": 28.13,
+          "cpu": 1.734375,
+          "ws": 29061120,
+          "peak_ws": 29900800,
+          "private": 13721600,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 4099
+        },
+        {
+          "t": 30.13,
+          "cpu": 1.78125,
+          "ws": 29061120,
+          "peak_ws": 29900800,
+          "private": 13721600,
+          "handles": 336,
+          "read_bytes": 1367364,
+          "write_bytes": 4099
+        }
+      ],
+      "scenario_key": "all"
+    }
+  ]
+}
