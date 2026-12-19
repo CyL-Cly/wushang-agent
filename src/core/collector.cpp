@@ -117,7 +117,10 @@ void Collector::tick(const Send &send) {
   }
 }
 bool Collector::authorize(const ManagementAction &a, const string &session) {
-  if (!config.management || session.empty() || a.session() != session || a.id().size() != 36)
+  return config.management && acceptRequest(a, session);
+}
+bool Collector::acceptRequest(const ManagementAction &a, const string &session) {
+  if (session.empty() || a.session() != session || a.id().size() != 36)
     return false;
   if (std::ranges::find(seen, a.id()) != seen.end())
     return false;

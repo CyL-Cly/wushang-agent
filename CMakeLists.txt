@@ -77,7 +77,7 @@ target_compile_definitions(core PUBLIC WUSHANG_VERSION="${PROJECT_VERSION}")
 target_sources(core PRIVATE src/app/update.cpp)
 target_link_libraries(core PUBLIC ${DATA_LIBS} ${HTTP} ${LWS})
 target_sources(core PRIVATE src/access/ssh.cpp src/access/logs.cpp src/access/lookup.cpp src/access/worker.cpp
-  src/openwrt/tracker.cpp src/openwrt/collector.cpp src/openwrt/sampler.cpp
+  src/openwrt/wol.cpp src/openwrt/tracker.cpp src/openwrt/collector.cpp src/openwrt/sampler.cpp
   third_party/ip2region/base.cc third_party/ip2region/header.cc
   third_party/ip2region/ip.cc third_party/ip2region/search.cc)
 target_include_directories(core PRIVATE third_party/ip2region)
@@ -174,7 +174,7 @@ target_link_libraries(wushang-agent PRIVATE core)
 include(CTest)
 if(BUILD_TESTING)
  find_package(GTest REQUIRED)
- add_executable(unit tests/core.cpp tests/access.cpp tests/ssh.cpp tests/update.cpp tests/openwrt.cpp)
+ add_executable(unit tests/core.cpp tests/access.cpp tests/ssh.cpp tests/update.cpp tests/openwrt.cpp tests/wol.cpp)
  if(WIN32)
    target_sources(unit PRIVATE tests/qwenwork.cpp)
  endif()

@@ -1,4 +1,5 @@
 #include "openwrt.hpp"
+#include "wol.hpp"
 #include <random>
 
 namespace agent::openwrt {
@@ -80,6 +81,15 @@ void Channel::ack(const OpenWrtAck &msg) {
   pending.reset();
   sent = {};
   s.changed.notify_all();
+}
+
+string latestIPv4(const string &mac) {
+  auto &s = shared();
+  std::lock_guard lock(s.mutex);
+  for (const auto &client : s.latest.clients())
+    if (client.mac() == mac && client.online())
+      return client.ip();
+  return {};
 }
 
 void run(std::stop_token stop) {

@@ -1,4 +1,5 @@
 #include "openwrt.hpp"
+#include "wol.hpp"
 
 #ifdef OPENWRT
 extern "C" {
@@ -487,6 +488,23 @@ string linkOf(const string &name) {
   return out;
 }
 } // namespace
+
+string mainLanDevice() {
+  std::lock_guard lock(ubusMutex());
+  Ubus bus;
+  if (!bus.call("network.interface.lan", "status") || !integer(bus.reply, "up"))
+    return {};
+  auto name = text(bus.reply, "l3_device");
+  if (name.empty())
+    name = text(bus.reply, "device");
+  if (name.empty() || name == "lo" || name.starts_with("wan") || name.find('/') != string::npos ||
+      !if_nametoindex(name.c_str()))
+    return {};
+  for (const auto *obj : {"network.interface.wan", "network.interface.wan6"})
+    if (bus.call(obj, "status") && (text(bus.reply, "l3_device") == name || text(bus.reply, "device") == name))
+      return {};
+  return name;
+}
 
 bool sample(OpenWrtNetwork &net, string &error) {
   if (!exists("/proc/stat") || !exists("/sys/class/net")) {

@@ -6,6 +6,7 @@
 #include "access_ip.hpp"
 #include "ssh.hpp"
 #include "openwrt.hpp"
+#include "wol.hpp"
 #include <libwebsockets.h>
 #include <iostream>
 #include <random>
@@ -13,6 +14,9 @@ namespace agent {
 struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
+#ifdef OPENWRT
+  std::vector<std::unique_ptr<openwrt::WakeJob>> wakes;
+#endif
   std::shared_ptr<accessip::Channel> access;
   std::unique_ptr<ssh::Channel> logins;
   std::shared_ptr<openwrt::Channel> lan;
@@ -51,6 +55,18 @@ struct Connection {
       *f.mutable_result() = installResult.get();
       enqueue(f);
     }
+#endif
+#ifdef OPENWRT
+    std::erase_if(wakes, [&](const auto &job) {
+      auto status = job->take();
+      if (status.empty())
+        return false;
+      Frame f;
+      f.mutable_result()->set_id(job->id);
+      f.mutable_result()->set_status(status);
+      enqueue(f);
+      return status != "sent";
+    });
 #endif
     if (updateResult.valid() && updateResult.wait_for(0s) == std::future_status::ready) {
       Frame f;
@@ -104,7 +120,22 @@ struct Connection {
       Frame out;
       auto *r = out.mutable_result();
       r->set_id(f.action().id());
-      if (f.action().action() == INSTALL_QWENWORK) {
+      if (f.action().action() == WAKE_ON_LAN) {
+#ifdef OPENWRT
+        const auto &a = f.action();
+        if (!collector.acceptRequest(a, session) || !openwrt::wakeMac(a.key()))
+          r->set_status("denied");
+        else if (wakes.size() >= 8)
+          r->set_status("busy");
+        else if (auto job = openwrt::wake(a.id(), a.key(), a.wol_ipv4())) {
+          wakes.push_back(std::move(job));
+          return 0;
+        } else
+          r->set_status("busy");
+#else
+        r->set_status("unsupported");
+#endif
+      } else if (f.action().action() == INSTALL_QWENWORK) {
         if (!f.action().key().empty() || !collector.authorize(f.action(), session))
           r->set_status("denied");
         else {
@@ -198,6 +229,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
 #elif defined(OPENWRT)
       h->set_platform("openwrt");
       h->add_capabilities("openwrt-dashboard-v1");
+      h->add_capabilities("openwrt-wol-v1");
 #else
       h->set_platform("linux");
 #endif
