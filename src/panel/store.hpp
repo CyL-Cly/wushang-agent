@@ -1,6 +1,7 @@
 #pragma once
 #include "json.hpp"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -51,6 +52,8 @@ public:
   int64_t insert(const std::string &sql, const std::vector<std::string> &params = {});
   int changes();
   int64_t lastInsertId();
+  // Keep the connection private from ATTACH through DETACH, including rollback.
+  void attachedTransaction(const std::string &path, const std::function<void()> &fn);
 
   // Runs fn while holding the database lock inside a single transaction, so a
   // multi-statement update cannot interleave with statements from other threads.

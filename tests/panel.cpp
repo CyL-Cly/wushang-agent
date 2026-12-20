@@ -1949,6 +1949,74 @@ TEST(PanelSites, BaotaInventoryUsesBindingsAndNeverImportsSites) {
 
 // ------------------------- P7b: site model (src/panel/sites) -------------------------
 
+TEST(PanelSites, BaotaTakeoverRollsBackAndMovesOnlyConfirmedSite) {
+  ensureDb();
+  namespace fs = std::filesystem;
+  auto root = tempKeyPath();
+  struct Cleanup {
+    std::string path, before;
+    ~Cleanup() {
+      setPanelRoot(before);
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{root, panelRoot()};
+  setPanelRoot(root);
+  auto bt = root + "/panel";
+  auto nginx = bt + "/vhost/nginx";
+  std::string name = "takeover.test";
+  auto source = nginx + "/" + name + ".conf";
+  auto ext = nginx + "/extension/" + name;
+  for (auto &dir : {bt + "/data", ext, certsDir(), backupDir()}) fs::create_directories(dir);
+  Db other;
+  std::string err;
+  ASSERT_TRUE(other.open(bt + "/data/default.db", err));
+  other.exec("CREATE TABLE sites(id INTEGER PRIMARY KEY,name TEXT,path TEXT,status TEXT,project_type TEXT);"
+             "CREATE TABLE domain(pid INTEGER,name TEXT,port INTEGER);"
+             "INSERT INTO sites VALUES(11,'takeover.test','/www/example','1','proxy'),"
+             "(12,'keep.test','/www/keep','1','PHP');"
+             "INSERT INTO domain VALUES(11,'takeover.test',80),(12,'keep.test',80);");
+  other.close();
+  sites::WebServer ws;
+  ws.installed = true;
+  ws.sitesDir = root + "/wushang/sites";
+  ws.confPath = root + "/nginx.conf";
+  ws.pidFile = root + "/nginx.pid";
+  ws.bin = root + "/unit";
+  auto main = "http {\ninclude " + nginx + "/*.conf;\n}\n";
+  auto conf = "server {\n server_name takeover.test;\n include " + ext + "/*.conf;\n}\n";
+  ASSERT_TRUE(util::writeFileAtomic(source, conf, 0600));
+  ASSERT_TRUE(util::writeFileAtomic(ext + "/proxy.conf", "proxy_pass http://127.0.0.1:3000;\n", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(ws.confPath, main, 0644));
+  ASSERT_TRUE(util::writeFileAtomic(ws.pidFile, std::to_string(getpid()), 0600));
+  ASSERT_TRUE(util::writeFileAtomic(ws.bin, "#!/bin/sh\nexit 1\n", 0700));
+  EXPECT_THROW(sites::takeOverBaota(-11, "keep.test", ws, "tester", bt), ApiError);
+  EXPECT_THROW(sites::takeOverBaota(-11, name, ws, "tester", bt), ApiError);
+  EXPECT_EQ(util::readSmall(source), conf);
+  EXPECT_EQ(util::readSmall(ws.confPath), main);
+  EXPECT_FALSE(fs::exists(sites::siteFile(ws, name)));
+  EXPECT_TRUE(db().query("SELECT id FROM sites WHERE name=?", {name}).empty());
+  EXPECT_EQ(sites::baotaSites({}, bt).size(), 2u);
+  ASSERT_TRUE(util::writeFileAtomic(ws.bin, "#!/bin/sh\nexit 0\n", 0700));
+  auto result = sites::takeOverBaota(-11, name, ws, "tester", bt);
+  auto id = result.at("id").asInt();
+  ASSERT_GT(id, 0);
+  auto managed = sites::loadSite(std::to_string(id));
+  EXPECT_EQ(managed.customConfig, 1);
+  EXPECT_EQ(managed.proxyTarget, "http://127.0.0.1:3000");
+  EXPECT_EQ(util::readSmall(sites::siteFile(ws, name)), managed.customConf);
+  EXPECT_FALSE(fs::exists(source));
+  EXPECT_THROW(sites::takeOverBaota(-11, name, ws, "tester", bt), ApiError);
+  sites::deleteSite(id);
+  ASSERT_TRUE(other.open(bt + "/data/default.db", err));
+  EXPECT_EQ(other.query("SELECT * FROM domain").size(), 1u);
+  EXPECT_EQ(other.query("SELECT * FROM sites").size(), 1u);
+  other.exec(util::readSmall(result.at("backup").str() + "/restore.sql"));
+  EXPECT_EQ(other.query("SELECT * FROM domain").size(), 2u);
+  EXPECT_EQ(other.query("SELECT * FROM sites").size(), 2u);
+  other.close();
+}
+
 TEST(PanelSites, DomainNormalizationAndParsing) {
   using namespace panel::sites;
   EXPECT_EQ(normalizeDomain(" Example.COM "), "example.com");

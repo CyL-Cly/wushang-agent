@@ -30,10 +30,12 @@ import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRe
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useThemeStore } from '../../stores/theme'
+import { useAuthStore } from '../../stores/auth'
 import CodeEditor from '../../components/CodeEditor.vue'
 
 const message = useMessage()
 const theme = useThemeStore()
+const auth = useAuthStore()
 const router = useRouter()
 
 const web = ref<Record<string, any> | null>(null)
@@ -371,7 +373,9 @@ async function saveConfig() {
   if (!detail.site) return
   try {
     await siteApi.saveConfig(detail.site.id, { content: detail.config.content })
+    detail.site.custom_config = true
     message.success('自定义配置已保存并重载')
+    await sites.run()
     await loadTab('config')
   } catch (e) {
     message.error('保存失败：' + errorMessage(e))
@@ -382,7 +386,9 @@ async function resetConfig() {
   if (!detail.site) return
   try {
     await siteApi.saveConfig(detail.site.id, { reset: true })
+    detail.site.custom_config = false
     message.success('已恢复为面板自动生成的配置')
+    await sites.run()
     await loadTab('config')
   } catch (e) {
     message.error('恢复失败：' + errorMessage(e))
@@ -465,6 +471,43 @@ async function act(row: Site, action: string) {
   }
 }
 
+type Transfer = { site: Site; state: '等待' | '接管中' | '成功' | '失败'; detail: string }
+const takeover = reactive({
+  show: false, running: false, done: false, all: false, rows: [] as Transfer[],
+})
+const transferred = computed(() => takeover.rows.filter(r => r.state === '成功').length)
+
+function confirmTakeover(row?: Site) {
+  const targets = row ? [row] : (sites.data.value || []).filter(s => s.source === 'baota')
+  takeover.rows = targets.map(site => ({ site, state: '等待', detail: '' }))
+  takeover.all = !row
+  takeover.done = false
+  takeover.show = true
+}
+
+async function runTakeover() {
+  if (takeover.running || takeover.done) return
+  takeover.running = true
+  try {
+    for (const item of takeover.rows) {
+      item.state = '接管中'
+      try {
+        const result = await siteApi.takeover(item.site)
+        item.state = '成功'
+        item.detail = '备份位置 ' + result.backup
+      } catch (e) {
+        item.state = '失败'
+        item.detail = errorMessage(e)
+      }
+    }
+    if (transferred.value && statusFilter.value === 'baota') statusFilter.value = 'all'
+    await sites.run()
+  } finally {
+    takeover.running = false
+    takeover.done = true
+  }
+}
+
 const columns = computed<DataTableColumns<Site>>(() => [
   {
     title: '站点',
@@ -473,7 +516,7 @@ const columns = computed<DataTableColumns<Site>>(() => [
     render: (row) =>
       h('div', null, [
         h('div', { class: 'site-name' }, row.name),
-        row.source === 'baota' ? h(NTag, { size: 'small', bordered: false }, { default: () => '宝塔 · 只读' }) : null,
+        row.source === 'baota' ? h(NTag, { size: 'small', bordered: false }, { default: () => '宝塔' }) : null,
         row.remark ? h('div', { class: 'ws-muted site-sub' }, row.remark) : null,
       ]),
   },
@@ -552,10 +595,13 @@ const columns = computed<DataTableColumns<Site>>(() => [
     key: 'actions',
     width: 290,
     render: (row) =>
-      row.source === 'baota' ? h('span', { class: 'ws-muted' }, '请在宝塔面板中管理') :
+      row.source === 'baota' ? h(NButton, {
+        type: 'primary', size: 'small', secondary: true, disabled: !auth.isAdmin || takeover.running,
+        onClick: () => confirmTakeover(row),
+      }, { default: () => '接管' }) :
       h(NSpace, { size: 4, wrap: false }, {
         default: () => [
-          h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetail(row) }, { icon: () => h(Settings2, { size: 13 }), default: () => '设置' }),
+          h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetail(row, row.custom_config ? 'config' : 'basic') }, { icon: () => h(Settings2, { size: 13 }), default: () => '设置' }),
           h(NButton, { size: 'tiny', quaternary: true, onClick: () => act(row, row.enabled ? 'disable' : 'enable') }, {
             icon: () => h(Power, { size: 13 }),
             default: () => (row.enabled ? '停用' : '启用'),
@@ -604,6 +650,9 @@ onBeforeUnmount(() => {
           <template #icon><RefreshCw :size="15" /></template>
           刷新
         </n-button>
+        <n-button v-if="siteCounts.baota" type="primary" secondary :disabled="!auth.isAdmin || takeover.running" @click="confirmTakeover()">
+          接管全部
+        </n-button>
         <n-button secondary :disabled="!web?.installed" @click="openSelftest">
           <template #icon><FlaskConical :size="15" /></template>
           实测建站
@@ -650,6 +699,36 @@ onBeforeUnmount(() => {
         style="min-height: 220px"
       />
     </n-card>
+
+    <n-modal v-model:show="takeover.show" preset="card" style="width: min(620px, 94vw)"
+      :title="takeover.all ? '接管全部宝塔站点' : '接管宝塔站点'"
+      :mask-closable="!takeover.running" :close-on-esc="!takeover.running" :closable="!takeover.running">
+      <n-alert v-if="!takeover.done" type="warning" :show-icon="true">
+        <div v-if="takeover.all">将逐个接管全部 {{ takeover.rows.length }} 个宝塔站点，包括当前筛选之外的站点。请保持页面打开。</div>
+        接管前会备份配置和记录。成功后将从宝塔移除该站点和域名绑定，改由本面板管理，并重载 Web 服务器。
+        网站文件留在原目录，原配置按自定义配置保留。现有证书会复制过来，请在证书中心另行配置续签。
+      </n-alert>
+      <n-alert v-else :type="transferred === takeover.rows.length ? 'success' : 'warning'">
+        接管完成，成功 {{ transferred }} 个，失败 {{ takeover.rows.length - transferred }} 个。
+      </n-alert>
+      <div class="transfer-list" aria-live="polite">
+        <div v-for="item in takeover.rows" :key="item.site.id" class="transfer-row">
+          <n-tag size="small" :type="item.state === '成功' ? 'success' : item.state === '失败' ? 'error' : 'default'">{{ item.state }}</n-tag>
+          <div>
+            <strong>{{ item.site.name }}</strong>
+            <div class="ws-muted">{{ item.detail || item.site.domains.join('、') }}</div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <n-space justify="end">
+          <n-button v-if="!takeover.running" @click="takeover.show = false">{{ takeover.done ? '关闭' : '取消' }}</n-button>
+          <n-button v-if="!takeover.done" type="primary" :loading="takeover.running" @click="runTakeover">
+            {{ takeover.all ? '确认接管全部' : '确认接管' }}
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
 
     <!-- 新建站点 -->
     <n-modal v-model:show="creator.show" preset="card" title="新建站点" style="width: min(560px, 94vw)">
@@ -820,7 +899,8 @@ onBeforeUnmount(() => {
         </template>
         <n-tabs v-model:value="detail.tab" type="line" :placement="isNarrow ? 'top' : 'left'" animated @update:value="loadTab">
           <n-tab-pane name="basic" tab="基本设置">
-            <n-form label-placement="top">
+            <n-alert v-if="detail.site?.custom_config" type="info">当前使用自定义配置，请在「配置文件」中修改站点规则。</n-alert>
+            <n-form v-else label-placement="top">
               <n-form-item label="域名（每行一个）">
                 <n-input v-model:value="detail.form.domains" type="textarea" :rows="4" />
               </n-form-item>
@@ -841,7 +921,7 @@ onBeforeUnmount(() => {
                 <router-link class="ws-link" style="margin-left: 10px" to="/waf" target="_blank" rel="noopener">配置 WAF 规则</router-link>
               </n-form-item>
             </n-form>
-            <n-button type="primary" @click="saveBasic">保存设置</n-button>
+            <n-button v-if="!detail.site?.custom_config" type="primary" @click="saveBasic">保存设置</n-button>
             <div class="ws-muted meta-line">
               访问日志：{{ detail.site?.access_log }} · 错误日志：{{ detail.site?.error_log }} · 创建于
               {{ detail.site?.created ? formatTime(detail.site.created) : '-' }}
@@ -862,7 +942,10 @@ onBeforeUnmount(() => {
             />
             <n-space style="margin-top: 10px">
               <n-button type="primary" @click="saveConfig">保存并重载</n-button>
-              <n-button secondary @click="resetConfig">恢复自动生成</n-button>
+              <n-popconfirm v-if="detail.config.custom" @positive-click="resetConfig">
+                <template #trigger><n-button secondary>恢复自动生成</n-button></template>
+                确认用面板模板替换当前配置？自定义代理、登录验证及重写规则可能丢失。
+              </n-popconfirm>
             </n-space>
 
             <div class="section-title">配置历史</div>
@@ -953,7 +1036,7 @@ onBeforeUnmount(() => {
                 <template #icon><ShieldCheck :size="15" /></template>
                 申请证书
               </n-button>
-              <n-popconfirm @positive-click="turnOffSsl">
+              <n-popconfirm v-if="!detail.site?.custom_config" @positive-click="turnOffSsl">
                 <template #trigger><n-button secondary :disabled="!detail.ssl?.ssl">关闭 HTTPS</n-button></template>
                 关闭后站点将只监听 HTTP，确认继续？
               </n-popconfirm>
@@ -966,6 +1049,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.transfer-list {
+  max-height: 44vh;
+  overflow: auto;
+}
+.transfer-row {
+  display: flex;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--ws-border);
+  overflow-wrap: anywhere;
+}
 .head-sub {
   font-size: 13px;
   margin-top: 4px;

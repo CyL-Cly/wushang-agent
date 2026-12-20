@@ -294,6 +294,8 @@ export interface SiteSelftestResult {
 
 export const siteApi = {
   list: () => get<Site[]>('/api/sites'),
+  takeover: (site: Site) =>
+    post<Site & { backup: string }>('/api/sites/takeover', { id: site.id, name: site.name, confirm: true }),
   create: (body: Row) =>
     post<Site & { dns?: { count: number; created: string[]; existing: string[]; errors: string[] } }>('/api/sites', body),
   dnsIp: (source: 'public4' | 'public6') => post<{ ip: string }>('/api/sites/dns-ip', { source }),

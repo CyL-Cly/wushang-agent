@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "auth.hpp"
 #include "core/audit.hpp"
 #include "dns/automation.hpp"
 #include "dns/records.hpp"
@@ -137,6 +138,23 @@ Response sitesList(Request &req) {
   }
   for (auto &s : baotaSites(managedNames)) arr.push(baotaSiteJson(std::move(s)));
   return Response::ok(arr);
+}
+
+Response siteTakeover(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可接管站点", 403);
+  auto body = req.json();
+  check(body.at("confirm").asBool() && body.at("id").isInt() && body.at("id").asInt() < 0 &&
+            !body.at("name").str().empty(), "请确认要接管的宝塔站点");
+  auto id = body.at("id").asInt();
+  auto target = "baota:" + std::to_string(id);
+  try {
+    auto result = takeOverBaota(id, body.at("name").str(), detectWebServer(), req.user);
+    auditLog("site.takeover", target, "ok", result.at("name").str(), &req);
+    return Response::ok(result);
+  } catch (const std::exception &e) {
+    auditLog("site.takeover", target, "error", e.what(), &req);
+    throw;
+  }
 }
 
 Response siteDnsIp(Request &req) {
@@ -1347,6 +1365,7 @@ void registerSiteRoutes() {
   r.add("GET", "/api/sites", sitesList);
   r.add("POST", "/api/sites", sitesCreate);
   r.add("POST", "/api/sites/dns-ip", siteDnsIp);
+  r.add("POST", "/api/sites/takeover", siteTakeover);
   r.add("POST", "/api/sites/selftest", sitesSelftest);
   r.add("GET", "/api/sites/:id", sitesDetail);
   r.add("POST", "/api/sites/:id", sitesUpdate);

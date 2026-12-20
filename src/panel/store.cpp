@@ -22,6 +22,19 @@ bool Db::open(const std::string &path, std::string &err) {
   return true;
 }
 
+void Db::attachedTransaction(const std::string &path, const std::function<void()> &fn) {
+  std::lock_guard lock(mu_);
+  query("ATTACH DATABASE ? AS external_db", {path});
+  try {
+    transaction(fn);
+  } catch (...) {
+    sqlite3_exec(db_, "DETACH DATABASE external_db", nullptr, nullptr, nullptr);
+    throw;
+  }
+  // A cleanup error must never be mistaken for a failed COMMIT by the caller.
+  sqlite3_exec(db_, "DETACH DATABASE external_db", nullptr, nullptr, nullptr);
+}
+
 void Db::close() {
   std::lock_guard lock(mu_);
   if (!db_) return;
