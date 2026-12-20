@@ -171,7 +171,13 @@ bool startUpdater(const fs::path &file) {
     return false;
 #ifdef OPENWRT
   command("/etc/init.d/wushang-agent running");
-  command("/bin/sh /etc/wushang/update.sh </dev/null >/dev/null 2>&1 &");
+  if (fs::is_regular_file("/etc/init.d/wushang-update") &&
+      std::system("grep -q 'reload_service' /etc/init.d/wushang-update && /etc/init.d/wushang-update running") == 0) {
+    command("/etc/init.d/wushang-update reload");
+  } else {
+    command("/bin/sh -c 'echo $$ >/sys/fs/cgroup/cgroup.procs 2>/dev/null || true; "
+            "exec /bin/sh /etc/wushang/update.sh' </dev/null >/dev/null 2>&1 &");
+  }
 #else
   command("/usr/bin/systemctl start --no-block wushang-update.service");
 #endif

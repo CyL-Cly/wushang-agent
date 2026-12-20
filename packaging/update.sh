@@ -3,20 +3,40 @@ set -eu
 umask 077
 [ "$(id -u)" = 0 ] || exit 1
 if [ "${1:-}" = schedule ]; then
-  sleep 600
+  trigger=0
+  sleep_pid=''
+  on_trigger() {
+    trigger=1
+    if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; fi
+  }
+  on_stop() {
+    if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; fi
+    exit 0
+  }
+  trap on_trigger USR1
+  trap on_stop HUP INT TERM
+  sleep 600 &
+  sleep_pid=$!
+  wait "$sleep_pid" 2>/dev/null || true
+  sleep_pid=''
   while :; do
+    trigger=0
     /bin/sh /etc/wushang/update.sh || echo 'Agent update failed' >&2
-    sleep 21600
+    [ "$trigger" = 1 ] && continue
+    sleep 21600 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
+    sleep_pid=''
   done
 fi
 if [ -f /etc/openwrt_release ]; then
   bin=/usr/bin/wushang-agent
   active() { /etc/init.d/wushang-agent running; }
-  restart() { /etc/init.d/wushang-agent restart; }
+  restart() { /etc/init.d/wushang-agent restart 9>&-; }
 else
   bin=/usr/local/bin/wushang-agent
   active() { systemctl is-active --quiet wushang-agent.service; }
-  restart() { systemctl restart wushang-agent.service; }
+  restart() { systemctl restart wushang-agent.service 9>&-; }
 fi
 panel=0
 if [ -f /etc/systemd/system/wushang-agent.service ] &&
@@ -30,7 +50,16 @@ if [ "${1:-}" = panel-upgrade ]; then
 fi
 active || exit 0
 lock=/var/run/wushang-update.lock
-mkdir "$lock" || exit 1
+lockfile=/var/run/wushang-update.flock
+rmdir "$lock" 2>/dev/null || true
+use_flock=0
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$lockfile"
+  flock -n 9 || exit 0
+  use_flock=1
+else
+  mkdir "$lock" || exit 1
+fi
 stopped=0
 snapshot=''
 cleanup() {
@@ -45,7 +74,7 @@ cleanup() {
     restart
   fi
   rm -f "$bin.next" "$bin.backup-tmp"
-  rmdir "$lock"
+  if [ "$use_flock" = 0 ]; then rmdir "$lock"; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -55,7 +84,7 @@ if [ "$offline" = 1 ]; then
   expected=$("$2" version)
 else
   rc=0
-  result=$("$bin" stage-update) || rc=$?
+  result=$("$bin" stage-update 9>&-) || rc=$?
   [ "$rc" = 10 ] || exit "$rc"
   expected=$(echo "$result" | tail -n 1)
 fi
