@@ -1,6 +1,6 @@
 # DNS 解析、DDNS、解析监控与故障切换
 
-本文说明 Wushang Server Panel 的 DNS 日常运维能力：解析记录管理、批量操作、DDNS、解析健康检查与主备故障切换。所有操作都通过统一的 DNS 服务商适配层（Cloudflare、阿里云、腾讯云、华为云，以及兼容保留的旧版 DNSPod / GoDaddy）完成。
+无伤 Linux 服务器管理面板支持 DNS 解析记录管理、批量操作、DDNS、解析健康检查与主备故障切换。所有操作都通过统一的 DNS 服务商适配层（Cloudflare、阿里云、腾讯云、华为云，以及兼容保留的旧版 DNSPod / GoDaddy）完成。
 
 ## 1. 解析记录管理
 
