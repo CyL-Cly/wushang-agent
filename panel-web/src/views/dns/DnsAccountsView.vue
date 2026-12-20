@@ -21,8 +21,10 @@ import { RefreshCw, Plus, PlugZap, Pencil, Trash2 } from 'lucide-vue-next'
 import { dnsApi, type DnsAccount, type DnsProvider } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
+import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
+const tasks = useTaskStore()
 
 const accounts = useAsync(() => dnsApi.accounts())
 const providers = ref<DnsProvider[]>([])
@@ -119,24 +121,27 @@ async function save() {
   }
   modal.saving = true
   try {
-    if (modal.editing) {
-      await dnsApi.updateAccount(modal.editing.id, {
-        name: form.name,
-        remark: form.remark,
-        credentials: { ...form.credentials },
-      })
-      message.success('账号已更新，后台正在重新同步域名')
-    } else {
-      await dnsApi.addAccount({
-        type: form.type,
-        name: form.name,
-        remark: form.remark,
-        credentials: { ...form.credentials },
-      })
-      message.success('账号已保存：后台正在同步域名，并为缺失证书的域名自动创建签发任务')
-    }
+    const r = modal.editing
+      ? await dnsApi.updateAccount(modal.editing.id, {
+          name: form.name,
+          remark: form.remark,
+          credentials: { ...form.credentials },
+        })
+      : await dnsApi.addAccount({
+          type: form.type,
+          name: form.name,
+          remark: form.remark,
+          credentials: { ...form.credentials },
+        })
+    message.success(
+      modal.editing
+        ? '账号已更新，后台正在重新同步域名'
+        : '账号已保存：后台正在同步域名，并为缺失证书的域名自动创建签发任务',
+    )
     modal.show = false
     await accounts.run()
+    // 后端在保存账号时已启动首次同步，直接展示该任务的实时日志。
+    if (r.sync_task) tasks.openTaskCenter(r.sync_task)
   } catch (e) {
     message.error('保存失败：' + errorMessage(e))
   } finally {
@@ -146,8 +151,9 @@ async function save() {
 
 async function syncNow(row: DnsAccount) {
   try {
-    await dnsApi.syncAccount(row.id)
-    message.success('已创建同步任务')
+    const r = await dnsApi.syncAccount(row.id)
+    message.success('同步任务已创建')
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('同步失败：' + errorMessage(e))
   }

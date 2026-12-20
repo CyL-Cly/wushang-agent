@@ -537,7 +537,7 @@ bool deployToPanel(const std::string &domain, std::string &err) {
   return true;
 }
 
-int planAutoIssue(const std::string &accountId, const std::string &user) {
+int planAutoIssue(const std::string &accountId, const std::string &user, std::vector<std::string> *taskIds) {
   int created = 0;
   auto rows = db().query("SELECT domain FROM dns_zones WHERE account_id=? AND lost=0 AND authoritative=1 AND "
                          "auto_issue=1 ORDER BY domain",
@@ -571,7 +571,10 @@ int planAutoIssue(const std::string &accountId, const std::string &user) {
     std::string name = (renew ? "续期证书 " : "申请证书 ") + domain;
     auto task = startTask(
         name, "ssl-issue", [opt](Task &t) { return issueDomain(t, opt); }, topt);
-    if (task) created++;
+    if (task) {
+      created++;
+      if (taskIds) taskIds->push_back(task->id);
+    }
   }
   return created;
 }

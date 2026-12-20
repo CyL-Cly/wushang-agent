@@ -22,10 +22,12 @@ import { RefreshCw, Plus, Play, Square, RotateCw, Trash2, FileText, Download } f
 import { dockerApi } from '../../api/modules'
 import { errorMessage } from '../../api/client'
 import { useThemeStore } from '../../stores/theme'
+import { useTaskStore } from '../../stores/tasks'
 import CodeEditor from '../../components/CodeEditor.vue'
 
 const message = useMessage()
 const theme = useThemeStore()
+const tasks = useTaskStore()
 
 const tab = ref('containers')
 const overview = ref<Record<string, any> | null>(null)
@@ -132,9 +134,10 @@ async function submitPull() {
   if (!puller.image.trim()) return
   puller.busy = true
   try {
-    await dockerApi.pull(puller.image.trim())
-    message.success('拉取任务已创建，可在后台任务查看进度')
+    const r = await dockerApi.pull(puller.image.trim())
+    message.success('拉取镜像任务已创建')
     puller.show = false
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('拉取失败：' + errorMessage(e))
   } finally {

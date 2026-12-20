@@ -218,6 +218,29 @@ check "故障切换创建缺少 zone_id" "$(api_post /api/dns/failover '' '{"nam
 check "故障切换策略不存在" "$(api_post /api/dns/failover/999999/check '' '{}')" "404"
 check "只读账号不能创建故障切换策略" "$(api_post /api/dns/failover "$RTOKEN" '{"zone_id":1}')" "403"
 
+echo "== 任务入口返回任务信息 =="
+ACC_ADD="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"type":"generic","name":"smoke-generic","credentials":{"plugin":"dns_manual","env":"A=1"}}' \
+  "$BASE/$ENTRY/api/dns/accounts")"
+printf '%s' "$ACC_ADD" | grep -q '"sync_task":{' && ok "新增 DNS 账号返回首次同步任务" || bad "新增 DNS 账号缺少同步任务: $ACC_ADD"
+ACC_ID="$(printf '%s' "$ACC_ADD" | grep -oE '"id":[0-9]+' | head -n1 | cut -d: -f2)"
+if [ -n "$ACC_ID" ]; then
+  check "删除测试 DNS 账号" \
+    "$(code -X DELETE -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' "$BASE/$ENTRY/api/dns/accounts/$ACC_ID")" "200"
+fi
+body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"name":"smoke-cron","expr":"0 3 * * *","command":"echo smoke-cron-ok"}' "$BASE/$ENTRY/api/cron" >/dev/null
+CRON_ID="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/cron" | tr '{' '\n' | \
+  grep '"name":"smoke-cron"' | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -n1)"
+if [ -n "$CRON_ID" ]; then
+  CRON_RUN="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' "$BASE/$ENTRY/api/cron/$CRON_ID/run")"
+  printf '%s' "$CRON_RUN" | grep -q '"kind":"cron"' && ok "立即执行计划任务返回任务信息" || bad "立即执行计划任务响应异常: $CRON_RUN"
+  check "删除测试计划任务" \
+    "$(code -X DELETE -H "Authorization: Bearer $TOKEN" -H 'X-Wushang: 1' "$BASE/$ENTRY/api/cron/$CRON_ID")" "200"
+else
+  bad "未能创建测试计划任务"
+fi
+
 echo "== 会话 =="
 check "列出会话" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")" "200"
 SESSIONS="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions")"

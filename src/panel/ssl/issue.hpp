@@ -58,8 +58,10 @@ bool deployToPanel(const std::string &domain, std::string &err);
 // no new alert is due. `lastAlert` is the threshold that already fired.
 int dueAlertThreshold(int64_t daysLeft, int64_t lastAlert);
 
-// Creates one task per domain that needs a certificate or a renewal.
-int planAutoIssue(const std::string &accountId, const std::string &user);
+// Creates one task per domain that needs a certificate or a renewal. When
+// `taskIds` is given, the ids of the created tasks are appended in order.
+int planAutoIssue(const std::string &accountId, const std::string &user,
+                  std::vector<std::string> *taskIds = nullptr);
 
 // Daily renewal check plus expiry alerts (14 / 7 / 3 / 1 days).
 void startRenewalScheduler();

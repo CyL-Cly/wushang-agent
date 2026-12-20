@@ -617,7 +617,7 @@ Response cronRun(Request &req) {
   util::mkdirp(logsDir());
   db().insert("UPDATE crontab SET last_run=? WHERE id=?", {std::to_string(util::nowSec()), id});
   std::string name = rows[0].get("name");
-  startTask("计划任务：" + name, "cron", [command, log, id](Task &task) {
+  auto task = startTask("计划任务：" + name, "cron", [command, log, id](Task &task) {
     std::ofstream out(log, std::ios::app);
     out << "---- " << util::formatLocal(util::nowSec()) << " ----\n";
     task.append("$ " + command);
@@ -635,7 +635,8 @@ Response cronRun(Request &req) {
     }
     return rc;
   });
-  return Response::ok();
+  // Return the task so the web UI can open the task center and stream its log.
+  return Response::ok(taskToJson(*task));
 }
 
 Response cronLogs(Request &req) {

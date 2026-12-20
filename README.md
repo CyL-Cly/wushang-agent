@@ -198,7 +198,7 @@ WantedBy=multi-user.target
 功能范围（对标宝塔常用运维能力，全部在真实 Linux 主机上执行）：
 
 - 网站：静态站点与反向代理站点、域名管理、URL 重写、自定义配置规则、站点启停/重载/删除、自定义 server 配置与恢复、访问/错误日志与访问统计。
-- SSL：一键自签名证书、Let's Encrypt（acme.sh）、粘贴自定义 PEM 证书、强制 HTTPS、证书到期信息。
+- SSL：一键自签名证书、Let's Encrypt（acme.sh）、粘贴自定义 PEM 证书、强制 HTTPS、证书到期信息；站点 SSL 页签可直接「申请证书」跳转证书中心并预填匹配的托管域名与 DNS 账号，签发中列表自动刷新。
 - Web 服务器：OpenResty 与 Nginx 源码编译安装（版本可选上游发布版本，编译模块可勾选，含 stream / http_v2 等常用开关；另有 Brotli 压缩、VTS 流量统计、缓存清理、静态资源合并、RTMP 等常用扩展模块，OpenResty 已内置的 echo / headers-more / set-misc 仅 Nginx 可选；支持「添加模块」：服务器上的源码目录绝对路径或 `.tar.gz` / `.tgz` / `.zip` 下载地址，编译时自动下载解压并追加 `--add-module`；软件商店的安装对话框同样支持版本与模块选择）、启动/停止/重启、一键切换默认 Web 服务器并自动迁移站点配置。
 - WAF：基于 OpenResty + Lua 的站点级 WAF，SQL 注入 / XSS / 路径穿越 / 命令注入 / 扫描器 UA 规则、自定义正则、CC 限流、IP 黑白名单（支持 CIDR）、拦截日志。
 - 文件管理：目录浏览、在线编辑、上传/下载、重命名、权限修改、压缩/解压（zip / tar.gz）、递归搜索、回收站与恢复。
@@ -208,7 +208,7 @@ WantedBy=multi-user.target
 - 安全：安全扫描、UFW 防火墙开关与规则管理、SSH 配置修改（备份 + `sshd -t` 校验 + reload）、Fail2ban  jail 查看与封禁/解封、登录记录。
 - 日志、在线终端（WebSocket PTY）、面板备份与恢复、多用户与只读账号。
 - 域名：DNS 解析提供商账号管理（Cloudflare、DNSPod、阿里云 DNS、腾讯云 DNS、GoDaddy、华为云 DNS 及其它 acme.sh 插件），自动查询账号下的域名，为域名申请「泛域名 + 主域名」合一的单张 SSL 证书（acme.sh DNS-01），证书落盘到面板证书目录、自动续期（cron）、一键套用到站点；另含站点域名解析检测与 `/etc/hosts` 编辑。
-- 其它：SMTP 邮件通知、全局任务中心（异步安装/编译任务进度）、面板备份与恢复（恢复后面板自动重启）。
+- 其它：SMTP 邮件通知、全局任务中心（异步安装/编译/签发/同步/拉取镜像/计划任务执行等任务的进度与实时日志，发起后自动打开并展开对应任务）、面板备份与恢复（恢复后面板自动重启）。
 
 不包含 PHP / MySQL / FTP / WordPress 一键部署及完整邮件服务器；邮件功能仅用于 SMTP 发送通知。需要 root 权限运行（文件管理、防火墙、systemd、服务安装等系统操作依赖 root）。Linux 构建会打包面板页面资源；Windows 与 OpenWrt 构建不包含面板。
 

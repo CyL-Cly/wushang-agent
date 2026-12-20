@@ -23,8 +23,10 @@ import { RefreshCw, Plus, Play, FileText, Trash2, Pencil } from 'lucide-vue-next
 import { cronApi, type CronJob } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
+import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
+const tasks = useTaskStore()
 const jobs = useAsync(() => cronApi.list())
 
 const PRESETS = [
@@ -90,8 +92,10 @@ async function toggle(row: CronJob) {
 
 async function runNow(row: CronJob) {
   try {
-    await cronApi.run(row.id)
-    message.success('已创建执行任务，可在后台任务查看进度')
+    const r = await cronApi.run(row.id)
+    message.success('执行任务已创建')
+    tasks.openTaskCenter(r)
+    await jobs.run()
   } catch (e) {
     message.error('执行失败：' + errorMessage(e))
   }

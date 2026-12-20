@@ -134,3 +134,15 @@
 响应字段：`ok`（全部已执行步骤是否通过）、`domain`、`ip`、`record_type`、`keep`、`kept`、`url`、`site_id`、`site_name`、`duration_ms`、`steps`。
 
 该接口已在 hktest（OpenResty 1.31.9.1 + Cloudflare API Token）上实机验证：`keep=true` 时创建的子域名站点可从公网访问（HTTP 200 + 标记文本）；`keep=false` 时临时站点与解析记录均被清理（DoH 返回 NXDOMAIN）。
+
+## 6. 耗时操作的进度联动（任务中心）
+
+所有会创建后台任务的操作在发起后都会自动打开任务中心并展开该任务的实时日志，无需手动到「后台任务」查找：
+
+- 证书中心：申请证书 / 批量续期（`POST /api/certificates/issue`、`POST /api/certificates/renew` 返回创建的任务）；列表存在「签发中」证书时每 3 秒自动轮询刷新，签发结束后自动停止。
+- 域名列表：开启「自动签发」且创建了证书任务时自动打开任务中心并聚焦第一个任务（`POST /api/dns/zones/:id` 响应新增 `issue_task_ids`）；存在「签发中」证书的域名同样自动轮询刷新。
+- DNS 账号：保存（新增或轮换凭据）后响应新增 `sync_task` 字段（首次同步任务），立即打开任务中心展示同步日志；「同步」按钮同样聚焦对应任务。
+- 计划任务：「执行」调用的 `POST /api/cron/:id/run` 现在返回任务 JSON。
+- Docker 拉取镜像、软件商店卸载：创建任务后直接打开任务中心。
+
+站点详情「SSL」页签新增「申请证书」按钮：跳转到 `#/ssl/certificates?issue=<站点域名>`，证书中心自动按托管域名（`www.example.com` 归到 `example.com`）预填申请表单中的 DNS 账号与域名，签发后默认部署到匹配站点。

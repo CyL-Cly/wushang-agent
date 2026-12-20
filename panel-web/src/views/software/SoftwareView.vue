@@ -206,9 +206,10 @@ async function storeAct(app: AppStoreItem, action: string) {
 
 async function storeUninstall(app: AppStoreItem) {
   try {
-    await softwareStoreApi.uninstall(app.id)
+    const r = await softwareStoreApi.uninstall(app.id)
     message.success(`已创建卸载 ${app.name} 的任务`)
     await loadStore(false)
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('卸载失败：' + errorMessage(e))
   }
@@ -377,7 +378,7 @@ async function act(id: string, action: string) {
 async function uninstall(id: string) {
   try {
     await softwareApi.uninstall({ id })
-    message.success('卸载任务已创建')
+    message.success('已卸载')
     await load()
   } catch (e) {
     message.error('卸载失败：' + errorMessage(e))

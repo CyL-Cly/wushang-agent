@@ -23,7 +23,8 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX } from 'lucide-vue-next'
+import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
 import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type DnsZone, type Site, type SiteSelftestResult } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
@@ -32,6 +33,7 @@ import CodeEditor from '../../components/CodeEditor.vue'
 
 const message = useMessage()
 const theme = useThemeStore()
+const router = useRouter()
 
 const web = ref<Record<string, any> | null>(null)
 const sites = useAsync(() => siteApi.list())
@@ -387,6 +389,17 @@ async function turnOffSsl() {
   } catch (e) {
     message.error('操作失败：' + errorMessage(e))
   }
+}
+
+// 跳到证书中心并预填本站点域名（匹配到对应的托管域名与 DNS 账号）。
+function goIssueCert() {
+  const host = (detail.site?.domains?.[0] || '').replace(/:\d+$/, '')
+  if (!host) {
+    message.warning('站点还没有配置域名')
+    return
+  }
+  detail.show = false
+  void router.push({ path: '/ssl/certificates', query: { issue: host } })
 }
 
 async function act(row: Site, action: string) {
@@ -776,7 +789,7 @@ onMounted(async () => {
 
           <n-tab-pane name="ssl" tab="SSL">
             <n-alert v-if="detail.ssl && !detail.ssl.ssl" type="info" :show-icon="true" style="margin-bottom: 10px">
-              当前站点未启用 HTTPS。可在证书中心签发证书后部署到本站点。
+              当前站点未启用 HTTPS。可点击「申请证书」前往证书中心签发（自动匹配托管域名与 DNS 账号，签发后自动部署），或从已有证书部署到本站点。
             </n-alert>
             <div v-if="detail.ssl?.cert && detail.ssl.cert.subject" class="cert-box">
               <div>主题：{{ detail.ssl.cert.subject }}</div>
@@ -795,6 +808,10 @@ onMounted(async () => {
             </n-form>
             <n-space>
               <n-button type="primary" :disabled="!detail.deployCertId" @click="deployCert">部署证书</n-button>
+              <n-button secondary @click="goIssueCert">
+                <template #icon><ShieldCheck :size="15" /></template>
+                申请证书
+              </n-button>
               <n-popconfirm @positive-click="turnOffSsl">
                 <template #trigger><n-button secondary :disabled="!detail.ssl?.ssl">关闭 HTTPS</n-button></template>
                 关闭后站点将只监听 HTTP，确认继续？

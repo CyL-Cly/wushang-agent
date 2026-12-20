@@ -135,8 +135,8 @@ export interface HealthCheck extends Row {
 export const dnsApi = {
   providers: () => get<DnsProvider[]>('/api/dns/providers'),
   accounts: () => get<DnsAccount[]>('/api/dns/accounts'),
-  addAccount: (body: Row) => post<DnsAccount>('/api/dns/accounts', body),
-  updateAccount: (id: number | string, body: Row) => post<DnsAccount>(`/api/dns/accounts/${id}`, body),
+  addAccount: (body: Row) => post<DnsAccount & { sync_task?: Row }>('/api/dns/accounts', body),
+  updateAccount: (id: number | string, body: Row) => post<DnsAccount & { sync_task?: Row }>(`/api/dns/accounts/${id}`, body),
   testAccount: (body: Row) =>
     post<{ ok: boolean; can_list: boolean; count: number; domains?: string[]; message?: string }>(
       '/api/dns/accounts/test',
@@ -147,7 +147,7 @@ export const dnsApi = {
     del<Row>(`/api/dns/accounts/${id}`, {}, force ? { force: 1 } : undefined),
   zones: (accountId?: number | string) => get<DnsZone[]>('/api/dns/zones', { account_id: accountId }),
   updateZone: (id: number | string, body: Row) =>
-    post<{ ok: boolean; issue_tasks?: number }>(`/api/dns/zones/${id}`, body),
+    post<{ ok: boolean; issue_tasks?: number; issue_task_ids?: string[] }>(`/api/dns/zones/${id}`, body),
 
   records: (zoneId: number | string, query: Row = {}) =>
     get<{ zone: Row; records: DnsRecord[] }>('/api/dns/records', { zone_id: zoneId, ...query }),
@@ -227,7 +227,7 @@ export interface Certificate extends Row {
 export const certApi = {
   list: (query: Row = {}) => get<Certificate[]>('/api/certificates', query),
   issue: (body: Row) => post<{ tasks: Row[] }>('/api/certificates/issue', body),
-  renew: (body: Row) => post<Row>('/api/certificates/renew', body),
+  renew: (body: Row) => post<Row | Row[]>('/api/certificates/renew', body),
   upload: (body: Row) => post<{ cert: Certificate; matched?: number; deployed?: number; skipped_locked?: number; error?: string }>('/api/certificates/upload', body),
   update: (id: number | string, body: Row) => post<Certificate>(`/api/certificates/${id}`, body),
   deploy: (id: number | string, body: Row = {}) =>

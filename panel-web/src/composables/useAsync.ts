@@ -25,5 +25,20 @@ export function useAsync<T>(loader: () => Promise<T>) {
     }
   }
 
-  return { data, loading, error, loaded, run }
+  // Silent refresh for background polling: keeps the table from flashing its
+  // loading overlay every few seconds.
+  async function poll(): Promise<T | null> {
+    try {
+      const result = await loader()
+      data.value = result
+      error.value = ''
+      loaded.value = true
+      return result
+    } catch (e) {
+      error.value = errorMessage(e)
+      return null
+    }
+  }
+
+  return { data, loading, error, loaded, run, poll }
 }

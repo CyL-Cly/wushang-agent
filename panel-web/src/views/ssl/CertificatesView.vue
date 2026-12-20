@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -24,9 +25,13 @@ import { RefreshCw, Plus, Upload, RotateCw, ServerCog, History, Trash2, Download
 import { certApi, dnsApi, type Certificate, type DnsAccount, type DnsZone } from '../../api/modules'
 import { apiUrl, errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
+import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
 const dialog = useDialog()
+const tasks = useTaskStore()
+const route = useRoute()
+const router = useRouter()
 
 const accounts = ref<DnsAccount[]>([])
 const zones = ref<DnsZone[]>([])
@@ -96,11 +101,17 @@ async function submitIssue() {
       apply_sites: issuer.applySites,
     })
     const skipped = r.tasks.filter((t: any) => t.skipped)
-    const created = r.tasks.length - skipped.length
+    const createdTasks = r.tasks.filter((t: any) => !t.skipped)
+    const created = createdTasks.length
     issuer.result = `已创建 ${created} 个签发任务` + (skipped.length ? `，${skipped.length} 个域名跳过：${skipped.map((s: any) => s.domain).join('、')}` : '')
-    if (created) message.success('签发任务已创建，可在后台任务中查看进度')
-    issuer.show = created === 0
-    await certs.run()
+    if (created) {
+      message.success(`已创建 ${created} 个签发任务`)
+      issuer.show = false
+      await certs.run()
+      tasks.openTaskCenter(createdTasks[0])
+    } else {
+      issuer.show = true
+    }
   } catch (e) {
     message.error('申请失败：' + errorMessage(e))
   } finally {
@@ -194,9 +205,12 @@ async function batchDeploy() {
 async function batchRenew() {
   if (!checked.value.length) return
   try {
-    await certApi.renew({ ids: checked.value, key_type: 'ec-256' })
-    message.success('已为选中证书创建续期任务')
+    const r = await certApi.renew({ ids: checked.value, key_type: 'ec-256' })
+    const created = Array.isArray(r) ? r : [r]
+    message.success(`已为 ${created.length} 张证书创建续期任务`)
     checked.value = []
+    await certs.run()
+    tasks.openTaskCenter(created[0])
   } catch (e) {
     message.error('续期失败：' + errorMessage(e))
   }
@@ -343,9 +357,52 @@ async function loadMeta() {
   }
 }
 
+// 有证书处于签发中时自动刷新列表，全部签发结束后自动停止轮询。
+const hasIssuing = computed(() => (certs.data.value || []).some((c) => c.status === 'issuing'))
+let issuingTimer: number | null = null
+function stopIssuingPoll() {
+  if (issuingTimer !== null) {
+    window.clearInterval(issuingTimer)
+    issuingTimer = null
+  }
+}
+watch(hasIssuing, (on) => {
+  stopIssuingPoll()
+  if (!on) return
+  issuingTimer = window.setInterval(() => {
+    if (!document.hidden) void certs.poll()
+  }, 3000)
+})
+onBeforeUnmount(stopIssuingPoll)
+
+// 从站点 SSL 页签跳转过来时，按域名匹配托管域名（子域名归到主域名）并预填申请表单。
+function openIssueFromSite(host: string) {
+  const name = host.replace(/:\d+$/, '').toLowerCase()
+  if (!accounts.value.length) {
+    message.info('还没有 DNS 账号，请先到「域名 → DNS 账号」添加账号')
+    return
+  }
+  const zone = zones.value
+    .filter((z) => !z.lost && z.authoritative)
+    .find((z) => name === z.domain || name.endsWith('.' + z.domain))
+  if (!zone) {
+    message.info(`未找到 ${name} 对应的托管域名，请手动选择域名，或先到「域名列表」同步`)
+    return
+  }
+  openIssue()
+  issuer.accountId = zone.account_id
+  issuer.domains = [zone.domain]
+}
+
 onMounted(async () => {
   await loadMeta()
   await certs.run()
+  const issue = typeof route.query.issue === 'string' ? route.query.issue.trim() : ''
+  if (issue) {
+    openIssueFromSite(issue)
+    // 清掉查询参数，之后刷新页面不会再次弹出申请窗口。
+    void router.replace({ path: route.path, query: {} })
+  }
 })
 </script>
 

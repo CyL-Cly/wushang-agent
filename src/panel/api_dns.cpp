@@ -174,8 +174,10 @@ Response dnsAccountAdd(Request &req) {
   storeCred(std::to_string(id), clean);
   auditLog("dns.account.add", "dns_account:" + std::to_string(id), "ok", name, &req);
   // First sync right after the account is stored.
-  startSyncTask(std::to_string(id), req.user);
-  return Response::ok(accountJson(loadAccount(std::to_string(id))));
+  auto syncTask = startSyncTask(std::to_string(id), req.user);
+  Json out = accountJson(loadAccount(std::to_string(id)));
+  if (syncTask) out["sync_task"] = taskToJson(*syncTask);
+  return Response::ok(out);
 }
 
 Response dnsAccountUpdate(Request &req) {
@@ -207,8 +209,10 @@ Response dnsAccountUpdate(Request &req) {
   storeCred(id, merged);
   auditLog("dns.account.update", "dns_account:" + id, "ok", "轮换凭据", &req);
   // Rotated credentials may reach different zones: re-sync in the background.
-  startSyncTask(id, req.user);
-  return Response::ok(accountJson(loadAccount(id)));
+  auto syncTask = startSyncTask(id, req.user);
+  Json out = accountJson(loadAccount(id));
+  if (syncTask) out["sync_task"] = taskToJson(*syncTask);
+  return Response::ok(out);
 }
 
 Response dnsAccountSync(Request &req) {
@@ -357,6 +361,7 @@ Response dnsZoneUpdate(Request &req) {
   check(!rows.empty(), "域名不存在", 404);
   auto body = req.json();
   int issueTasks = 0;
+  std::vector<std::string> issueTaskIds;
   if (body.contains("auto_issue")) {
     bool enabled = body.at("auto_issue").asBool();
     db().insert("UPDATE dns_zones SET auto_issue=? WHERE id=?", {enabled ? "1" : "0", id});
@@ -365,7 +370,7 @@ Response dnsZoneUpdate(Request &req) {
     // this call nothing would ever happen for a freshly enabled domain.
     if (enabled && rows[0].getInt("lost") == 0 && rows[0].getInt("authoritative") == 1) {
       std::string accountId = rows[0].get("account_id");
-      if (!accountId.empty()) issueTasks = ssl::planAutoIssue(accountId, req.user);
+      if (!accountId.empty()) issueTasks = ssl::planAutoIssue(accountId, req.user, &issueTaskIds);
     }
     std::string detail = std::string("自动签发 ") + (enabled ? "开启" : "关闭");
     if (issueTasks > 0) detail += "，创建 " + std::to_string(issueTasks) + " 个证书任务";
@@ -374,6 +379,9 @@ Response dnsZoneUpdate(Request &req) {
   Json o = Json::object();
   o["ok"] = true;
   o["issue_tasks"] = issueTasks;
+  Json ids = Json::array();
+  for (const auto &tid : issueTaskIds) ids.push(tid);
+  o["issue_task_ids"] = ids;
   return Response::ok(o);
 }
 

@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NCard, NDataTable, NInput, NSelect, NSpace, NSwitch, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { RefreshCw, ListTree } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { dnsApi, type DnsAccount, type DnsZone } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
+import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
 const router = useRouter()
+const taskStore = useTaskStore()
 
 const accounts = ref<DnsAccount[]>([])
 const accountId = ref<number | null>(null)
@@ -44,6 +46,7 @@ async function toggleAutoIssue(row: DnsZone, value: boolean) {
       message.success('已关闭自动签发')
     } else if (tasks > 0) {
       message.success(`已开启自动签发，已创建 ${tasks} 个证书任务`)
+      taskStore.openTaskCenter(res.issue_task_ids?.[0])
       // Certificate rows switch to "issuing" as soon as the tasks start.
       window.setTimeout(() => zones.run(), 1200)
     } else {
@@ -119,6 +122,24 @@ const columns = computed<DataTableColumns<DnsZone>>(() => [
       }),
   },
 ])
+
+// 有域名处于证书签发中时自动刷新列表，签发结束后自动停止轮询。
+const hasIssuing = computed(() => (zones.data.value || []).some((z) => z.cert_status === 'issuing'))
+let issuingTimer: number | null = null
+function stopIssuingPoll() {
+  if (issuingTimer !== null) {
+    window.clearInterval(issuingTimer)
+    issuingTimer = null
+  }
+}
+watch(hasIssuing, (on) => {
+  stopIssuingPoll()
+  if (!on) return
+  issuingTimer = window.setInterval(() => {
+    if (!document.hidden) void zones.poll()
+  }, 3000)
+})
+onBeforeUnmount(stopIssuingPoll)
 
 onMounted(async () => {
   await loadAccounts()
