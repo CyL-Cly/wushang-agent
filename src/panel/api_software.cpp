@@ -267,6 +267,16 @@ Response softwareAction(Request &req) {
   else if (id == "redis") unit = "redis-server";
   else if (id == "docker") unit = "docker";
   else fail("未知服务");
+  if (id == "docker" && (action == "start" || action == "restart")) {
+    // docker.service 通过 socket 激活启动（-H fd:// 依赖 docker.socket 提供监听 fd）。
+    // 卸载/重装或 daemon-reload 后 docker.socket 可能停留在"单元配置已变化、无监听 fd"
+    // 的失效状态，此时直接 systemctl start docker 会报 no sockets found via socket
+    // activation。启动前清理失败计数并重建 socket 监听。
+    util::execArgs({"systemctl", "reset-failed", "docker.socket", "docker.service"}, 15);
+    if (action == "restart" || !systemdActive("docker")) {
+      util::execArgs({"systemctl", "restart", "docker.socket"}, 20);
+    }
+  }
   auto r = util::execArgs({"systemctl", action, unit}, 30);
   Json j = Json::object();
   j["output"] = r.out;
@@ -289,8 +299,11 @@ Response softwareUninstall(Request &req) {
     util::execArgs({"systemctl", "disable", "--now", "redis-server"}, 20);
     util::exec("export DEBIAN_FRONTEND=noninteractive; apt-get remove -y -qq redis-server", 120);
   } else if (id == "docker") {
-    util::execArgs({"systemctl", "disable", "--now", "docker"}, 20);
+    // 必须一并停用 docker.socket/containerd：只停 docker.service 时 socket 单元仍然
+    // 激活，apt 删除单元文件后它会变成无监听 fd 的失效状态，重装后启动 docker 失败。
+    util::execArgs({"systemctl", "disable", "--now", "docker.socket", "docker.service", "containerd"}, 30);
     util::exec("export DEBIAN_FRONTEND=noninteractive; apt-get remove -y -qq docker.io", 180);
+    util::execArgs({"systemctl", "reset-failed", "docker.socket", "docker.service"}, 20);
   } else if (id == "nodejs") {
     std::string version = validateVersion(body.at("version").str());
     util::execArgs({"rm", "-rf", "/www/server/nodejs/v" + version}, 30);
