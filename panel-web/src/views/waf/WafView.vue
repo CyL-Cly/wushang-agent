@@ -146,7 +146,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">WAF</h1>
-        <div class="ws-muted head-sub">基于 OpenResty Lua 的请求防护：规则开关（含 SafeLine 通用规则集与站点拦截链）、CC 限速、IP 黑白名单与拦截日志。</div>
+        <div class="ws-muted head-sub">基于 <router-link class="ws-link" to="/sites/webserver?server=openresty">OpenResty</router-link> Lua 的<router-link class="ws-link" to="/sites">站点</router-link>防护：规则开关（含 SafeLine 通用规则集与站点拦截链）、CC 限速、IP 黑白名单与拦截日志。</div>
       </div>
       <n-space>
         <n-button secondary @click="load">
@@ -158,7 +158,7 @@ onMounted(load)
     </div>
 
     <n-alert v-if="data && !data.openresty" type="warning" :show-icon="true" style="margin-bottom: 12px">
-      当前 Web 服务器不是 OpenResty，高级 WAF 未生效。请在「软件商店」安装并启用 OpenResty；普通 Nginx 仅提供原生访问控制与限流。
+      高级 WAF 需要 OpenResty。请先<router-link class="ws-link" to="/software?app=openresty">安装或启用 OpenResty</router-link>，再到<router-link class="ws-link" to="/sites">网站管理</router-link>开启站点防护。普通 Nginx 仅提供原生访问控制与限流。
     </n-alert>
 
     <n-card v-if="data" :bordered="true" title="全局设置" style="margin-bottom: 12px">

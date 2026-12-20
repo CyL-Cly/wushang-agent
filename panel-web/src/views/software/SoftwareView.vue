@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -40,6 +40,7 @@ import { useTaskStore } from '../../stores/tasks'
 const message = useMessage()
 const tasks = useTaskStore()
 const router = useRouter()
+const route = useRoute()
 type Row = Record<string, any>
 
 const PINNED_KEY = 'wushang.home.pinned'
@@ -199,12 +200,26 @@ const sourcesModal = reactive({
 })
 
 const SERVICES = [
-  { id: 'openresty', name: 'OpenResty', desc: '高性能 Web 服务器与 Lua 扩展', color: '#16a34a', route: '/sites/webserver' },
-  { id: 'nginx', name: 'Nginx', desc: '轻量稳定的反向代理与静态服务器', color: '#15803d', route: '/sites/webserver' },
+  { id: 'openresty', name: 'OpenResty', desc: '高性能 Web 服务器与 Lua 扩展', color: '#16a34a', route: '/sites/webserver?server=openresty' },
+  { id: 'nginx', name: 'Nginx', desc: '轻量稳定的反向代理与静态服务器', color: '#15803d', route: '/sites/webserver?server=nginx' },
   { id: 'redis', name: 'Redis', desc: '内存数据结构与高速缓存服务', color: '#dc2626', route: '' },
   { id: 'docker', name: 'Docker', desc: '容器运行时与 Compose 编排', color: '#2563eb', route: '/docker' },
   { id: 'nodejs', name: 'Node.js', desc: 'JavaScript 服务端运行环境', color: '#65a30d', route: '' },
 ]
+
+// 从其他页面进入时只定位软件，仍由用户确认安装。
+watch(() => route.query, ({ app, tab }) => {
+  const runtime = SERVICES.find((s) => s.id === app)
+  const tool = app === 'ufw' || app === 'fail2ban' ? app : ''
+  swTab.value = runtime ? 'runtime' : tool || tab === 'tools' ? 'tools' : 'all'
+  storeSearch.value = runtime?.id || tool
+}, { immediate: true })
+
+watch(() => tasks.newSuccesses, (completed) => {
+  const changes = completed.filter((t) => ['install', 'uninstall', 'compile'].includes(t.kind || ''))
+  if (changes.some((t) => !String(t.lock_key).startsWith('store:'))) void load()
+  if (changes.some((t) => !String(t.lock_key).startsWith('software:'))) void loadStore()
+})
 
 const filteredServices = computed(() => {
   const q = storeSearch.value.trim().toLowerCase()
@@ -555,7 +570,9 @@ const toolColumns = computed<DataTableColumns<Row>>(() => [
     width: 110,
     render: (row) =>
       row.installed
-        ? h('span', { class: 'ws-muted' }, '-')
+        ? row.id === 'ufw' || row.id === 'fail2ban'
+          ? h(RouterLink, { class: 'ws-link', to: '/security?tab=' + (row.id === 'ufw' ? 'firewall' : 'fail2ban') }, () => '管理')
+          : h('span', { class: 'ws-muted' }, '-')
         : h(NButton, { size: 'tiny', secondary: true, onClick: () => installTool(row.id) }, { icon: () => h(Download, { size: 13 }), default: () => '安装' }),
   },
 ])
@@ -613,7 +630,7 @@ onMounted(refreshAll)
       <div>
         <h1 class="ws-page-title">软件商店</h1>
         <div class="ws-muted head-sub">
-          受控软件目录与远程应用商店源：安装与卸载均以任务形式执行，发起安装后会自动打开任务中心并实时显示日志。
+          安装后会自动打开任务中心。可在<router-link class="ws-link" to="/tasks">后台任务</router-link>查看进度和日志，或到<router-link class="ws-link" to="/services">系统服务</router-link>管理自启。
         </div>
       </div>
       <n-space :size="8">
@@ -761,7 +778,7 @@ onMounted(refreshAll)
       <n-empty v-else :description="storeLoading ? '正在加载应用商店...' : '暂无匹配的应用，请点击「同步商店」或检查商店源配置'" />
     </n-card>
 
-    <n-alert v-show="showRuntimeSection" type="info" :show-icon="true" style="margin-bottom: 12px">
+    <n-alert v-show="showRuntimeSection && filteredServices.some(s => s.id === 'nginx' || s.id === 'openresty')" type="info" :show-icon="true" style="margin-bottom: 12px">
       当前 Web 服务器：{{
         webserver === 'auto'
           ? effectiveWebServerLabel

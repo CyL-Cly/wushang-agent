@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NAlert, NButton, NIcon, NRadioButton, NRadioGroup, NSelect, NTag, useMessage } from 'naive-ui'
 import {
@@ -63,6 +63,7 @@ const summary = reactive({
   cronTotal: 0,
   cronLoaded: false,
   dockerInstalled: false,
+  dockerStopped: false,
   dockerRunning: 0,
   dockerTotal: 0,
   dockerLoaded: false,
@@ -80,11 +81,11 @@ let timer: number | null = null
 let busy = false
 
 const CORE_SW = [
-  { id: 'openresty', name: 'OpenResty', color: '#16a34a', route: '/sites/webserver' },
-  { id: 'nginx', name: 'Nginx', color: '#15803d', route: '/sites/webserver' },
-  { id: 'redis', name: 'Redis', color: '#dc2626', route: '/software' },
+  { id: 'openresty', name: 'OpenResty', color: '#16a34a', route: '/sites/webserver?server=openresty' },
+  { id: 'nginx', name: 'Nginx', color: '#15803d', route: '/sites/webserver?server=nginx' },
+  { id: 'redis', name: 'Redis', color: '#dc2626', route: '/software?app=redis' },
   { id: 'docker', name: 'Docker', color: '#2563eb', route: '/docker' },
-  { id: 'nodejs', name: 'Node.js', color: '#65a30d', route: '/software' },
+  { id: 'nodejs', name: 'Node.js', color: '#65a30d', route: '/software?app=nodejs' },
 ]
 
 function readRefreshInterval(): number {
@@ -169,6 +170,8 @@ async function refresh(manual = false) {
   }
 }
 
+watch(() => tasks.newSuccesses, () => void refreshSummaries())
+
 async function refreshSummaries() {
   const [swRes, certRes, cronRes, dockerRes, secRes] = await Promise.allSettled([
     softwareApi.list(),
@@ -198,12 +201,14 @@ async function refreshSummaries() {
   if (dockerRes.status === 'fulfilled' && dockerRes.value) {
     summary.dockerLoaded = true
     summary.dockerInstalled = !!dockerRes.value.installed
-    summary.dockerRunning = Number(dockerRes.value.running ?? dockerRes.value.containers_running ?? 0)
-    summary.dockerTotal = Number(dockerRes.value.total ?? dockerRes.value.containers_total ?? dockerRes.value.containers ?? 0)
+    const { info, running, total, containers_running, containers_total, containers } = dockerRes.value
+    summary.dockerStopped = running === false
+    summary.dockerRunning = Number(info?.running ?? containers_running ?? (typeof running === 'number' ? running : 0))
+    summary.dockerTotal = Number(info?.containers ?? total ?? containers_total ?? containers ?? 0)
   }
   if (secRes.status === 'fulfilled' && secRes.value) {
     summary.fwLoaded = true
-    summary.fwEnabled = !!(secRes.value.firewall_enabled ?? secRes.value.firewall?.active ?? secRes.value.ufw?.active)
+    summary.fwEnabled = !!(secRes.value.firewall_active ?? secRes.value.firewall_enabled ?? secRes.value.firewall?.active ?? secRes.value.ufw?.active)
     summary.secRiskHigh = Number(secRes.value.high || 0)
   }
 }
@@ -473,14 +478,15 @@ const quickActions = [
         </div>
       </button>
 
-      <button class="ws-card ov-card" @click="router.push('/docker')">
+      <router-link class="ws-card ov-card" :to="summary.dockerLoaded && !summary.dockerInstalled ? '/software?app=docker' : '/docker'">
         <div class="ov-icon" style="color: #2563eb; background: rgba(37, 99, 235, 0.12)"><n-icon :component="Boxes" :size="18" /></div>
         <div class="ov-body">
           <div class="ov-label ws-muted">Docker 容器</div>
-          <div class="ov-val ws-num">{{ summary.dockerLoaded && summary.dockerInstalled ? `${summary.dockerRunning}/${summary.dockerTotal}` : '-' }}</div>
-          <div class="ov-sub ws-muted">{{ summary.dockerLoaded ? (summary.dockerInstalled ? '运行中 / 总数' : '尚未安装') : '点击查看' }}</div>
+          <div class="ov-val ws-num">{{ summary.dockerInstalled && !summary.dockerStopped ? `${summary.dockerRunning}/${summary.dockerTotal}` : '-' }}</div>
+          <div v-if="summary.dockerLoaded && !summary.dockerInstalled" class="ov-sub ws-link">未安装 · 去安装</div>
+          <div v-else class="ov-sub ws-muted">{{ !summary.dockerLoaded ? '点击查看' : summary.dockerStopped ? '服务未运行' : '运行中 / 总数' }}</div>
         </div>
-      </button>
+      </router-link>
 
       <button class="ws-card ov-card" @click="router.push('/cron')">
         <div class="ov-icon" style="color: #7c3aed; background: rgba(124, 58, 237, 0.12)"><n-icon :component="CalendarClock" :size="18" /></div>
@@ -652,16 +658,17 @@ const quickActions = [
           </div>
           <div v-if="homeSoftware.length" class="sw-grid">
             <div v-for="item in homeSoftware" :key="item.id" class="sw-tile">
-              <div class="sw-tile-top" @click="router.push(item.route)">
+              <router-link class="sw-tile-top" :to="item.info.installed ? item.route : { path: '/software', query: { app: item.id } }">
                 <div class="sw-badge" :style="{ background: item.color }">{{ item.name.slice(0, 1) }}</div>
                 <div class="sw-info">
                   <div class="sw-name">
                     <span>{{ item.name }}</span>
                     <span v-if="item.info && 'running' in item.info" class="ws-status-dot" :class="item.info?.running ? 'ok' : 'off'" />
                   </div>
-                  <div class="ws-muted sw-ver ws-mono">{{ item.info?.installed ? (item.info.version || '已安装') : '未安装' }}</div>
+                  <div v-if="item.info.installed" class="ws-muted sw-ver ws-mono">{{ item.info.version || '已安装' }}</div>
+                  <div v-else class="ws-link sw-ver">去安装</div>
                 </div>
-              </div>
+              </router-link>
               <div v-if="item.info?.installed && item.id !== 'nodejs'" class="sw-acts">
                 <n-button
                   v-if="!item.info.running"

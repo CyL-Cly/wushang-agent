@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -169,7 +170,10 @@ const columns = computed<DataTableColumns<DdnsRule>>(() => [
     title: '记录',
     key: 'name',
     minWidth: 180,
-    render: (row) => h('div', null, [h('div', { class: 'rule-name' }, row.name), h('div', { class: 'ws-muted rule-sub' }, row.domain)]),
+    render: (row) => h('div', null, [
+      h('div', { class: 'rule-name' }, row.name),
+      h(RouterLink, { class: 'ws-link rule-sub', to: { path: '/domains/records', query: { zone: row.zone_id } } }, () => row.domain),
+    ]),
   },
   { title: '类型', key: 'type', width: 80, render: (row) => h(NTag, { size: 'small', bordered: false }, { default: () => row.type }) },
   {
@@ -234,7 +238,7 @@ onMounted(async () => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">DDNS 动态解析</h1>
-        <div class="ws-muted head-sub">检测公网或网卡地址，IP 变化时自动更新 A/AAAA 记录并验证解析结果。</div>
+        <div class="ws-muted head-sub">检测公网或网卡地址，IP 变化时自动更新 <router-link class="ws-link" to="/domains/records">A/AAAA 记录</router-link>并验证解析结果。</div>
       </div>
       <n-space>
         <n-button secondary @click="rules.run()">
@@ -248,6 +252,9 @@ onMounted(async () => {
       </n-space>
     </div>
 
+    <n-alert v-if="!zoneOptions.length && rules.data.value" type="info" style="margin-bottom: 12px">
+      暂无可用域名。请在 <router-link class="ws-link" to="/domains/accounts">DNS 账号</router-link>中添加账号或同步域名。
+    </n-alert>
     <n-alert v-if="note" type="warning" :show-icon="true" style="margin-bottom: 12px">{{ note }}</n-alert>
     <n-alert v-if="rules.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ rules.error.value }}</n-alert>
 

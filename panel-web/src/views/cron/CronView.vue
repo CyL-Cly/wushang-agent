@@ -182,7 +182,7 @@ onMounted(() => jobs.run())
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">计划任务</h1>
-        <div class="ws-muted head-sub">任务保存后写入系统 cron（root 执行），输出追加到面板日志目录；「执行」会立即在后台运行一次。</div>
+        <div class="ws-muted head-sub">任务保存后写入系统 cron（root 执行），输出追加到面板日志目录。点击「执行」会立即运行一次，可在<router-link class="ws-link" to="/tasks">后台任务</router-link>查看进度。</div>
       </div>
       <n-space>
         <n-button secondary @click="jobs.run()">

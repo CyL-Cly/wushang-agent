@@ -212,7 +212,7 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">终端</h1>
-        <div class="ws-muted term-sub">本机 Shell 终端，仅管理员可用；点击右侧「快捷命令」可一键发送常用运维命令</div>
+        <div class="ws-muted term-sub">仅管理员可使用本机 Shell。可用「快捷命令」发送常用命令，或打开<router-link class="ws-link" to="/files" target="_blank" rel="noopener">文件管理</router-link>。</div>
       </div>
     </div>
 

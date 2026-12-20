@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { NAlert, NButton, NCard, NDataTable, NSelect, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { RefreshCw } from 'lucide-vue-next'
 import { dnsApi, type FailoverRule, type HealthCheck } from '../../api/modules'
@@ -7,6 +8,7 @@ import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 
 const message = useMessage()
+const route = useRoute()
 const rules = ref<FailoverRule[]>([])
 const ruleId = ref<number | null>(null)
 const checks = useAsync(() => dnsApi.health(ruleId.value || undefined, 200))
@@ -39,6 +41,8 @@ const columns = computed<DataTableColumns<HealthCheck>>(() => [
 onMounted(async () => {
   try {
     rules.value = (await dnsApi.failover()).rules
+    const id = Number(route.query.rule)
+    if (rules.value.some((r) => r.id === id)) ruleId.value = id
   } catch (e) {
     message.error('获取策略失败：' + errorMessage(e))
   }
@@ -51,7 +55,7 @@ onMounted(async () => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">解析监控</h1>
-        <div class="ws-muted head-sub">故障切换策略的最近健康检查结果；每条策略保留最近 1000 条记录。</div>
+        <div class="ws-muted head-sub"><router-link class="ws-link" to="/domains/failover">故障切换策略</router-link>的最近健康检查结果；每条策略保留最近 1000 条记录。</div>
       </div>
       <n-space>
         <n-select v-model:value="ruleId" :options="ruleOptions" style="width: 240px" @update:value="checks.run()" />
@@ -63,7 +67,7 @@ onMounted(async () => {
     </div>
 
     <n-alert v-if="!rules.length" type="info" :show-icon="true" style="margin-bottom: 12px">
-      还没有故障切换策略，可在「故障切换」页面创建。
+      还没有故障切换策略。<router-link class="ws-link" to="/domains/failover">去创建策略</router-link>
     </n-alert>
 
     <n-card :bordered="true" content-style="padding: 0">

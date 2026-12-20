@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -234,7 +235,10 @@ const columns = computed<DataTableColumns<FailoverRule>>(() => [
     title: '记录',
     key: 'name',
     minWidth: 170,
-    render: (row) => h('div', null, [h('div', { class: 'rule-name' }, row.name), h('div', { class: 'ws-muted rule-sub' }, row.domain)]),
+    render: (row) => h('div', null, [
+      h('div', { class: 'rule-name' }, row.name),
+      h(RouterLink, { class: 'ws-link rule-sub', to: { path: '/domains/records', query: { zone: row.zone_id } } }, () => row.domain),
+    ]),
   },
   {
     title: '主 / 备用 IP',
@@ -265,7 +269,10 @@ const columns = computed<DataTableColumns<FailoverRule>>(() => [
     minWidth: 190,
     render: (row) =>
       h('div', null, [
-        h('div', null, row.last_check ? formatTime(row.last_check) : '未检查'),
+        h(RouterLink, {
+          class: 'ws-link', title: '查看此策略的解析监控',
+          to: { path: '/domains/health', query: { rule: row.id } },
+        }, () => row.last_check ? formatTime(row.last_check) : '未检查'),
         row.last_error ? h('div', { class: 'ws-muted rule-sub' }, row.last_error) : null,
       ]),
   },
@@ -321,7 +328,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">故障切换</h1>
         <div class="ws-muted head-sub">
-          直接探测目标服务器（固定 Host 与 TLS SNI，不受当前 DNS 解析影响）；主服务器连续失败达阈值后自动切换到备用 IP，恢复后按配置回切。
+          直接探测目标服务器（固定 Host 与 TLS SNI，不受当前 DNS 解析影响）；主服务器连续失败达阈值后自动切换到备用 IP，恢复后按配置回切。<router-link class="ws-link" to="/domains/health">查看解析监控</router-link>
         </div>
       </div>
       <n-space>
@@ -336,6 +343,9 @@ onMounted(async () => {
       </n-space>
     </div>
 
+    <n-alert v-if="!zoneOptions.length && rules.data.value" type="info" style="margin-bottom: 12px">
+      暂无可用域名。请在 <router-link class="ws-link" to="/domains/accounts">DNS 账号</router-link>中添加账号或同步域名。
+    </n-alert>
     <n-alert v-if="note" type="warning" :show-icon="true" style="margin-bottom: 12px">{{ note }}</n-alert>
     <n-alert v-if="rules.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ rules.error.value }}</n-alert>
 

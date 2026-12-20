@@ -4,9 +4,30 @@ import { NButton, NIcon, NProgress, NSpin, NTag, useMessage } from 'naive-ui'
 import { ChevronDown, ChevronRight, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
 import { errorMessage, formatTime } from '../api/client'
-import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType } from '../stores/tasks'
+import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType, useTaskStore } from '../stores/tasks'
 
-const props = defineProps<{ task: TaskItem; defaultOpen?: boolean }>()
+const props = defineProps<{ task: TaskItem; defaultOpen?: boolean; focusSeq?: number }>()
+const tasks = useTaskStore()
+const card = ref<HTMLElement | null>(null)
+const destination = computed(() => {
+  const { kind, lock_key } = props.task
+  switch (kind) {
+    case 'install':
+    case 'uninstall': {
+      if (lock_key === 'software:docker' && succeeded.value) return { to: '/docker', label: '管理 Docker' }
+      const app = typeof lock_key === 'string' && lock_key.startsWith('software:') ? lock_key.slice(9) : ''
+      return { to: app === 'tool' ? '/software?tab=tools' : { path: '/software', query: { app: app || undefined } }, label: '软件商店' }
+    }
+    case 'compile': {
+      const server = lock_key === 'software:nginx' ? 'nginx' : lock_key === 'software:openresty' ? 'openresty' : undefined
+      return { to: { path: '/sites/webserver', query: { server } }, label: 'Web 服务器' }
+    }
+    case 'docker': return { to: '/docker', label: 'Docker' }
+    case 'cron': return { to: '/cron', label: '计划任务' }
+    case 'dns-sync': return { to: '/domains/zones', label: '域名列表' }
+    case 'ssl-issue': return { to: '/ssl/certificates', label: '证书列表' }
+  }
+})
 const emit = defineEmits<{ (e: 'changed'): void }>()
 const message = useMessage()
 
@@ -185,7 +206,15 @@ watch(
   },
 )
 
+function focusCard() {
+  if (!props.focusSeq) return
+  expanded.value = true
+  void nextTick(() => card.value?.scrollIntoView({ block: 'nearest' }))
+}
+watch(() => props.focusSeq, focusCard)
+
 onMounted(() => {
+  focusCard()
   if (expanded.value) {
     followLog.value = isTaskActive(props.task)
     void loadDetail()
@@ -199,7 +228,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="task-card" :class="{ active }">
+  <div ref="card" class="task-card" :class="{ active }">
     <div class="task-row" @click="toggle">
       <n-icon :component="expanded ? ChevronDown : ChevronRight" :size="16" class="ws-muted task-caret" />
       <div class="task-main">
@@ -210,6 +239,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="task-meta ws-muted">
           <span>#{{ task.id }}</span>
+          <router-link v-if="destination" class="ws-link" :to="destination.to" @click.stop="tasks.closeTaskCenter()">{{ destination.label }}</router-link>
           <span v-if="task.created">创建 {{ formatTime(task.created) }}</span>
           <span v-if="task.attempts">尝试 {{ task.attempts }}<template v-if="task.max_attempts">/{{ task.max_attempts }}</template></span>
         </div>

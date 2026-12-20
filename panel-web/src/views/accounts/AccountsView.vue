@@ -263,7 +263,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">账号管理</h1>
-        <div class="ws-muted head-sub">管理员与只读账号、在线会话与登录记录；只读权限由后端统一强制。</div>
+        <div class="ws-muted head-sub">管理面板账号、在线会话与登录记录。可在<router-link class="ws-link" to="/settings">设置</router-link>修改面板入口。</div>
       </div>
       <n-space>
         <n-button secondary @click="load">

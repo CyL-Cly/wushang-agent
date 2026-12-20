@@ -597,7 +597,7 @@ onBeforeUnmount(() => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">全部网站</h1>
-        <div class="ws-muted head-sub">站点配置由面板生成并写入 Nginx / OpenResty；修改后自动测试配置并重载。</div>
+        <div class="ws-muted head-sub">面板生成站点配置，自动测试并重载<router-link class="ws-link" to="/sites/webserver">Web 服务器</router-link>。可统一管理<router-link class="ws-link" to="/ssl/certificates">SSL 证书</router-link>和<router-link class="ws-link" to="/waf">WAF 规则</router-link>。</div>
       </div>
       <n-space>
         <n-button secondary @click="sites.run()">
@@ -616,12 +616,13 @@ onBeforeUnmount(() => {
     </div>
 
     <n-alert v-if="web && !web.installed" type="warning" :show-icon="true" style="margin-bottom: 12px">
-      尚未安装 Web 服务器。请先到「软件商店」安装 Nginx 或 OpenResty，再创建站点。
+      创建站点前需要安装 Web 服务器。<router-link class="ws-link" to="/software?app=nginx">去安装 Nginx</router-link> 或 <router-link class="ws-link" to="/software?app=openresty">去安装 OpenResty</router-link>
     </n-alert>
     <n-alert v-if="sites.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ sites.error.value }}</n-alert>
     <n-alert v-if="dnsWarnings.length" type="warning" title="站点已创建，以下 DNS 解析需要处理" closable
       style="margin-bottom: 12px" @close="dnsWarnings = []">
       <div v-for="(warning, index) in dnsWarnings" :key="index">{{ warning }}</div>
+      <router-link class="ws-link" to="/domains/records">检查 DNS 解析</router-link>
     </n-alert>
 
     <n-card :bordered="true" content-style="padding: 12px">
@@ -680,7 +681,7 @@ onBeforeUnmount(() => {
         <n-form-item label="同时创建 DNS 解析">
           <n-space align="center">
             <n-switch v-model:value="creator.createDns" aria-label="同时创建 DNS 解析" />
-            <span class="ws-muted">仅适用于已同步的托管域名，不覆盖已有记录</span>
+            <span class="ws-muted">仅适用于已同步的<router-link class="ws-link" to="/domains/zones" target="_blank" rel="noopener">托管域名</router-link>，不覆盖已有记录</span>
           </n-space>
         </n-form-item>
         <n-form-item v-if="creator.createDns" label="解析目标" :feedback="creator.dnsError"
@@ -781,7 +782,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <n-alert v-if="!selftest.zones.length && !selftest.error" type="warning" :show-icon="true" style="margin-top: 12px">
-        还没有已同步的托管域名。请先到「域名管理 → DNS 账号」添加 DNS 账号，等待域名同步后再实测。
+        还没有已同步的托管域名。请先<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>，等待域名同步后再实测。
       </n-alert>
       <template #footer>
         <n-space justify="end">
@@ -837,6 +838,7 @@ onBeforeUnmount(() => {
               </n-form-item>
               <n-form-item label="WAF 防护">
                 <n-switch v-model:value="detail.form.waf" />
+                <router-link class="ws-link" style="margin-left: 10px" to="/waf" target="_blank" rel="noopener">配置 WAF 规则</router-link>
               </n-form-item>
             </n-form>
             <n-button type="primary" @click="saveBasic">保存设置</n-button>

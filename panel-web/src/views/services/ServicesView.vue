@@ -114,7 +114,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">系统服务</h1>
-        <div class="ws-muted head-sub">面板管理范围内的 systemd 服务；操作直接影响本机服务状态，请谨慎操作。</div>
+        <div class="ws-muted head-sub">这里的操作直接影响本机 systemd 服务。可到<router-link class="ws-link" to="/software">软件商店</router-link>安装软件，或在<router-link class="ws-link" to="/monitor">监控</router-link>查看进程。</div>
       </div>
       <n-button secondary :loading="loading" @click="load">
         <template #icon><RefreshCw :size="15" /></template>

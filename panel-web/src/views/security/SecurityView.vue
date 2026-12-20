@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -26,7 +27,8 @@ import { errorMessage } from '../../api/client'
 const message = useMessage()
 type Row = Record<string, any>
 
-const tab = ref('scan')
+const initialTab = useRoute().query.tab
+const tab = ref<string>(initialTab === 'firewall' || initialTab === 'fail2ban' ? initialTab : 'scan')
 const scan = ref<{ time: number; items: Row[]; high: number; medium: number } | null>(null)
 const scanning = ref(false)
 const overview = ref<Row | null>(null)
@@ -242,11 +244,11 @@ onMounted(async () => {
 
     <n-card v-if="overview" :bordered="true" size="small" style="margin-bottom: 12px">
       <div class="ov-bar">
-        <span>防火墙：{{ overview.firewall_installed ? (overview.firewall_active ? '已开启' : '未开启') : '未安装' }}</span>
+        <span>防火墙：<router-link v-if="!overview.firewall_installed" class="ws-link" to="/software?app=ufw">去安装 UFW</router-link><template v-else>{{ overview.firewall_active ? '已开启' : '未开启' }}</template></span>
         <span>SSH 端口：{{ overview.ssh_port }}</span>
         <span>Root 登录：{{ overview.ssh_permit_root_login }}</span>
         <span>密码登录：{{ overview.ssh_password_auth }}</span>
-        <span>Fail2Ban：{{ overview.fail2ban_active ? '运行中' : '未运行' }}</span>
+        <span>Fail2Ban：<router-link v-if="fail2ban && !fail2ban.installed" class="ws-link" to="/software?app=fail2ban">去安装 Fail2Ban</router-link><template v-else>{{ overview.fail2ban_active ? '运行中' : '未运行' }}</template></span>
       </div>
     </n-card>
 
@@ -268,7 +270,7 @@ onMounted(async () => {
 
         <n-tab-pane name="firewall" tab="防火墙">
           <n-alert v-if="firewall && !firewall.installed" type="warning" :show-icon="true">
-            {{ firewall.hint || '未安装 ufw' }}
+            未安装 UFW。<router-link class="ws-link" to="/software?app=ufw">去安装 UFW</router-link>
           </n-alert>
           <template v-else-if="firewall">
             <div class="fw-head">
@@ -366,7 +368,7 @@ onMounted(async () => {
 
         <n-tab-pane name="fail2ban" tab="Fail2Ban">
           <n-alert v-if="fail2ban && !fail2ban.installed" type="warning" :show-icon="true">
-            未安装 Fail2Ban，可在「软件商店 → 系统工具」中安装。
+            未安装 Fail2Ban。<router-link class="ws-link" to="/software?app=fail2ban">去安装 Fail2Ban</router-link>
           </n-alert>
           <template v-else-if="fail2ban">
             <div class="fw-head">

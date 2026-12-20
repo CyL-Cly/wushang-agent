@@ -70,6 +70,26 @@ const router = useRouter()
 const route = useRoute()
 const message = useMessage()
 const dialog = useDialog()
+const content = ref<HTMLElement | null>(null)
+
+watch(() => route.path, () => content.value?.scrollTo(0, 0))
+
+watch(() => tasks.newSuccesses, (completed) => {
+  if (!completed.length) return
+  const first = completed[0]
+  const name = first.name || '任务 #' + first.id
+  const title = completed.length === 1 ? name : `${name} 等 ${completed.length} 个任务`
+  const toast = message.success(() => h('div', { class: 'task-toast' }, [
+    h('span', { title }, `任务成功 · ${title}`),
+    h(NButton, {
+      text: true, type: 'primary',
+      onClick: () => {
+        tasks.openTaskCenter(String(first.id))
+        toast.destroy()
+      },
+    }, () => '查看任务'),
+  ]), { duration: 10000, closable: true })
+})
 
 const COLLAPSE_KEY = 'wushang.sider.collapsed'
 const TABS_KEY = 'wushang.open.tabs'
@@ -408,6 +428,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
   window.removeEventListener('resize', onResize)
+  message.destroyAll()
   tasks.stopPolling()
 })
 </script>
@@ -624,7 +645,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <main class="content">
+      <main ref="content" class="content">
         <router-view />
       </main>
     </div>

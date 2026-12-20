@@ -109,7 +109,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">备份恢复</h1>
-        <div class="ws-muted head-sub">面板配置与数据库备份；恢复前建议先创建一次新的备份。</div>
+        <div class="ws-muted head-sub">备份<router-link class="ws-link" to="/settings">面板配置</router-link>与数据库。恢复前建议先创建一次新的备份。</div>
       </div>
       <n-space>
         <n-button secondary :loading="loading" @click="load">

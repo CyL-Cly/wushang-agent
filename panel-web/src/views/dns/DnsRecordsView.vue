@@ -378,10 +378,7 @@ watch(zoneId, () => {
   if (zoneId.value) void records.run()
 })
 
-onMounted(async () => {
-  await loadZones()
-  if (zoneId.value) await records.run()
-})
+onMounted(loadZones)
 </script>
 
 <template>
@@ -389,7 +386,7 @@ onMounted(async () => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">DNS 解析</h1>
-        <div class="ws-muted head-sub">记录直接写入对应 DNS 服务商；修改前可用「预检」查看冲突，批量与导入操作同样支持预检。</div>
+        <div class="ws-muted head-sub"><router-link class="ws-link" to="/domains/zones">托管域名</router-link>的记录直接写入 DNS 服务商。修改、批量操作或导入前可用「预检」查看冲突。</div>
       </div>
       <n-space>
         <n-select v-model:value="zoneId" :options="zoneOptions" placeholder="选择域名" style="width: 260px" />
@@ -401,7 +398,7 @@ onMounted(async () => {
     </div>
 
     <n-alert v-if="!zoneId" type="info" :show-icon="true" style="margin-bottom: 12px">
-      请先选择域名；如列表为空，请先在「DNS 账号」中添加账号并等待域名同步。
+      请选择域名。如果列表为空，请先<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>并等待同步。
     </n-alert>
     <n-alert v-if="unsupported.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
       当前服务商不支持以下字段，已禁用：{{ unsupported.join('、') }}

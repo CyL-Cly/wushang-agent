@@ -131,7 +131,7 @@ onMounted(load)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">设置</h1>
-        <div class="ws-muted head-sub">面板网络、安全、入口与通知设置；敏感项读取时已脱敏。</div>
+        <div class="ws-muted head-sub">设置面板网络、安全入口与通知。可管理<router-link class="ws-link" to="/accounts">登录账号</router-link>，或在修改前<router-link class="ws-link" to="/backup">备份配置</router-link>。</div>
       </div>
       <n-space>
         <n-button secondary @click="load">

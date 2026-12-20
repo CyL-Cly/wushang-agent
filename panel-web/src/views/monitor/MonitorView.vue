@@ -204,7 +204,7 @@ onBeforeUnmount(() => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">监控</h1>
-        <div class="ws-muted head-sub">历史趋势、进程管理与网络详情；支持按时间范围切换与自动刷新。</div>
+        <div class="ws-muted head-sub">查看历史趋势、进程与网络详情。可前往<router-link class="ws-link" to="/services">系统服务</router-link>管理进程，或查看<router-link class="ws-link" to="/logs">日志</router-link>。</div>
       </div>
       <n-space align="center" :size="10">
         <n-radio-group v-model:value="minutes" size="small" @update:value="loadHistory">

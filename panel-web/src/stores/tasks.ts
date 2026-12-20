@@ -4,6 +4,7 @@ import { errorMessage } from '../api/client'
 
 interface TaskState {
   items: TaskItem[]
+  newSuccesses: TaskItem[]
   loading: boolean
   error: string
   loadedAt: number
@@ -86,6 +87,7 @@ export function taskStateType(t: TaskItem): 'default' | 'info' | 'warning' | 'su
 export const useTaskStore = defineStore('tasks', {
   state: (): TaskState => ({
     items: [],
+    newSuccesses: [],
     loading: false,
     error: '',
     loadedAt: 0,
@@ -107,7 +109,15 @@ export const useTaskStore = defineStore('tasks', {
         const r = await api.tasks()
         if (seq !== refreshSeq) return
         const list = Array.isArray(r) ? r : Array.isArray(r.tasks) ? r.tasks : []
-        this.items = list || []
+        // 首次轮询只建立基线。之后也要捕获在两次轮询之间就已完成的短任务。
+        const previous = new Map(this.items.map((t) => [String(t.id), t]))
+        const completed = list.filter((t) => {
+          if (!isTaskSuccess(t)) return false
+          const before = previous.get(String(t.id))
+          return before ? !isTaskSuccess(before) : this.loadedAt !== 0
+        })
+        if (completed.length) this.newSuccesses = completed
+        this.items = list
         this.error = ''
         this.loadedAt = Date.now()
       } catch (e) {
@@ -120,7 +130,12 @@ export const useTaskStore = defineStore('tasks', {
     openTaskCenter(task?: Partial<TaskItem> | string | null) {
       if (task && typeof task === 'object' && task.id != null && String(task.id)) {
         const item = { ...task, id: String(task.id) } as TaskItem
-        this.items = [item, ...this.items.filter((x) => x.id !== item.id)]
+        const existing = this.items.find((x) => String(x.id) === item.id)
+        // 创建接口返回时任务可能已经完成，或已被并发轮询观察到。
+        if (isTaskSuccess(item) && (!existing || !isTaskSuccess(existing))) this.newSuccesses = [item]
+        if (!existing || isTaskActive(existing)) {
+          this.items = [item, ...this.items.filter((x) => String(x.id) !== item.id)]
+        }
         this.focusTaskId = item.id
       } else if (typeof task === 'string' && task) {
         this.focusTaskId = task
@@ -144,10 +159,12 @@ export const useTaskStore = defineStore('tasks', {
       }, intervalMs)
     },
     stopPolling() {
+      ++refreshSeq
       if (this.timer !== null) {
         window.clearInterval(this.timer)
         this.timer = null
       }
+      this.$reset()
     },
   },
 })

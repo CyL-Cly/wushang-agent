@@ -20,7 +20,6 @@ const openSignal = computed(() => (props.show ? store.focusSeq : -1))
 watch(openSignal, (sig) => {
   if (sig < 0) return
   tab.value = store.focusTaskId ? 'all' : 'active'
-  void store.refresh(true, true)
 })
 </script>
 
@@ -35,7 +34,7 @@ watch(openSignal, (sig) => {
       </template>
       <template #footer>
         <div style="display: flex; justify-content: space-between; width: 100%; align-items: center">
-          <span class="ws-muted" style="font-size: 12px">任务每 4 秒刷新，展开的进行中任务日志实时更新</span>
+          <router-link class="ws-link" to="/tasks" @click="store.closeTaskCenter()">全部后台任务</router-link>
           <n-button size="small" secondary :loading="store.loading" @click="store.refresh()">
             <template #icon><n-icon :component="RefreshCw" /></template>刷新
           </n-button>
@@ -56,6 +55,7 @@ watch(openSignal, (sig) => {
             :key="t.id"
             :task="t"
             :default-open="String(t.id) === store.focusTaskId"
+            :focus-seq="String(t.id) === store.focusTaskId ? store.focusSeq : 0"
             @changed="store.refresh()"
           />
         </n-tab-pane>

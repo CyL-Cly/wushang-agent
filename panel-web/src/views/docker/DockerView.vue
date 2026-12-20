@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -44,7 +45,7 @@ async function loadAll() {
   loading.value = true
   try {
     overview.value = await dockerApi.overview()
-    if (!overview.value.installed) return
+    if (!overview.value.installed || !overview.value.running) return
     const [c, i, n, v, p] = await Promise.all([
       dockerApi.containers(),
       dockerApi.images(),
@@ -261,13 +262,21 @@ const networkColumns = computed<DataTableColumns<Row>>(() => [
 const volumeColumns = computed<DataTableColumns<Row>>(() => [
   { title: '名称', key: 'Name', minWidth: 200, render: (r) => h('span', { class: 'ws-mono' }, r.Name) },
   { title: '驱动', key: 'Driver', width: 120 },
-  { title: '挂载点', key: 'Mountpoint', minWidth: 240, render: (r) => h('span', { class: 'ws-mono' }, r.Mountpoint || '-') },
+  { title: '挂载点', key: 'Mountpoint', minWidth: 240, render: (r) => r.Mountpoint
+    ? h(RouterLink, { class: 'ws-link ws-mono', to: { path: '/files', query: { path: r.Mountpoint } } }, () => r.Mountpoint)
+    : '-' },
   { title: '范围', key: 'Scope', width: 100 },
 ])
 
 const projectColumns = computed<DataTableColumns<Row>>(() => [
   { title: '项目', key: 'name', minWidth: 180 },
-  { title: '文件', key: 'path', minWidth: 300, render: (r) => h('span', { class: 'ws-mono' }, r.path) },
+  {
+    title: '文件', key: 'path', minWidth: 300,
+    render: (r) => h(RouterLink, {
+      class: 'ws-link ws-mono', title: '打开项目目录',
+      to: { path: '/files', query: { path: r.path.slice(0, r.path.lastIndexOf('/')) || '/' } },
+    }, () => r.path),
+  },
   {
     title: '操作',
     key: 'actions',
@@ -276,6 +285,9 @@ const projectColumns = computed<DataTableColumns<Row>>(() => [
   },
 ])
 
+watch(() => tasks.newSuccesses, (completed) => {
+  if (completed.some((t) => t.kind === 'docker' || t.lock_key === 'software:docker')) void loadAll()
+})
 onMounted(loadAll)
 </script>
 
@@ -284,18 +296,21 @@ onMounted(loadAll)
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">Docker</h1>
-        <div class="ws-muted head-sub">容器、镜像、网络、数据卷与 Compose 项目管理。</div>
+        <div class="ws-muted head-sub">
+          管理容器、镜像、网络、数据卷与 Compose 项目。
+          <router-link v-if="overview?.running" class="ws-link" to="/software?app=docker">管理 Docker 服务</router-link>
+        </div>
       </div>
       <n-space>
-        <n-button secondary @click="loadAll">
+        <n-button secondary :loading="loading" @click="loadAll">
           <template #icon><RefreshCw :size="15" /></template>
           刷新
         </n-button>
-        <n-button secondary :disabled="!overview?.installed" @click="puller.show = true">
+        <n-button v-if="overview?.running" secondary @click="puller.show = true">
           <template #icon><Download :size="15" /></template>
           拉取镜像
         </n-button>
-        <n-button type="primary" :disabled="!overview?.installed" @click="creator.show = true">
+        <n-button v-if="overview?.running" type="primary" @click="creator.show = true">
           <template #icon><Plus :size="15" /></template>
           创建容器
         </n-button>
@@ -303,10 +318,14 @@ onMounted(loadAll)
     </div>
 
     <n-alert v-if="overview && !overview.installed" type="warning" :show-icon="true">
-      未安装 Docker。请到「软件商店」安装 Docker。
+      尚未安装 Docker。<router-link class="ws-link" to="/software?app=docker">去安装 Docker</router-link>
+    </n-alert>
+    <n-alert v-else-if="overview && !overview.running" type="warning" :show-icon="true">
+      Docker 服务未运行或无法连接。<router-link class="ws-link" to="/software?app=docker">去启动服务</router-link>
+      <div v-if="overview.error" class="ws-mono">{{ overview.error }}</div>
     </n-alert>
 
-    <template v-else>
+    <template v-else-if="overview">
       <n-card v-if="overview" :bordered="true" size="small" style="margin-bottom: 12px">
         <div class="ov-bar">
           <span>版本：{{ overview.version || '-' }}</span>

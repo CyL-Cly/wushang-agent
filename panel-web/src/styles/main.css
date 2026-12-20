@@ -70,6 +70,31 @@ a {
   text-decoration: none;
 }
 
+.ws-link {
+  color: var(--ws-down);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+.ws-link:hover, .ws-link:focus-visible {
+  text-decoration-color: currentColor;
+}
+
+.task-toast {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(480px, 70vw);
+}
+.task-toast > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-toast > button {
+  flex-shrink: 0;
+}
+
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;

@@ -801,7 +801,7 @@ onMounted(() => load(initialPath))
       <div>
         <h1 class="ws-page-title">文件管理</h1>
         <div class="ws-muted head-sub">
-          右键点击文件或目录可打开快捷菜单；删除默认移入回收站，编辑保存保留原文件权限。
+          右键打开快捷菜单。删除默认移入回收站，编辑保存保留原文件权限。<router-link class="ws-link" to="/terminal" target="_blank" rel="noopener">打开终端</router-link>
           <span v-if="usage.total" class="usage-inline">
             <span>分区可用 {{ formatBytes(usage.avail) }} / {{ formatBytes(usage.total) }}</span>
             <n-progress

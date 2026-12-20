@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -27,6 +28,9 @@ const message = useMessage()
 const tasks = useTaskStore()
 
 const accounts = useAsync(() => dnsApi.accounts())
+watch(() => tasks.newSuccesses, (completed) => {
+  if (completed.some((t) => t.kind === 'dns-sync')) void accounts.poll()
+})
 const providers = ref<DnsProvider[]>([])
 
 const modal = reactive({
@@ -184,7 +188,10 @@ const columns = computed<DataTableColumns<DnsAccount>>(() => [
     minWidth: 160,
     render: (row) =>
       h('div', { class: 'acc-name' }, [
-        h('div', { class: 'acc-title' }, row.name),
+        h(RouterLink, {
+          class: 'acc-title ws-link', title: '查看该账号的托管域名',
+          to: { path: '/domains/zones', query: { account: row.id } },
+        }, () => row.name),
         row.remark ? h('div', { class: 'ws-muted acc-remark' }, row.remark) : null,
       ]),
   },
@@ -250,7 +257,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">DNS 账号</h1>
         <div class="ws-muted head-sub">
-          保存账号后会自动同步全部托管域名，并为缺失证书的域名创建签发任务；每 6 小时自动同步一次。
+          保存账号后会自动同步全部<router-link class="ws-link" to="/domains/zones">托管域名</router-link>，并为缺少<router-link class="ws-link" to="/ssl/certificates">证书</router-link>的域名创建<router-link class="ws-link" to="/tasks">签发任务</router-link>。每 6 小时自动同步一次。
         </div>
       </div>
       <n-space>

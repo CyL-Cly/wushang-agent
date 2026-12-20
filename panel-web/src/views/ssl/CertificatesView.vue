@@ -36,7 +36,7 @@ const router = useRouter()
 const accounts = ref<DnsAccount[]>([])
 const zones = ref<DnsZone[]>([])
 const statusFilter = ref<string | null>(null)
-const keyword = ref('')
+const keyword = ref(typeof route.query.domain === 'string' ? route.query.domain : '')
 const checked = ref<number[]>([])
 const renewal = ref<Record<string, any> | null>(null)
 
@@ -379,7 +379,7 @@ onBeforeUnmount(stopIssuingPoll)
 function openIssueFromSite(host: string) {
   const name = host.replace(/:\d+$/, '').toLowerCase()
   if (!accounts.value.length) {
-    message.info('还没有 DNS 账号，请先到「域名 → DNS 账号」添加账号')
+    message.info('请先添加 DNS 账号，面板会自动同步域名')
     return
   }
   const zone = zones.value
@@ -412,7 +412,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">证书列表</h1>
         <div class="ws-muted head-sub">
-          每张证书覆盖「主域名 + 泛域名」；添加 DNS 账号后会自动为缺失证书的域名创建签发任务，续期由面板统一调度。
+          每张证书覆盖主域名和泛域名。面板会为缺少证书的<router-link class="ws-link" to="/domains/zones">托管域名</router-link>自动签发并续期，可在<router-link class="ws-link" to="/sites">网站管理</router-link>查看部署情况。
         </div>
       </div>
       <n-space>
@@ -440,7 +440,7 @@ onMounted(async () => {
     </div>
 
     <n-alert v-if="!accounts.length" type="info" :show-icon="true" style="margin-bottom: 12px">
-      还没有 DNS 账号。先在「域名 → DNS 账号」添加账号，面板会自动同步域名并为缺失证书的域名创建签发任务。
+      还没有 DNS 账号。<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>后，面板会自动同步域名并为缺失证书的域名创建签发任务。
     </n-alert>
     <n-alert v-if="certs.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ certs.error.value }}</n-alert>
 

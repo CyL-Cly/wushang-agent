@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -38,9 +38,13 @@ import CodeEditor from '../../components/CodeEditor.vue'
 const message = useMessage()
 const theme = useThemeStore()
 const tasks = useTaskStore()
-const router = useRouter()
+const route = useRoute()
 
-const currentId = ref<string>('openresty')
+const requestedServer = computed(() => {
+  const id = route.query.server
+  return id === 'nginx' || id === 'openresty' ? id : ''
+})
+const currentId = ref<string>(requestedServer.value || 'openresty')
 const activeId = ref('')
 const status = ref<WebServerStatus | null>(null)
 const versions = ref<WebServerVersions | null>(null)
@@ -85,7 +89,7 @@ async function loadActive() {
   try {
     const info = await webserverApi.active()
     activeId.value = info.id || ''
-    if (!status.value && (info.id === 'openresty' || info.id === 'nginx')) currentId.value = info.id
+    if (!requestedServer.value && !status.value && (info.id === 'openresty' || info.id === 'nginx')) currentId.value = info.id
   } catch (e) {
     message.error('获取当前 Web 服务器失败：' + errorMessage(e))
   }
@@ -275,6 +279,16 @@ async function restoreRevision(ts: number) {
   }
 }
 
+watch(requestedServer, (id) => {
+  if (id) currentId.value = id
+})
+watch(() => tasks.newSuccesses, (completed) => {
+  if (completed.some((t) => t.kind === 'compile')) {
+    void loadActive()
+    void load()
+  }
+})
+
 watch(currentId, async () => {
   install.taskId = ''
   install.version = ''
@@ -298,7 +312,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">Web 服务器</h1>
         <div class="ws-muted head-sub">
-          Nginx 与 OpenResty 可同时安装；站点配置始终写入当前生效的服务器，同一监听端口只启用一个服务。
+          Nginx 与 OpenResty 可同时安装。<router-link class="ws-link" to="/sites">网站配置</router-link>写入当前生效的服务器，可在<router-link class="ws-link" :to="{ path: '/software', query: { app: currentId } }">软件商店</router-link>切换。
         </div>
       </div>
       <n-space align="center">
@@ -480,7 +494,7 @@ onMounted(async () => {
 
       <n-space style="margin-top: 12px" align="center">
         <n-button type="primary" :loading="install.submitting" @click="submitInstall">编译安装并启用</n-button>
-        <n-button v-if="install.taskId" quaternary @click="router.push({ name: 'tasks' })">
+        <n-button v-if="install.taskId" quaternary @click="tasks.openTaskCenter(install.taskId)">
           查看后台任务 #{{ install.taskId }}
         </n-button>
         <span class="ws-muted">安装会先编译到临时目录，校验通过后才切换；失败自动恢复原版本。</span>

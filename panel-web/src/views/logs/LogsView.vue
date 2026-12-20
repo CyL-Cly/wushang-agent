@@ -158,7 +158,7 @@ onBeforeUnmount(() => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">日志</h1>
-        <div class="ws-muted head-sub">面板日志、网站访问与错误日志、系统日志；支持关键词过滤、自动刷新与一键复制。</div>
+        <div class="ws-muted head-sub">查看面板、<router-link class="ws-link" to="/sites">网站</router-link>与<router-link class="ws-link" to="/services">系统服务</router-link>的日志，支持关键词过滤、自动刷新与一键复制。</div>
       </div>
       <n-button secondary @click="loadGroups">
         <template #icon><RefreshCw :size="15" /></template>
@@ -197,6 +197,10 @@ onBeforeUnmount(() => {
             <template v-else>
               <div class="ws-muted file-path ws-mono">
                 {{ selected.path }} · {{ formatBytes(selected.size) }} · {{ formatTime(selected.mtime) }}
+                <router-link v-if="selected.path.startsWith('/')" class="ws-link"
+                  :to="{ path: '/files', query: { path: selected.path.slice(0, selected.path.lastIndexOf('/')) || '/' } }">
+                  打开所在目录
+                </router-link>
               </div>
               <div class="log-toolbar">
                 <n-space :size="6" align="center" wrap>

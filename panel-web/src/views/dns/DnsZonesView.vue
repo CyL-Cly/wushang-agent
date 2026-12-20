@@ -2,7 +2,7 @@
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NCard, NDataTable, NInput, NSelect, NSpace, NSwitch, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { RefreshCw, ListTree } from 'lucide-vue-next'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { dnsApi, type DnsAccount, type DnsZone } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
@@ -10,6 +10,7 @@ import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
 const router = useRouter()
+const route = useRoute()
 const taskStore = useTaskStore()
 
 const accounts = ref<DnsAccount[]>([])
@@ -73,7 +74,10 @@ const columns = computed<DataTableColumns<DnsZone>>(() => [
     minWidth: 200,
     render: (row) =>
       h('div', null, [
-        h('div', { class: 'zone-domain' }, row.domain),
+        h(RouterLink, {
+          class: 'zone-domain ws-link', title: '查看解析记录',
+          to: { path: '/domains/records', query: { zone: row.id } },
+        }, () => row.domain),
         row.name_servers?.length
           ? h('div', { class: 'ws-muted zone-ns' }, 'NS：' + row.name_servers.slice(0, 4).join('、'))
           : null,
@@ -97,7 +101,16 @@ const columns = computed<DataTableColumns<DnsZone>>(() => [
       }),
   },
   { title: '记录数', key: 'record_count', width: 90, render: (row) => String(row.record_count ?? 0) },
-  { title: '证书', key: 'cert', width: 110, render: (row) => certTag(row) },
+  {
+    title: '证书', key: 'cert', width: 110,
+    render: (row) => {
+      const issue = !row.cert_status && !row.lost && row.authoritative
+      return h(RouterLink, {
+        class: 'ws-link', title: issue ? '申请证书' : '查看域名证书',
+        to: { path: '/ssl/certificates', query: issue ? { issue: row.domain } : { domain: row.domain } },
+      }, () => certTag(row))
+    },
+  },
   {
     title: '自动签发',
     key: 'auto_issue',
@@ -143,7 +156,13 @@ onBeforeUnmount(stopIssuingPoll)
 
 onMounted(async () => {
   await loadAccounts()
+  const id = Number(route.query.account)
+  if (accounts.value.some((a) => a.id === id)) accountId.value = id
   await zones.run()
+})
+
+watch(() => taskStore.newSuccesses, (completed) => {
+  if (completed.some((t) => t.kind === 'dns-sync')) void zones.poll()
 })
 </script>
 
@@ -153,7 +172,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">域名列表</h1>
         <div class="ws-muted head-sub">
-          域名来自已保存 DNS 账号的托管列表；「失联」表示账号中已不存在该域名，证书与站点配置保持不变。
+          域名来自已保存的 <router-link class="ws-link" to="/domains/accounts">DNS 账号</router-link>。失联表示账号中已不存在该域名，<router-link class="ws-link" to="/ssl/certificates">证书</router-link>与<router-link class="ws-link" to="/sites">网站配置</router-link>保持不变。
         </div>
       </div>
       <n-space>
