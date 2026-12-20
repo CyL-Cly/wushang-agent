@@ -72,7 +72,6 @@ const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1')
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 900 : false)
 const mobileNav = ref(false)
 const paletteOpen = ref(false)
-const taskDrawer = ref(false)
 const pwdOpen = ref(false)
 const pwdSaving = ref(false)
 const pwdForm = ref({ old: '', next: '', confirm: '' })
@@ -241,7 +240,7 @@ const paletteActions = computed<PaletteAction[]>(() => [
   { id: 'theme-dark', title: '主题：深色', subtitle: '操作', keywords: 'theme dark 主题', run: () => theme.setMode('dark' as ThemeMode) },
   { id: 'theme-system', title: '主题：跟随系统', subtitle: '操作', keywords: 'theme system 主题', run: () => theme.setMode('system' as ThemeMode) },
   { id: 'copy-url', title: '复制面板登录地址', subtitle: '操作', keywords: 'copy url entry 入口', run: copyEntryUrl },
-  { id: 'open-tasks', title: '打开任务中心', subtitle: '操作', keywords: 'task 任务', run: () => (taskDrawer.value = true) },
+  { id: 'open-tasks', title: '打开任务中心', subtitle: '操作', keywords: 'task 任务', run: () => tasks.openTaskCenter() },
   {
     id: 'password',
     title: '修改密码',
@@ -352,7 +351,7 @@ onBeforeUnmount(() => {
           </button>
 
           <n-badge :value="tasks.activeCount" :max="99" :show="tasks.activeCount > 0" type="info">
-            <n-button quaternary circle title="任务中心" @click="taskDrawer = true">
+            <n-button quaternary circle title="任务中心" @click="tasks.openTaskCenter()">
               <template #icon>
                 <n-icon :component="Bell" />
               </template>
@@ -383,7 +382,10 @@ onBeforeUnmount(() => {
     </div>
 
     <CommandPalette v-model:show="paletteOpen" :actions="paletteActions" />
-    <TaskDrawer v-model:show="taskDrawer" />
+    <TaskDrawer
+      :show="tasks.drawerOpen"
+      @update:show="(v: boolean) => (v ? tasks.openTaskCenter() : tasks.closeTaskCenter())"
+    />
 
     <!-- 修改密码 / 首次登录强制改密 -->
     <n-modal

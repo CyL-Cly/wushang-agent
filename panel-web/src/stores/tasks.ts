@@ -8,7 +8,13 @@ interface TaskState {
   error: string
   loadedAt: number
   timer: number | null
+  drawerOpen: boolean
+  focusTaskId: string
+  focusSeq: number
 }
+
+// 递增的请求序号：强制刷新时若旧轮询尚未返回，丢弃旧结果，避免覆盖刚创建的任务。
+let refreshSeq = 0
 
 // Only these states are really still in progress. Everything else
 // (success / failed / cancelled / interrupted, see src/panel/tasks/tasks.cpp
@@ -84,26 +90,50 @@ export const useTaskStore = defineStore('tasks', {
     error: '',
     loadedAt: 0,
     timer: null,
+    drawerOpen: false,
+    focusTaskId: '',
+    focusSeq: 0,
   }),
   getters: {
     activeCount: (s) => s.items.filter(isTaskActive).length,
     activeItems: (s) => s.items.filter(isTaskActive),
   },
   actions: {
-    async refresh(silent = false) {
-      if (this.loading) return
+    async refresh(silent = false, force = false) {
+      if (this.loading && !force) return
+      const seq = ++refreshSeq
       this.loading = true
       try {
         const r = await api.tasks()
+        if (seq !== refreshSeq) return
         const list = Array.isArray(r) ? r : Array.isArray(r.tasks) ? r.tasks : []
         this.items = list || []
         this.error = ''
         this.loadedAt = Date.now()
       } catch (e) {
-        if (!silent) this.error = errorMessage(e)
+        if (seq === refreshSeq && !silent) this.error = errorMessage(e)
       } finally {
-        this.loading = false
+        if (seq === refreshSeq) this.loading = false
       }
+    },
+    // 打开任务中心；传入刚创建的任务（或任务 id）时先放入列表并自动展开该任务。
+    openTaskCenter(task?: Partial<TaskItem> | string | null) {
+      if (task && typeof task === 'object' && task.id != null && String(task.id)) {
+        const item = { ...task, id: String(task.id) } as TaskItem
+        this.items = [item, ...this.items.filter((x) => x.id !== item.id)]
+        this.focusTaskId = item.id
+      } else if (typeof task === 'string' && task) {
+        this.focusTaskId = task
+      } else {
+        this.focusTaskId = ''
+      }
+      this.focusSeq += 1
+      this.drawerOpen = true
+      void this.refresh(true, true)
+    },
+    closeTaskCenter() {
+      this.drawerOpen = false
+      this.focusTaskId = ''
     },
     startPolling(intervalMs = 4000) {
       if (this.timer !== null) return

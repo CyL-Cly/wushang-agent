@@ -204,10 +204,13 @@ Response softwareInstall(Request &req) {
   if (body.contains("modules") && body.at("modules").isArray()) {
     for (auto &m : body.at("modules").arr()) modules.push_back(m.str());
   }
-  if (modules.empty()) modules = defaultModules();
   std::vector<std::string> addons;
   if (body.contains("addons") && body.at("addons").isArray()) {
     for (auto &a : body.at("addons").arr()) addons.push_back(a.str());
+  }
+  std::vector<std::string> customModules;
+  if (body.contains("custom_modules") && body.at("custom_modules").isArray()) {
+    for (auto &m : body.at("custom_modules").arr()) customModules.push_back(m.str());
   }
   std::shared_ptr<Task> task;
   // One installation per software id at a time; the lock survives restarts
@@ -220,7 +223,7 @@ Response softwareInstall(Request &req) {
     // Versioned install: the requested version (or the newest upstream release)
     // is compiled into a staging prefix and activated by api_webserver.cpp.
     std::string version = body.contains("version") ? util::trim(body.at("version").str()) : "";
-    task = startWebServerInstall(id, version, modules, addons, req.user);
+    task = startWebServerInstall(id, version, modules, addons, customModules, req.user);
   } else if (id == "nodejs") {
     std::string version = validateVersion(body.at("version").str("22.12.0"));
     std::string cmd;

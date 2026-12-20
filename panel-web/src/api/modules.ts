@@ -146,7 +146,8 @@ export const dnsApi = {
   deleteAccount: (id: number | string, force = false) =>
     del<Row>(`/api/dns/accounts/${id}`, {}, force ? { force: 1 } : undefined),
   zones: (accountId?: number | string) => get<DnsZone[]>('/api/dns/zones', { account_id: accountId }),
-  updateZone: (id: number | string, body: Row) => post<Row>(`/api/dns/zones/${id}`, body),
+  updateZone: (id: number | string, body: Row) =>
+    post<{ ok: boolean; issue_tasks?: number }>(`/api/dns/zones/${id}`, body),
 
   records: (zoneId: number | string, query: Row = {}) =>
     get<{ zone: Row; records: DnsRecord[] }>('/api/dns/records', { zone_id: zoneId, ...query }),
@@ -268,11 +269,34 @@ export interface Site extends Row {
   config_exists?: boolean
 }
 
+export interface SiteSelftestStep {
+  id: string
+  title: string
+  ok: boolean
+  detail: string
+  duration_ms: number
+}
+
+export interface SiteSelftestResult {
+  ok: boolean
+  domain: string
+  ip: string
+  record_type: string
+  keep: boolean
+  kept: boolean
+  url: string
+  site_id: number
+  site_name: string
+  duration_ms: number
+  steps: SiteSelftestStep[]
+}
+
 export const siteApi = {
   list: () => get<Site[]>('/api/sites'),
   create: (body: Row) =>
     post<Site & { dns?: { count: number; created: string[]; existing: string[]; errors: string[] } }>('/api/sites', body),
   dnsIp: (source: 'public4' | 'public6') => post<{ ip: string }>('/api/sites/dns-ip', { source }),
+  selftest: (body: Row) => post<SiteSelftestResult>('/api/sites/selftest', body),
   detail: (id: number | string) => get<Site>(`/api/sites/${id}`),
   update: (id: number | string, body: Row) => post<Site>(`/api/sites/${id}`, body),
   action: (id: number | string, action: string) => post<Row>(`/api/sites/${id}/action`, { action }),
@@ -299,9 +323,17 @@ export interface WebServerModule extends Row {
   desc: string
 }
 
+export interface WebServerAddon extends Row {
+  id: string
+  name: string
+  desc: string
+  servers: string[]
+}
+
 export interface WebServerModuleCatalog {
   modules: WebServerModule[]
-  addons: string[]
+  addons: WebServerAddon[]
+  addon_defaults: Record<string, string[]>
   defaults: string[]
 }
 

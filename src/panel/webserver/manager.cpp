@@ -2,6 +2,8 @@
 #include "api.hpp"
 #include "util.hpp"
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <regex>
@@ -34,10 +36,29 @@ const std::vector<ModuleInfo> &moduleCatalog() {
   return catalog;
 }
 
-const std::vector<std::string> &addonCatalog() {
-  static const std::vector<std::string> addons = {"echo", "headers-more", "set-misc"};
-  return addons;
+const std::vector<AddonInfo> &addonCatalog() {
+  static const std::vector<AddonInfo> catalog = {
+      {"brotli", "Brotli 压缩", "ngx_brotli：Google Brotli 压缩，站点设置中的 Brotli 依赖此模块", true, true, "ngx_brotli"},
+      {"vts", "流量统计 VTS", "nginx-module-vts：按虚拟主机统计请求数、流量与状态码", true, true, "nginx-module-vts"},
+      {"cache-purge", "缓存清理", "ngx_cache_purge：proxy_cache_purge 按 URL 清理代理缓存", true, true, "ngx_cache_purge"},
+      {"concat", "静态资源合并", "nginx-http-concat：用 ?__go 语法合并多个静态文件", true, true, "nginx-http-concat"},
+      {"rtmp", "RTMP 流媒体", "nginx-rtmp-module：RTMP / HLS 推拉流", true, true, "nginx-rtmp-module"},
+      {"echo", "Echo 模块", "echo / echo_location 等指令（OpenResty 已内置）", true, false, "echo-nginx-module"},
+      {"headers-more", "Headers More", "更灵活的请求/响应头操作（OpenResty 已内置）", true, false, "headers-more-nginx-module"},
+      {"set-misc", "Set Misc", "更多变量设置指令，依赖 ngx_devel_kit（OpenResty 已内置）", true, false, "set-misc-nginx-module"},
+  };
+  return catalog;
 }
+
+namespace {
+
+const AddonInfo *findAddon(const std::string &id) {
+  for (const auto &a : addonCatalog())
+    if (id == a.id) return &a;
+  return nullptr;
+}
+
+} // namespace
 
 bool knownModule(const std::string &id) {
   for (const auto &m : moduleCatalog())
@@ -45,9 +66,14 @@ bool knownModule(const std::string &id) {
   return false;
 }
 
-bool knownAddon(const std::string &id) {
-  const auto &a = addonCatalog();
-  return std::find(a.begin(), a.end(), id) != a.end();
+bool knownAddon(const std::string &id) { return findAddon(id) != nullptr; }
+
+bool addonAvailable(const std::string &serverId, const std::string &addonId) {
+  const AddonInfo *a = findAddon(addonId);
+  if (!a) return false;
+  if (serverId == "openresty") return a->openresty;
+  if (serverId == "nginx") return a->nginx;
+  return false;
 }
 
 std::vector<std::string> defaultModules() {
@@ -80,14 +106,116 @@ std::vector<std::string> sanitizeModules(const std::vector<std::string> &in) {
 std::vector<std::string> sanitizeAddons(const std::string &id, const std::vector<std::string> &in) {
   std::vector<std::string> out;
   for (const auto &a : in) {
-    if (!knownAddon(a)) continue;
+    if (!addonAvailable(id, a)) continue;
     if (std::find(out.begin(), out.end(), a) != out.end()) continue;
     out.push_back(a);
   }
-  // OpenResty ships these modules; adding them again breaks the build.
-  if (id == "openresty") out.clear();
+  // OpenResty ships echo / headers-more / set-misc; adding them again breaks the
+  // build. Other addons (brotli, vts, ...) are compiled for both servers.
   if (out.empty() && id == "nginx") out = fixedAddons(id);
   return out;
+}
+
+// ------------------------- custom modules -------------------------
+
+namespace {
+
+constexpr size_t kMaxCustomModules = 16;
+constexpr size_t kMaxCustomModuleLen = 512;
+
+std::string slugOf(const std::string &raw, size_t maxLen) {
+  std::string out;
+  for (unsigned char c : raw) {
+    if (std::isalnum(c)) out.push_back(static_cast<char>(std::tolower(c)));
+    else if (c == '-' || c == '_' || c == '.') out.push_back(static_cast<char>(c));
+    else if (!out.empty() && out.back() != '-') out.push_back('-');
+    if (out.size() >= maxLen) break;
+  }
+  while (!out.empty() && (out.back() == '-' || out.back() == '.')) out.pop_back();
+  return out;
+}
+
+std::string fnvHex8(const std::string &s) {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 16777619u;
+  }
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%08x", h);
+  return buf;
+}
+
+struct CustomArchive {
+  std::string stem; // cm-<slug>-<hash>
+  std::string ext;  // .tar.gz | .tgz | .zip
+};
+
+CustomArchive customArchiveOf(const std::string &url) {
+  std::string lower = util::lower(url);
+  auto cut = lower.find_first_of("?#");
+  if (cut != std::string::npos) lower.resize(cut);
+  auto slash = lower.rfind('/');
+  std::string file = slash == std::string::npos ? lower : lower.substr(slash + 1);
+  std::string ext = ".tar.gz";
+  if (util::endsWith(file, ".tar.gz")) {
+    file.resize(file.size() - 7);
+  } else if (util::endsWith(file, ".tgz")) {
+    ext = ".tgz";
+    file.resize(file.size() - 4);
+  } else if (util::endsWith(file, ".zip")) {
+    ext = ".zip";
+    file.resize(file.size() - 4);
+  }
+  std::string slug = slugOf(file, 28);
+  if (slug.empty()) slug = "module";
+  return {"cm-" + slug + "-" + fnvHex8(url), ext};
+}
+
+} // namespace
+
+bool validCustomModule(const std::string &spec) {
+  if (spec.empty() || spec.size() > kMaxCustomModuleLen) return false;
+  if (spec[0] == '/') {
+    if (spec.size() > 256 || spec.back() == '/') return false;
+    if (spec.find("..") != std::string::npos || spec.find("//") != std::string::npos) return false;
+    for (unsigned char c : spec)
+      if (!(std::isalnum(c) || c == '/' || c == '.' || c == '_' || c == '-' || c == '+')) return false;
+    return spec.size() > 1;
+  }
+  std::string lower = util::lower(spec);
+  if (!(util::startsWith(lower, "https://") || util::startsWith(lower, "http://"))) return false;
+  for (unsigned char c : spec)
+    if (c <= 0x20 || c >= 0x7f) return false;
+  auto scheme = lower.find("://");
+  auto pathStart = lower.find('/', scheme + 3);
+  if (pathStart == std::string::npos) return false;
+  std::string path = lower.substr(pathStart);
+  auto cut = path.find_first_of("?#");
+  if (cut != std::string::npos) path.resize(cut);
+  return util::endsWith(path, ".tar.gz") || util::endsWith(path, ".tgz") || util::endsWith(path, ".zip");
+}
+
+bool normalizeCustomModules(const std::vector<std::string> &in, std::vector<std::string> &out, std::string &err) {
+  out.clear();
+  for (const auto &raw : in) {
+    std::string s = util::trim(raw);
+    if (s.empty()) continue;
+    static const std::string kPrefix = "--add-module=";
+    if (util::startsWith(s, kPrefix)) s = util::trim(s.substr(kPrefix.size()));
+    if (!validCustomModule(s)) {
+      err = "自定义模块无效（需为服务器上的源码目录绝对路径，或 .tar.gz / .tgz / .zip 下载地址）：" +
+            raw.substr(0, 120);
+      return false;
+    }
+    if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+  }
+  if (out.size() > kMaxCustomModules) {
+    err = "自定义模块最多添加 " + std::to_string(kMaxCustomModules) + " 个";
+    return false;
+  }
+  err.clear();
+  return true;
 }
 
 // ------------------------- versions -------------------------
@@ -214,6 +342,14 @@ std::vector<std::string> modulesFromArgs(const std::vector<std::string> &args) {
     if (space != std::string::npos) flag = flag.substr(0, space);
     if (has(flag)) out.push_back(m.id);
   }
+  for (const auto &addon : addonCatalog()) {
+    for (const auto &a : args) {
+      if (util::startsWith(a, "--add-module=") && a.find(addon.match) != std::string::npos) {
+        out.push_back(addon.id);
+        break;
+      }
+    }
+  }
   return out;
 }
 
@@ -256,6 +392,7 @@ static std::string downloadAndExtractCmd(const std::string &dir, const std::stri
 }
 
 std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &addLine) {
+  auto want = [&](const std::string &id) { return std::find(addons.begin(), addons.end(), id) != addons.end(); };
   struct Addon {
     const char *id, *dir, *url;
   };
@@ -265,19 +402,70 @@ std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &a
        "https://github.com/openresty/headers-more-nginx-module/archive/refs/tags/v0.37.tar.gz"},
       {"set-misc", "set-misc-nginx-module-0.33",
        "https://github.com/openresty/set-misc-nginx-module/archive/refs/tags/v0.33.tar.gz"},
+      {"vts", "nginx-module-vts-0.2.7", "https://github.com/vozlt/nginx-module-vts/archive/refs/tags/v0.2.7.tar.gz"},
+      {"cache-purge", "ngx_cache_purge-4.0.4",
+       "https://github.com/nginx-modules/ngx_cache_purge/archive/refs/tags/4.0.4.tar.gz"},
+      {"concat", "nginx-http-concat-1.2.2",
+       "https://github.com/alibaba/nginx-http-concat/archive/refs/tags/1.2.2.tar.gz"},
+      {"rtmp", "nginx-rtmp-module-1.2.2", "https://github.com/arut/nginx-rtmp-module/archive/refs/tags/v1.2.2.tar.gz"},
   };
   std::string s;
-  if (std::find(addons.begin(), addons.end(), "set-misc") != addons.end()) {
+  if (want("set-misc")) {
     // set-misc requires ngx_devel_kit, which must be listed before it
     s += downloadAndExtractCmd("ngx_devel_kit-0.3.3",
                                "https://github.com/vision5/ngx_devel_kit/archive/refs/tags/v0.3.3.tar.gz");
     addLine += " --add-module=/www/server/src/ngx_devel_kit-0.3.3";
   }
+  if (want("brotli")) {
+    // ngx_brotli compiles against Google's brotli library unpacked under deps/brotli.
+    s += downloadAndExtractCmd("ngx_brotli-1.0.0rc",
+                               "https://github.com/google/ngx_brotli/archive/refs/tags/v1.0.0rc.tar.gz");
+    s += downloadAndExtractCmd("brotli-1.1.0", "https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz");
+    s += "rm -rf /www/server/src/ngx_brotli-1.0.0rc/deps/brotli && mkdir -p /www/server/src/ngx_brotli-1.0.0rc/deps/brotli"
+         " && cp -a /www/server/src/brotli-1.1.0/. /www/server/src/ngx_brotli-1.0.0rc/deps/brotli/\n";
+    addLine += " --add-module=/www/server/src/ngx_brotli-1.0.0rc";
+  }
   for (const auto &a : table) {
-    bool want = std::find(addons.begin(), addons.end(), a.id) != addons.end();
-    if (!want) continue;
+    if (!want(a.id)) continue;
     s += downloadAndExtractCmd(a.dir, a.url);
     addLine += " --add-module=/www/server/src/" + std::string(a.dir);
+  }
+  return s;
+}
+
+std::string buildCustomModuleCmd(const std::vector<std::string> &customModules, std::string &addLine) {
+  std::string s;
+  for (const auto &spec : customModules) {
+    if (!validCustomModule(spec)) continue;
+    if (spec[0] == '/') {
+      s += "test -d " + util::shellQuote(spec) + " || { echo " +
+           util::shellQuote("自定义模块目录不存在：" + spec) + " >&2; exit 1; }\n";
+      addLine += " --add-module=" + spec;
+      continue;
+    }
+    CustomArchive a = customArchiveOf(spec);
+    const std::string root = "/www/server/src/";
+    const std::string dir = root + a.stem;
+    const std::string archive = root + a.stem + a.ext;
+    const std::string part = archive + ".part";
+    const std::string tmp = root + a.stem + ".tmp";
+    std::string qdir = util::shellQuote(dir), qarchive = util::shellQuote(archive), qpart = util::shellQuote(part),
+                qtmp = util::shellQuote(tmp);
+    // Skip the download when a previous build already unpacked the module.
+    s += "if [ ! -d " + qdir + " ]; then\n";
+    s += "rm -f " + qpart + "\n";
+    s += "curl -fL --retry 3 --connect-timeout 20 -o " + qpart + " " + util::shellQuote(spec) + " && mv -f " + qpart +
+         " " + qarchive + "\n";
+    s += "rm -rf " + qtmp + " && mkdir -p " + qtmp + "\n";
+    if (a.ext == ".zip")
+      s += "unzip -q " + qarchive + " -d " + qtmp + " || { rm -rf " + qtmp + " " + qarchive + "; exit 1; }\n";
+    else
+      s += "tar xzf " + qarchive + " -C " + qtmp + " || { rm -rf " + qtmp + " " + qarchive + "; exit 1; }\n";
+    s += "src=$(find " + qtmp + " -mindepth 1 -maxdepth 1 -type d | head -n 1)\n";
+    s += "if [ -n \"$src\" ]; then mv \"$src\" " + qdir + "; else mv " + qtmp + " " + qdir + "; fi\n";
+    s += "rm -rf " + qtmp + " " + qarchive + "\n";
+    s += "fi\n";
+    addLine += " --add-module=" + dir;
   }
   return s;
 }
@@ -306,7 +494,8 @@ std::string buildFlags(const std::vector<std::string> &modules) {
 
 std::string buildStagingScript(const std::string &id, const std::string &version,
                                const std::vector<std::string> &modules,
-                               const std::vector<std::string> &addons, const std::string &stagingPrefix) {
+                               const std::vector<std::string> &addons, const std::string &stagingPrefix,
+                               const std::vector<std::string> &customModules) {
   bool isOr = id == "openresty";
   std::string tarball = isOr ? "openresty-" + version + ".tar.gz" : "nginx-" + version + ".tar.gz";
   std::string url = isOr ? "https://openresty.org/download/" + tarball : "https://nginx.org/download/" + tarball;
@@ -316,10 +505,14 @@ std::string buildStagingScript(const std::string &id, const std::string &version
   // keep working after the staging tree is removed.
   std::string prefix = prefixOf(id);
   std::string stagedRoot = stagingPrefix + prefix;
-  std::string addCmd;
   std::string addLine;
-  // OpenResty already bundles echo / headers-more / set-misc modules; adding them again causes duplicate symbols.
-  if (!isOr) addCmd = buildAddonCmd(addons, addLine);
+  // OpenResty already bundles echo / headers-more / set-misc modules; sanitizeAddons
+  // filters those out, so only addons supported by each server reach this list.
+  std::vector<std::string> usableAddons;
+  for (const auto &a : addons)
+    if (addonAvailable(id, a)) usableAddons.push_back(a);
+  std::string addCmd = buildAddonCmd(usableAddons, addLine);
+  addCmd += buildCustomModuleCmd(customModules, addLine);
   std::string flags = buildFlags(modules);
   std::string script;
   script += "set -e\nexport DEBIAN_FRONTEND=noninteractive\n";

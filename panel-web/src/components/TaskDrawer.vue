@@ -15,12 +15,13 @@ const allItems = computed(() =>
   [...store.items].sort((a, b) => Number(b.created || 0) - Number(a.created || 0)),
 )
 
-watch(
-  () => props.show,
-  (v) => {
-    if (v) void store.refresh()
-  },
-)
+// 抽屉打开或再次聚焦新任务时：带任务打开则切到「全部」并展开该任务，手动打开回到「进行中」。
+const openSignal = computed(() => (props.show ? store.focusSeq : -1))
+watch(openSignal, (sig) => {
+  if (sig < 0) return
+  tab.value = store.focusTaskId ? 'all' : 'active'
+  void store.refresh(true, true)
+})
 </script>
 
 <template>
@@ -34,7 +35,7 @@ watch(
       </template>
       <template #footer>
         <div style="display: flex; justify-content: space-between; width: 100%; align-items: center">
-          <span class="ws-muted" style="font-size: 12px">每 4 秒自动刷新</span>
+          <span class="ws-muted" style="font-size: 12px">任务每 4 秒刷新，展开的进行中任务日志实时更新</span>
           <n-button size="small" secondary :loading="store.loading" @click="store.refresh()">
             <template #icon><n-icon :component="RefreshCw" /></template>刷新
           </n-button>
@@ -50,7 +51,13 @@ watch(
         </n-tab-pane>
         <n-tab-pane name="all" :tab="`全部 (${allItems.length})`">
           <n-empty v-if="allItems.length === 0" description="暂无任务记录" style="padding: 32px 0" />
-          <task-card v-for="t in allItems" :key="t.id" :task="t" @changed="store.refresh()" />
+          <task-card
+            v-for="t in allItems"
+            :key="t.id"
+            :task="t"
+            :default-open="String(t.id) === store.focusTaskId"
+            @changed="store.refresh()"
+          />
         </n-tab-pane>
       </n-tabs>
     </n-drawer-content>

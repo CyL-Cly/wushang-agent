@@ -356,13 +356,24 @@ Response dnsZoneUpdate(Request &req) {
   auto rows = db().query("SELECT * FROM dns_zones WHERE id=?", {id});
   check(!rows.empty(), "域名不存在", 404);
   auto body = req.json();
+  int issueTasks = 0;
   if (body.contains("auto_issue")) {
-    db().insert("UPDATE dns_zones SET auto_issue=? WHERE id=?", {body.at("auto_issue").asBool() ? "1" : "0", id});
-    auditLog("dns.zone.update", "dns_zone:" + id, "ok",
-             std::string("自动签发 ") + (body.at("auto_issue").asBool() ? "开启" : "关闭"), &req);
+    bool enabled = body.at("auto_issue").asBool();
+    db().insert("UPDATE dns_zones SET auto_issue=? WHERE id=?", {enabled ? "1" : "0", id});
+    // Turning auto-issue on has to schedule certificates right away. The
+    // renewal loop only revisits certificates that already exist, so without
+    // this call nothing would ever happen for a freshly enabled domain.
+    if (enabled && rows[0].getInt("lost") == 0 && rows[0].getInt("authoritative") == 1) {
+      std::string accountId = rows[0].get("account_id");
+      if (!accountId.empty()) issueTasks = ssl::planAutoIssue(accountId, req.user);
+    }
+    std::string detail = std::string("自动签发 ") + (enabled ? "开启" : "关闭");
+    if (issueTasks > 0) detail += "，创建 " + std::to_string(issueTasks) + " 个证书任务";
+    auditLog("dns.zone.update", "dns_zone:" + id, "ok", detail, &req);
   }
   Json o = Json::object();
   o["ok"] = true;
+  o["issue_tasks"] = issueTasks;
   return Response::ok(o);
 }
 
@@ -937,6 +948,7 @@ std::shared_ptr<Task> startCertTask(const std::string &name, const ssl::IssueOpt
   topt.payload = payload.dump();
   topt.resumable = true;
   topt.user = req.user;
+  topt.maxAttempts = 4;
   auto task = startTask(name, "ssl-issue", [opt](Task &t) { return ssl::issueDomain(t, opt); }, topt);
   check(task != nullptr, "域名 " + opt.domain + " 已有签发任务正在执行");
   return task;

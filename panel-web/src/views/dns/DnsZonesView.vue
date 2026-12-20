@@ -37,9 +37,19 @@ async function loadAccounts() {
 
 async function toggleAutoIssue(row: DnsZone, value: boolean) {
   try {
-    await dnsApi.updateZone(row.id, { auto_issue: value })
+    const res = await dnsApi.updateZone(row.id, { auto_issue: value })
     row.auto_issue = value
-    message.success(value ? '已开启自动签发' : '已关闭自动签发')
+    const tasks = Number(res.issue_tasks || 0)
+    if (!value) {
+      message.success('已关闭自动签发')
+    } else if (tasks > 0) {
+      message.success(`已开启自动签发，已创建 ${tasks} 个证书任务`)
+      // Certificate rows switch to "issuing" as soon as the tasks start.
+      window.setTimeout(() => zones.run(), 1200)
+    } else {
+      message.success('已开启自动签发（证书已存在或正在签发中）')
+      zones.run()
+    }
   } catch (e) {
     message.error('操作失败：' + errorMessage(e))
     await zones.run()

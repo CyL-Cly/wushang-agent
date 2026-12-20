@@ -254,6 +254,9 @@ printf '%s' "$WS_STATUS" | grep -q '"installed":false' && ok "未安装时状态
 check "模块目录" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/modules")" "200"
 WSDATA="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/modules")"
 printf '%s' "$WSDATA" | grep -q 'http_ssl' && ok "模块目录包含 SSL 模块" || bad "模块目录缺少 SSL 模块"
+printf '%s' "$WSDATA" | grep -q '"id":"brotli"' && ok "模块目录包含 OpenResty 常用扩展模块" || bad "模块目录缺少常用扩展模块"
+check "自定义模块非法被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"id":"nginx","version":"1.26.3","custom_modules":["relative/bad"]}' "$BASE/$ENTRY/api/webserver/install")" "400"
 check "版本列表" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/webserver/versions?id=nginx")" "200"
 check "非法版本号被拒绝" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d '{"id":"nginx","version":"1.2;rm -rf /"}' "$BASE/$ENTRY/api/webserver/install")" "400"
@@ -285,6 +288,16 @@ check "回滚不存在的站点历史版本" "$(code -X POST -H "Authorization: 
   -d '{"vid":1}' "$BASE/$ENTRY/api/sites/999999/versions/restore")" "404"
 check "创建站点缺少域名" "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d '{"name":"smoke-no-domain"}' "$BASE/$ENTRY/api/sites")" "400"
+SELF_MALFORMED="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"domain":"bad domain/host","verify_public":false}' "$BASE/$ENTRY/api/sites/selftest")"
+printf '%s' "$SELF_MALFORMED" | grep -q '域名格式无效' && ok "实测建站拒绝非法域名" || bad "实测建站非法域名响应异常: $SELF_MALFORMED"
+SELF_BODY="$(body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+  -d '{"domain":"selftest-unmanaged.invalid","ip":"192.0.2.1","verify_public":false}' "$BASE/$ENTRY/api/sites/selftest")"
+if printf '%s' "$SELF_BODY" | grep -q '"id":"domain"'; then
+  printf '%s' "$SELF_BODY" | grep -q '"ok":false' && ok "实测建站返回分步结果" || bad "实测建站结果标记错误: $SELF_BODY"
+else
+  bad "实测建站响应缺少步骤明细: $SELF_BODY"
+fi
 
 echo "== 站点设置校验 =="
 # Settings are validated before anything is written, so these payloads must be

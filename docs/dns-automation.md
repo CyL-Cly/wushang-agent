@@ -104,3 +104,33 @@
 ## 4. 数据表
 
 迁移 v11 新增：`ddns_rules`、`ddns_history`、`failover_rules`、`failover_history`、`health_checks`；迁移 v10 新增 `dns_record_history`。
+
+## 5. 建站实测（真实创建站点 + 解析）
+
+「全部网站」页面提供「实测建站」入口（`POST /api/sites/selftest`，管理员会话 + `X-Wushang: 1`）：真实创建一个静态站点及其 A/AAAA 解析记录，验证本机与公网访问后再按需清理，用于一键确认 Web 服务器、DNS 账号、站点渲染与 80 端口链路是否可用。
+
+请求字段：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `zone_id` | 自动 | 托管域名 ID；`domain` 为空时在该域名下生成 `<prefix>.<zone>` |
+| `prefix` | `wstest-<6位随机>` | 子域名前缀（字母、数字、连字符，≤50） |
+| `domain` | 空 | 直接指定完整测试域名（必须属于已同步且权威的托管域名） |
+| `ip` | 自动探测公网 IPv4 | 解析目标地址；支持 IPv4 / IPv6 |
+| `verify_public` | `true` | 是否等待公共 DNS（DoH）生效并做公网 HTTP 校验 |
+| `wait_seconds` | `20`（0–60） | 等待公共 DNS 解析到目标地址的最长时间 |
+| `keep` | `false` | 是否保留测试站点与解析记录 |
+
+执行步骤（响应 `data.steps`，每项含 `id/title/ok/detail/duration_ms`）：
+
+1. `domain`：校验域名并定位托管域名，不触达任何资源。
+2. `web`：检查 OpenResty / Nginx 已安装并运行（未启动时尝试启动）。
+3. `dns`：刷新记录并做冲突检测后创建 TTL 60、未开启代理的 A/AAAA 记录，不覆盖已有记录。
+4. `site`：按与 `POST /api/sites` 相同的模型创建静态站点，写入带「建站实测成功」标记的首页，应用配置并重载。
+5. `http_local`：`127.0.0.1:80` + Host 头验证返回 200 且包含标记文本。
+6. `dns_public` / `http_public`（`verify_public=true` 时）：通过 Cloudflare / Google DoH 确认解析生效，再固定解析到目标 IP 访问 `http://域名/` 验证 200 与标记文本。
+7. `cleanup`（`keep=false` 时）：删除测试站点及本次创建的 DNS 记录；`keep=true` 时改为 `keep` 步骤并返回 `url`、`site_id`、`site_name`。
+
+响应字段：`ok`（全部已执行步骤是否通过）、`domain`、`ip`、`record_type`、`keep`、`kept`、`url`、`site_id`、`site_name`、`duration_ms`、`steps`。
+
+该接口已在 hktest（OpenResty 1.31.9.1 + Cloudflare API Token）上实机验证：`keep=true` 时创建的子域名站点可从公网访问（HTTP 200 + 标记文本）；`keep=false` 时临时站点与解析记录均被清理（DoH 返回 NXDOMAIN）。

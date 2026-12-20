@@ -1316,6 +1316,79 @@ TEST(PanelDnsAutomation, SiteAddressPreview) {
   EXPECT_EQ(calls, 1);
 }
 
+TEST(PanelSitesSelfTest, RejectsBadOrUnmanagedDomainBeforeSideEffects) {
+  ensureDb();
+  registerSiteRoutes();
+  auto dispatch = [](const std::string &body) {
+    Request req;
+    req.method = "POST";
+    req.path = "/api/sites/selftest";
+    req.body = body;
+    req.user = "test-admin";
+    Response resp;
+    bool matched = false;
+    EXPECT_TRUE(router().dispatch(req, resp, matched));
+    EXPECT_TRUE(matched);
+    return resp;
+  };
+
+  // Malformed host names fail at the domain step, before any web server, DNS or
+  // site resource is touched.
+  auto resp = dispatch(R"({"domain":"bad domain/host","ip":"192.0.2.1","verify_public":false})");
+  ASSERT_EQ(resp.status, 200) << resp.body;
+  auto j = Json::parse(resp.body);
+  ASSERT_TRUE(j.at("ok").asBool());
+  auto data = j.at("data");
+  EXPECT_FALSE(data.at("ok").asBool());
+  ASSERT_EQ(data.at("steps").size(), 1u);
+  EXPECT_EQ(data.at("steps").arr()[0].at("id").str(), "domain");
+  EXPECT_FALSE(data.at("steps").arr()[0].at("ok").asBool());
+
+  // A syntactically valid domain outside every managed zone is reported as such.
+  resp = dispatch(R"({"domain":"selftest-unmanaged.invalid","ip":"192.0.2.1","verify_public":false})");
+  ASSERT_EQ(resp.status, 200) << resp.body;
+  j = Json::parse(resp.body);
+  data = j.at("data");
+  EXPECT_FALSE(data.at("ok").asBool());
+  ASSERT_EQ(data.at("steps").size(), 1u);
+  EXPECT_EQ(data.at("steps").arr()[0].at("id").str(), "domain");
+  EXPECT_FALSE(data.at("steps").arr()[0].at("ok").asBool());
+  EXPECT_NE(data.at("steps").arr()[0].at("detail").str().find("未托管"), std::string::npos);
+}
+
+TEST(PanelDnsAutomation, ZoneAutoIssueSkipsIneligibleZones) {
+  ensureDb();
+  registerDnsRoutes();
+  int64_t zoneId = seedZone("example.com", "zone-auto");
+  db().exec("DELETE FROM tasks WHERE kind='ssl-issue'");
+  auto toggle = [](int64_t id, bool on) {
+    Request req;
+    req.method = "POST";
+    req.path = "/api/dns/zones/" + std::to_string(id);
+    req.body = std::string("{\"auto_issue\":") + (on ? "true" : "false") + "}";
+    req.user = "test-admin";
+    Response resp;
+    bool matched = false;
+    EXPECT_TRUE(router().dispatch(req, resp, matched));
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(resp.status, 200);
+    return Json::parse(resp.body).at("data");
+  };
+  // Disabling never schedules anything.
+  auto data = toggle(zoneId, false);
+  EXPECT_EQ(data.at("issue_tasks").asInt(), 0);
+  EXPECT_EQ(db().query("SELECT auto_issue FROM dns_zones WHERE id=?", {std::to_string(zoneId)})[0].getInt("auto_issue"),
+            0);
+  // A zone that is not authoritative or has gone lost must not get a certificate task.
+  db().insert("UPDATE dns_zones SET authoritative=0 WHERE id=?", {std::to_string(zoneId)});
+  data = toggle(zoneId, true);
+  EXPECT_EQ(data.at("issue_tasks").asInt(), 0);
+  db().insert("UPDATE dns_zones SET authoritative=1,lost=1 WHERE id=?", {std::to_string(zoneId)});
+  data = toggle(zoneId, true);
+  EXPECT_EQ(data.at("issue_tasks").asInt(), 0);
+  EXPECT_EQ(db().query("SELECT COUNT(*) AS n FROM tasks WHERE kind='ssl-issue'")[0].getInt("n"), 0);
+}
+
 TEST(PanelDnsAutomation, SiteRecordsPreserveExistingTargets) {
   ensureDb();
   useTempKey();
@@ -1646,6 +1719,36 @@ TEST(PanelWebServer, VersionsAndModules) {
   auto addons = sanitizeAddons("nginx", {"echo", "nope"});
   EXPECT_EQ(addons.size(), 1u);
   EXPECT_EQ(addons[0], "echo");
+  // Common third-party addons can be compiled into both servers.
+  EXPECT_TRUE(addonAvailable("openresty", "brotli"));
+  EXPECT_TRUE(addonAvailable("nginx", "brotli"));
+  EXPECT_TRUE(addonAvailable("openresty", "vts"));
+  EXPECT_TRUE(addonAvailable("openresty", "cache-purge"));
+  EXPECT_FALSE(addonAvailable("openresty", "echo"));
+  EXPECT_FALSE(addonAvailable("openresty", "bogus"));
+  auto orAddons = sanitizeAddons("openresty", {"brotli", "vts", "echo", "brotli"});
+  EXPECT_EQ(orAddons.size(), 2u);
+  EXPECT_EQ(orAddons[0], "brotli");
+  EXPECT_EQ(orAddons[1], "vts");
+  EXPECT_TRUE(sanitizeAddons("openresty", {"bogus"}).empty());
+  // Custom modules accept an absolute source directory or an archive URL.
+  EXPECT_TRUE(validCustomModule("/root/nginx-http-concat"));
+  EXPECT_FALSE(validCustomModule("relative/path"));
+  EXPECT_FALSE(validCustomModule("/root/../etc"));
+  EXPECT_FALSE(validCustomModule("/root/my module"));
+  EXPECT_FALSE(validCustomModule("ftp://example.com/mod.tar.gz"));
+  EXPECT_FALSE(validCustomModule("https://example.com/mod.tar"));
+  EXPECT_TRUE(validCustomModule("https://example.com/mods/foo-1.0.tar.gz"));
+  EXPECT_TRUE(validCustomModule("https://example.com/mods/foo.zip"));
+  std::vector<std::string> custom;
+  std::string customErr;
+  EXPECT_TRUE(normalizeCustomModules({"--add-module=/opt/mod-a", " /opt/mod-a ", "https://example.com/foo.tgz"},
+                                     custom, customErr));
+  EXPECT_EQ(custom.size(), 2u);
+  EXPECT_EQ(custom[0], "/opt/mod-a");
+  EXPECT_EQ(custom[1], "https://example.com/foo.tgz");
+  EXPECT_FALSE(normalizeCustomModules({"/opt/bad path"}, custom, customErr));
+  EXPECT_FALSE(customErr.empty());
 }
 
 TEST(PanelWebServer, LayoutAndParsing) {
@@ -1677,6 +1780,14 @@ TEST(PanelWebServer, LayoutAndParsing) {
   EXPECT_NE(std::find(mods.begin(), mods.end(), "http_ssl"), mods.end());
   EXPECT_NE(std::find(mods.begin(), mods.end(), "stream"), mods.end());
   EXPECT_EQ(std::find(mods.begin(), mods.end(), "dav"), mods.end());
+  // Addons are recognised from --add-module paths.
+  auto addonArgs = parseConfigureArgs(
+      "configure arguments: --prefix=/www/server/openresty --with-http_ssl_module "
+      "--add-module=/www/server/src/ngx_brotli-1.0.0rc --add-module=/www/server/src/echo-nginx-module-0.63\n");
+  auto addonMods = modulesFromArgs(addonArgs);
+  EXPECT_NE(std::find(addonMods.begin(), addonMods.end(), "http_ssl"), addonMods.end());
+  EXPECT_NE(std::find(addonMods.begin(), addonMods.end(), "brotli"), addonMods.end());
+  EXPECT_NE(std::find(addonMods.begin(), addonMods.end(), "echo"), addonMods.end());
 
   int64_t ts = 0;
   std::string note;
@@ -1705,6 +1816,22 @@ TEST(PanelWebServer, InstallScriptTargetsStaging) {
   EXPECT_NE(openresty.find("-Wl,-rpath,/www/server/openresty/luajit/lib"), std::string::npos);
   // OpenResty must never compile the bundled addons again.
   EXPECT_EQ(openresty.find("--add-module"), std::string::npos);
+
+  // Common addons compile into OpenResty (brotli needs Google's brotli sources);
+  // addons bundled by OpenResty are ignored even when requested.
+  auto orAddons = buildStagingScript("openresty", "1.27.1.2", fixedModules(), {"brotli", "echo"},
+                                     "/www/server/openresty.staging-1.27.1.2");
+  EXPECT_NE(orAddons.find("--add-module=/www/server/src/ngx_brotli-1.0.0rc"), std::string::npos);
+  EXPECT_NE(orAddons.find("brotli-1.1.0.tar.gz"), std::string::npos);
+  EXPECT_EQ(orAddons.find("echo-nginx-module"), std::string::npos);
+
+  // Custom modules: a local source directory and an archive URL both become --add-module.
+  auto custom = buildStagingScript("nginx", "1.26.3", fixedModules(), {}, "/www/server/nginx.staging-1.26.3",
+                                   {"/opt/nginx-foo", "https://example.com/mods/foo-1.0.tar.gz"});
+  EXPECT_NE(custom.find("--add-module=/opt/nginx-foo"), std::string::npos);
+  EXPECT_NE(custom.find("--add-module=/www/server/src/cm-foo-1.0-"), std::string::npos);
+  EXPECT_NE(custom.find("https://example.com/mods/foo-1.0.tar.gz"), std::string::npos);
+  EXPECT_NE(custom.find("tar xzf '/www/server/src/cm-foo-1.0-"), std::string::npos);
 
   auto unit = serviceUnitContent("openresty");
   EXPECT_NE(unit.find("ExecStart=/www/server/openresty/nginx/sbin/nginx"), std::string::npos);

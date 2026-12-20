@@ -4,6 +4,8 @@ import {
   NAlert,
   NButton,
   NCard,
+  NCheckbox,
+  NCheckboxGroup,
   NDataTable,
   NEmpty,
   NForm,
@@ -23,18 +25,40 @@ import {
   settingsApi,
   softwareApi,
   softwareStoreApi,
+  webserverApi,
   type AppStoreItem,
   type AppStoreSource,
+  type WebServerModuleCatalog,
 } from '../../api/modules'
 import { errorMessage } from '../../api/client'
+import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
+const tasks = useTaskStore()
 type Row = Record<string, any>
 
 const data = ref<Row | null>(null)
 const webserver = ref('auto')
 const loading = ref(false)
-const installer = reactive({ show: false, id: '', title: '', version: '22.12.0', busy: false })
+const installer = reactive({
+  show: false,
+  id: '',
+  title: '',
+  version: '22.12.0',
+  busy: false,
+  wsLoading: false,
+  wsCatalog: null as WebServerModuleCatalog | null,
+  wsVersions: [] as string[],
+  modules: [] as string[],
+  addons: [] as string[],
+  customModulesText: '',
+})
+const isWebInstaller = computed(() => installer.id === 'openresty' || installer.id === 'nginx')
+const isOpenRestyInstaller = computed(() => installer.id === 'openresty')
+const installerAddons = computed(() =>
+  (installer.wsCatalog?.addons || []).filter((a) => a.servers.includes(installer.id)),
+)
+const installerVersionOptions = computed(() => installer.wsVersions.map((v) => ({ label: v, value: v })))
 
 const storeLoading = ref(false)
 const storeSyncing = ref(false)
@@ -158,9 +182,10 @@ async function confirmStoreInstall() {
   if (!storeInstallModal.app) return
   storeInstallModal.busy = true
   try {
-    await softwareStoreApi.install(storeInstallModal.app.id, storeInstallModal.app.source_id)
-    message.success(`已创建 ${storeInstallModal.app.name} 安装任务，可在后台任务查看进度与日志`)
+    const r = await softwareStoreApi.install(storeInstallModal.app.id, storeInstallModal.app.source_id)
     storeInstallModal.show = false
+    message.success(`已创建 ${storeInstallModal.app.name} 安装任务`)
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('安装失败：' + errorMessage(e))
   } finally {
@@ -275,11 +300,42 @@ async function removeSource(src: AppStoreSource) {
   }
 }
 
+async function loadWebInstaller(id: string) {
+  installer.wsLoading = true
+  installer.wsCatalog = null
+  installer.wsVersions = []
+  installer.modules = []
+  installer.addons = []
+  const [catRes, verRes] = await Promise.allSettled([webserverApi.modules(), webserverApi.versions(id)])
+  if (installer.id !== id) return
+  if (catRes.status === 'fulfilled') {
+    installer.wsCatalog = catRes.value
+    installer.modules = [...catRes.value.defaults]
+    installer.addons = [...(catRes.value.addon_defaults?.[id] || [])]
+  } else {
+    message.error('读取模块目录失败：' + errorMessage(catRes.reason))
+  }
+  if (verRes.status === 'fulfilled') {
+    installer.wsVersions = verRes.value.upstream || []
+    installer.version = verRes.value.latest || installer.wsVersions[0] || ''
+  } else {
+    installer.version = ''
+    message.warning('读取上游版本失败，将按最新版本安装：' + errorMessage(verRes.reason))
+  }
+  installer.wsLoading = false
+}
+
 function openInstall(id: string) {
   installer.id = id
   installer.title = SERVICES.find((s) => s.id === id)?.name || id
-  installer.version = '22.12.0'
+  installer.version = id === 'nodejs' ? '22.12.0' : ''
+  installer.modules = []
+  installer.addons = []
+  installer.customModulesText = ''
+  installer.wsCatalog = null
+  installer.wsVersions = []
   installer.show = true
+  if (id === 'openresty' || id === 'nginx') void loadWebInstaller(id)
 }
 
 async function confirmInstall() {
@@ -287,9 +343,19 @@ async function confirmInstall() {
   try {
     const body: Row = { id: installer.id }
     if (installer.id === 'nodejs') body.version = installer.version
-    await softwareApi.install(body)
-    message.success('安装任务已创建，可在后台任务查看进度')
+    if (isWebInstaller.value) {
+      body.version = installer.version
+      body.modules = installer.modules
+      body.addons = installer.addons
+      body.custom_modules = installer.customModulesText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    }
+    const r = await softwareApi.install(body)
     installer.show = false
+    message.success('安装任务已创建')
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('安装失败：' + errorMessage(e))
   } finally {
@@ -320,8 +386,9 @@ async function uninstall(id: string) {
 
 async function installTool(pkg: string) {
   try {
-    await softwareApi.install({ id: 'tool', package: pkg })
+    const r = await softwareApi.install({ id: 'tool', package: pkg })
     message.success(`安装 ${pkg} 的任务已创建`)
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('安装失败：' + errorMessage(e))
   }
@@ -411,7 +478,7 @@ onMounted(refreshAll)
       <div>
         <h1 class="ws-page-title">软件商店</h1>
         <div class="ws-muted head-sub">
-          受控软件目录与远程应用商店源：安装与卸载均以任务形式执行，可在后台任务查看进度与日志。
+          受控软件目录与远程应用商店源：安装与卸载均以任务形式执行，发起安装后会自动打开任务中心并实时显示日志。
         </div>
       </div>
       <n-space :size="8">
@@ -619,14 +686,69 @@ onMounted(refreshAll)
       <n-data-table :columns="toolColumns" :data="data?.tools || []" :row-key="(r: Row) => r.id" size="small" />
     </n-card>
 
-    <n-modal v-model:show="installer.show" preset="card" :title="`安装 ${installer.title}`" style="width: min(440px, 94vw)">
+    <n-modal
+      v-model:show="installer.show"
+      preset="card"
+      :title="`安装 ${installer.title}`"
+      :style="{ width: isWebInstaller ? 'min(680px, 94vw)' : 'min(440px, 94vw)' }"
+    >
       <n-form label-placement="top">
         <n-form-item v-if="installer.id === 'nodejs'" label="版本号">
           <n-input v-model:value="installer.version" placeholder="例如 22.12.0" />
         </n-form-item>
-        <n-alert v-if="installer.id === 'openresty' || installer.id === 'nginx'" type="info" :show-icon="true">
-          将从上游获取最新可用版本并编译安装，耗时较长；安装完成后自动写入服务单元并启动。
-        </n-alert>
+        <template v-if="isWebInstaller">
+          <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
+            从上游下载源码并编译安装，耗时较长；安装完成后自动写入服务单元并启动。可按需选择常用扩展模块或添加自定义模块。
+          </n-alert>
+          <n-form-item label="版本">
+            <n-select
+              v-if="installer.wsVersions.length"
+              v-model:value="installer.version"
+              :options="installerVersionOptions"
+              filterable
+              placeholder="选择上游版本"
+            />
+            <n-input v-else v-model:value="installer.version" placeholder="留空安装最新版本，或输入版本号，例如 1.27.1.2" />
+          </n-form-item>
+          <n-form-item :label="`常用扩展模块（${installer.title}）`">
+            <div style="width: 100%">
+              <div v-if="isOpenRestyInstaller" class="ws-muted" style="font-size: 12px; margin-bottom: 4px">
+                OpenResty 已内置 echo / headers-more / set-misc，以下为可额外编译的常用第三方模块。
+              </div>
+              <n-checkbox-group v-model:value="installer.addons">
+                <div class="mod-grid">
+                  <div v-for="a in installerAddons" :key="a.id" class="mod-item">
+                    <n-checkbox :value="a.id" :label="a.name" />
+                    <div class="ws-muted mod-desc">{{ a.desc }}</div>
+                  </div>
+                </div>
+              </n-checkbox-group>
+            </div>
+          </n-form-item>
+          <n-form-item label="编译模块">
+            <n-checkbox-group v-model:value="installer.modules">
+              <div class="mod-grid">
+                <div v-for="m in installer.wsCatalog?.modules || []" :key="m.id" class="mod-item">
+                  <n-checkbox :value="m.id" :label="m.name" />
+                  <div class="ws-muted mod-desc">{{ m.desc }}</div>
+                </div>
+              </div>
+            </n-checkbox-group>
+          </n-form-item>
+          <n-form-item label="添加模块（自定义）">
+            <div style="width: 100%">
+              <n-input
+                v-model:value="installer.customModulesText"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                placeholder="每行一个：服务器上的源码目录绝对路径，例如 /root/nginx-http-concat；或 .tar.gz / .tgz / .zip 下载地址"
+              />
+              <div class="ws-muted" style="font-size: 12px; margin-top: 4px">
+                本地路径直接作为 --add-module 编译；下载地址会在编译前自动下载并解压到 /www/server/src 后编译。
+              </div>
+            </div>
+          </n-form-item>
+        </template>
         <n-alert v-if="installer.id === 'redis' || installer.id === 'docker'" type="info" :show-icon="true">
           通过系统软件源安装并设置开机自启。
         </n-alert>
@@ -634,7 +756,9 @@ onMounted(refreshAll)
       <template #footer>
         <n-space justify="end">
           <n-button quaternary @click="installer.show = false">取消</n-button>
-          <n-button type="primary" :loading="installer.busy" @click="confirmInstall">开始安装</n-button>
+          <n-button type="primary" :loading="installer.busy" :disabled="installer.wsLoading" @click="confirmInstall">
+            开始安装
+          </n-button>
         </n-space>
       </template>
     </n-modal>
@@ -647,7 +771,7 @@ onMounted(refreshAll)
     >
       <template v-if="storeInstallModal.app">
         <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
-          来源：{{ storeInstallModal.app.source_name }}。请确认以下脚本内容后再执行，安装过程可在后台任务查看实时日志。
+          来源：{{ storeInstallModal.app.source_name }}。请确认以下脚本内容后再执行，安装后会自动打开任务中心并实时显示日志。
         </n-alert>
         <pre class="script-pre ws-mono">{{ storeInstallModal.app.install_command || storeInstallModal.app.install_script_url }}</pre>
       </template>
@@ -766,5 +890,20 @@ onMounted(refreshAll)
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+.mod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px 12px;
+  width: 100%;
+}
+.mod-item {
+  min-width: 0;
+}
+.mod-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 2px;
+  padding-left: 24px;
 }
 </style>

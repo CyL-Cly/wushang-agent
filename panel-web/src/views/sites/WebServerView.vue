@@ -32,10 +32,12 @@ import {
 } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useThemeStore } from '../../stores/theme'
+import { useTaskStore } from '../../stores/tasks'
 import CodeEditor from '../../components/CodeEditor.vue'
 
 const message = useMessage()
 const theme = useThemeStore()
+const tasks = useTaskStore()
 const router = useRouter()
 
 const currentId = ref<string>('openresty')
@@ -52,6 +54,7 @@ const install = reactive({
   version: '',
   modules: [] as string[],
   addons: [] as string[],
+  customModulesText: '',
   submitting: false,
   taskId: '' as string,
 })
@@ -63,6 +66,20 @@ const installed = computed(() => !!status.value?.installed)
 const upstreamOptions = computed(() => (versions.value?.upstream || []).map((v) => ({ label: v, value: v })))
 const autostartOn = computed(() => status.value?.autostart === 'enabled')
 const isOpenResty = computed(() => currentId.value === 'openresty')
+const serverAddons = computed(() => (catalog.value?.addons || []).filter((a) => a.servers.includes(currentId.value)))
+
+function applyCatalogDefaults() {
+  if (!catalog.value) return
+  install.modules = [...catalog.value.defaults]
+  install.addons = [...(catalog.value.addon_defaults?.[currentId.value] || [])]
+}
+
+function parseCustomModules(): string[] {
+  return install.customModulesText
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
 
 async function loadActive() {
   try {
@@ -93,8 +110,7 @@ async function loadCatalog() {
   try {
     const c = await webserverApi.modules()
     catalog.value = c
-    install.modules = [...c.defaults]
-    install.addons = currentId.value === 'nginx' ? [...c.addons] : []
+    applyCatalogDefaults()
   } catch (e) {
     message.error('读取模块目录失败：' + errorMessage(e))
   }
@@ -135,10 +151,12 @@ async function submitInstall() {
       id: currentId.value,
       version: install.version,
       modules: install.modules,
-      addons: isOpenResty.value ? [] : install.addons,
+      addons: install.addons,
+      custom_modules: parseCustomModules(),
     })
     install.taskId = String(r.id || '')
-    message.success('安装任务已创建，可在后台任务查看进度')
+    message.success('安装任务已创建')
+    tasks.openTaskCenter(r)
   } catch (e) {
     message.error('创建安装任务失败：' + errorMessage(e))
   } finally {
@@ -259,9 +277,11 @@ async function restoreRevision(ts: number) {
 
 watch(currentId, async () => {
   install.taskId = ''
+  install.version = ''
   config.show = false
   revision.show = false
   output.value = ''
+  applyCatalogDefaults()
   await load()
 })
 
@@ -422,12 +442,17 @@ onMounted(async () => {
           <n-input v-else v-model:value="install.version" placeholder="手动输入版本号，例如 1.26.3" />
         </div>
         <div>
-          <div class="ws-muted field-label">第三方模块（仅 Nginx）</div>
-          <div v-if="isOpenResty" class="ws-muted">OpenResty 已内置 echo / headers-more / set-misc，无需重复编译。</div>
-          <n-checkbox-group v-else v-model:value="install.addons">
-            <n-space>
-              <n-checkbox v-for="a in catalog?.addons || []" :key="a" :value="a" :label="a" />
-            </n-space>
+          <div class="ws-muted field-label">常用扩展模块（{{ isOpenResty ? 'OpenResty' : 'Nginx' }}）</div>
+          <div v-if="isOpenResty" class="ws-muted" style="font-size: 12px; margin-bottom: 4px">
+            OpenResty 已内置 echo / headers-more / set-misc，以下为可额外编译的常用第三方模块。
+          </div>
+          <n-checkbox-group v-model:value="install.addons">
+            <div class="mod-grid">
+              <div v-for="a in serverAddons" :key="a.id" class="mod-item">
+                <n-checkbox :value="a.id" :label="a.name" />
+                <div class="ws-muted mod-desc">{{ a.desc }}</div>
+              </div>
+            </div>
           </n-checkbox-group>
         </div>
       </div>
@@ -441,6 +466,17 @@ onMounted(async () => {
           </div>
         </div>
       </n-checkbox-group>
+
+      <div class="ws-muted field-label" style="margin-top: 10px">添加模块（自定义）</div>
+      <n-input
+        v-model:value="install.customModulesText"
+        type="textarea"
+        :autosize="{ minRows: 2, maxRows: 5 }"
+        placeholder="每行一个：服务器上的源码目录绝对路径，例如 /root/nginx-http-concat；或 .tar.gz / .tgz / .zip 下载地址"
+      />
+      <div class="ws-muted" style="font-size: 12px; margin-top: 4px">
+        本地路径直接作为 --add-module 编译；下载地址会在编译前自动下载并解压到 /www/server/src 后编译。
+      </div>
 
       <n-space style="margin-top: 12px" align="center">
         <n-button type="primary" :loading="install.submitting" @click="submitInstall">编译安装并启用</n-button>

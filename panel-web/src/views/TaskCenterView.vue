@@ -50,7 +50,7 @@ onBeforeUnmount(() => window.removeEventListener('ws:refresh', onManualRefresh))
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">后台任务</h1>
-        <div class="ws-muted task-sub">软件安装、证书签发、备份等耗时操作统一在此展示进度与日志，服务重启后自动恢复可继续的任务</div>
+        <div class="ws-muted task-sub">软件安装、证书签发、备份等耗时操作统一在此展示进度与日志，进行中任务展开后日志实时刷新，服务重启后自动恢复可继续的任务</div>
       </div>
       <div class="task-tools">
         <n-input v-model:value="keyword" placeholder="搜索任务名称、类型或编号" clearable size="small" style="width: 220px">

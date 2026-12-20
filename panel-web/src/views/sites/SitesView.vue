@@ -23,8 +23,8 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw } from 'lucide-vue-next'
-import { certApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type Site } from '../../api/modules'
+import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX } from 'lucide-vue-next'
+import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type DnsZone, type Site, type SiteSelftestResult } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useThemeStore } from '../../stores/theme'
@@ -143,6 +143,100 @@ async function submitCreate() {
     message.error('创建失败：' + errorMessage(e))
   } finally {
     creator.saving = false
+  }
+}
+
+// ------------------------- 实测建站 -------------------------
+
+const selftest = reactive({
+  show: false,
+  running: false,
+  zones: [] as DnsZone[],
+  zoneId: null as number | null,
+  prefix: '',
+  ip: '',
+  ipLoading: false,
+  ipError: '',
+  verifyPublic: true,
+  keep: false,
+  result: null as SiteSelftestResult | null,
+  error: '',
+})
+
+const selftestDomain = computed(() => {
+  const zone = selftest.zones.find((z) => z.id === selftest.zoneId)
+  const prefix = selftest.prefix.trim().toLowerCase()
+  if (!zone || !prefix) return ''
+  return `${prefix}.${zone.domain}`
+})
+
+function randomPrefix() {
+  return 'wstest-' + Math.random().toString(16).slice(2, 8).padEnd(6, '0')
+}
+
+async function detectSelftestIp() {
+  selftest.ipLoading = true
+  selftest.ipError = ''
+  try {
+    const { ip } = await siteApi.dnsIp('public4')
+    selftest.ip = ip
+  } catch (e) {
+    selftest.ipError = errorMessage(e)
+  } finally {
+    selftest.ipLoading = false
+  }
+}
+
+async function openSelftest() {
+  selftest.show = true
+  selftest.running = false
+  selftest.result = null
+  selftest.error = ''
+  selftest.keep = false
+  selftest.verifyPublic = true
+  selftest.prefix = randomPrefix()
+  selftest.ip = ''
+  selftest.ipError = ''
+  try {
+    selftest.zones = (await dnsApi.zones()).filter((z) => z.authoritative && !z.lost)
+  } catch (e) {
+    selftest.zones = []
+    selftest.error = '加载托管域名失败：' + errorMessage(e)
+  }
+  selftest.zoneId = selftest.zones.length ? selftest.zones[0].id : null
+  await detectSelftestIp()
+}
+
+async function runSelftest() {
+  if (selftest.running) return
+  if (!selftest.zoneId) {
+    message.warning('请选择托管域名')
+    return
+  }
+  if (!selftest.prefix.trim()) {
+    message.warning('请填写子域名前缀')
+    return
+  }
+  selftest.running = true
+  selftest.result = null
+  selftest.error = ''
+  try {
+    const r = await siteApi.selftest({
+      zone_id: selftest.zoneId,
+      prefix: selftest.prefix.trim(),
+      ip: selftest.ip.trim(),
+      verify_public: selftest.verifyPublic,
+      keep: selftest.keep,
+    })
+    selftest.result = r
+    if (r.ok) message.success(r.kept ? '建站实测通过，站点已保留' : '建站实测通过，测试资源已清理')
+    else message.warning('建站实测未通过，请查看步骤详情')
+    await sites.run()
+  } catch (e) {
+    selftest.error = errorMessage(e)
+    message.error('实测建站失败：' + selftest.error)
+  } finally {
+    selftest.running = false
   }
 }
 
@@ -388,6 +482,10 @@ onMounted(async () => {
           <template #icon><RefreshCw :size="15" /></template>
           刷新
         </n-button>
+        <n-button secondary :disabled="!web?.installed" @click="openSelftest">
+          <template #icon><FlaskConical :size="15" /></template>
+          实测建站
+        </n-button>
         <n-button type="primary" :disabled="!web?.installed" @click="openCreate">
           <template #icon><Plus :size="15" /></template>
           新建站点
@@ -471,6 +569,95 @@ onMounted(async () => {
         <n-space justify="end">
           <n-button quaternary @click="creator.show = false">取消</n-button>
           <n-button type="primary" :disabled="!dnsReady" :loading="creator.saving" @click="submitCreate">创建</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 实测建站 -->
+    <n-modal v-model:show="selftest.show" preset="card" title="实测建站" style="width: min(620px, 94vw)">
+      <n-alert type="info" :show-icon="false" style="margin-bottom: 12px">
+        真实创建 DNS 解析与静态站点，验证本机与公网访问后自动清理（可选择保留），用于确认 Web 服务器、DNS 账号与站点链路正常。
+      </n-alert>
+      <n-form label-placement="top">
+        <n-form-item label="托管域名">
+          <n-select
+            v-model:value="selftest.zoneId"
+            :options="selftest.zones.map((z) => ({ label: `${z.domain}（${z.provider} · ${z.account_name || '默认账号'}）`, value: z.id }))"
+            :disabled="!selftest.zones.length || selftest.running"
+            placeholder="请先在域名管理中同步托管域名"
+          />
+        </n-form-item>
+        <n-form-item label="子域名前缀">
+          <n-input
+            v-model:value="selftest.prefix"
+            :disabled="selftest.running"
+            :input-props="{ 'aria-label': '子域名前缀' }"
+            placeholder="例如 wstest-abc123"
+          />
+        </n-form-item>
+        <n-form-item label="测试域名">
+          <n-input
+            :value="selftestDomain || '选择托管域名并填写前缀后自动生成'"
+            :input-props="{ 'aria-label': '测试域名' }"
+            readonly
+          />
+        </n-form-item>
+        <n-form-item label="解析目标 IP" :feedback="selftest.ipError" :validation-status="selftest.ipError ? 'error' : undefined">
+          <div style="display: flex; gap: 8px; width: 100%">
+            <n-input
+              v-model:value="selftest.ip"
+              :disabled="selftest.running"
+              :input-props="{ 'aria-label': '解析目标 IP' }"
+              :placeholder="selftest.ipLoading ? '正在探测本机公网 IP…' : '留空则自动探测本机公网 IPv4'"
+            />
+            <n-button :loading="selftest.ipLoading" :disabled="selftest.running" @click="detectSelftestIp">探测本机 IP</n-button>
+          </div>
+        </n-form-item>
+        <n-form-item label="公网校验">
+          <n-switch v-model:value="selftest.verifyPublic" :disabled="selftest.running" aria-label="公网校验" />
+          <span class="ws-muted" style="margin-left: 10px">等待公共 DNS 生效并验证公网 HTTP 访问（最多约 20 秒）</span>
+        </n-form-item>
+        <n-form-item label="保留测试资源">
+          <n-switch v-model:value="selftest.keep" :disabled="selftest.running" aria-label="保留测试资源" />
+          <span class="ws-muted" style="margin-left: 10px">关闭时实测结束会自动删除测试站点与 DNS 记录</span>
+        </n-form-item>
+      </n-form>
+      <n-alert v-if="selftest.result" :type="selftest.result.ok ? 'success' : 'warning'" :show-icon="true" style="margin-bottom: 12px">
+        <div>
+          实测{{ selftest.result.ok ? '通过' : '未通过' }} · {{ selftest.result.domain || '—' }} → {{ selftest.result.ip || '—' }}（{{ selftest.result.record_type || 'A' }}），耗时
+          {{ (selftest.result.duration_ms / 1000).toFixed(1) }} 秒
+        </div>
+        <div v-if="selftest.result.kept && selftest.result.url" style="margin-top: 4px">
+          站点已保留：<a :href="selftest.result.url" target="_blank" rel="noreferrer">{{ selftest.result.url }}</a>（站点 {{ selftest.result.site_name }}）
+        </div>
+      </n-alert>
+      <div v-if="selftest.result" class="selftest-steps">
+        <div v-for="step in selftest.result.steps" :key="step.id" class="selftest-step">
+          <CircleCheck v-if="step.ok" :size="16" style="color: #18a058; flex: none; margin-top: 2px" />
+          <CircleX v-else :size="16" style="color: #d03050; flex: none; margin-top: 2px" />
+          <div class="selftest-step-body">
+            <div class="selftest-step-title">
+              {{ step.title }}<span class="ws-muted" style="margin-left: 8px; font-weight: 400">{{ step.duration_ms }} ms</span>
+            </div>
+            <div class="ws-muted selftest-step-detail">{{ step.detail }}</div>
+          </div>
+        </div>
+      </div>
+      <n-alert v-if="!selftest.zones.length && !selftest.error" type="warning" :show-icon="true" style="margin-top: 12px">
+        还没有已同步的托管域名。请先到「域名管理 → DNS 账号」添加 DNS 账号，等待域名同步后再实测。
+      </n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button quaternary :disabled="selftest.running" @click="selftest.show = false">关闭</n-button>
+          <n-button
+            type="primary"
+            :loading="selftest.running"
+            :disabled="!web?.installed || !selftest.zones.length || !selftest.prefix.trim()"
+            @click="runSelftest"
+          >
+            <template #icon><FlaskConical :size="15" /></template>
+            {{ selftest.running ? '正在实测…' : '开始实测' }}
+          </n-button>
         </n-space>
       </template>
     </n-modal>
@@ -712,5 +899,29 @@ onMounted(async () => {
 }
 .history-row:last-child {
   border-bottom: none;
+}
+.selftest-steps {
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.selftest-step {
+  display: flex;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.selftest-step:last-child {
+  border-bottom: none;
+}
+.selftest-step-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.selftest-step-detail {
+  font-size: 12px;
+  margin-top: 2px;
+  word-break: break-all;
+  line-height: 1.5;
 }
 </style>

@@ -106,7 +106,8 @@ void afterWebServerInstalled(const std::string &which);
 // another installation for the same web server is still running.
 std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::string &version,
                                             const std::vector<std::string> &modules,
-                                            const std::vector<std::string> &addons, const std::string &user);
+                                            const std::vector<std::string> &addons,
+                                            const std::vector<std::string> &customModules, const std::string &user);
 // Copies an issued certificate (PEM files) onto a site and enables SSL for it.
 bool applySiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
                         std::string &err);

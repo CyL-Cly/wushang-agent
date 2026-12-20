@@ -184,6 +184,10 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   if (opt.email.empty()) s += "sed -i '/^ACCOUNT_EMAIL=/d' \"$ACME_HOME/account.conf\" 2>/dev/null || true\n";
   for (auto &[k, v] : dns::envFor(p, cred)) s += "export " + k + "=" + util::shellEscapeArg(v) + "\n";
   std::string plugin = dns::pluginFor(p, cred);
+  // acme.sh exits with 2 when a valid certificate is already present and not
+  // due for renewal (e.g. a retry after issuance succeeded but installing the
+  // exported files failed). That is not an error: continue to --install-cert.
+  s += "set +e\n";
   s += "\"$ACME\" --issue --dns " + util::shellEscapeArg(plugin) + " -d " + util::shellEscapeArg(opt.domain) +
        " -d " + util::shellEscapeArg("*." + opt.domain) + " --keylength " + util::shellEscapeArg(opt.keyType);
   // --force is only used when the operator explicitly asks for a re-issuance.
@@ -191,6 +195,9 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   if (!opt.email.empty()) s += " --accountemail " + util::shellEscapeArg(opt.email);
   s += opt.staging ? " --server letsencrypt_test" : " --server letsencrypt";
   s += " --home \"$ACME_HOME\"\n";
+  s += "ISSUE_RC=$?\n";
+  s += "set -e\n";
+  s += "[ \"$ISSUE_RC\" -eq 0 ] || [ \"$ISSUE_RC\" -eq 2 ] || exit \"$ISSUE_RC\"\n";
   s += "\"$ACME\" --install-cert -d " + util::shellEscapeArg(opt.domain) + " --key-file " +
        util::shellEscapeArg(outDir + "/privkey.pem") + " --fullchain-file " +
        util::shellEscapeArg(outDir + "/fullchain.pem") + " --reloadcmd " + util::shellEscapeArg(reloadCmd()) +
@@ -557,6 +564,10 @@ int planAutoIssue(const std::string &accountId, const std::string &user) {
     topt.payload = payload.dump();
     topt.resumable = true;
     topt.user = user;
+    // The CA occasionally answers a freshly created order with a stale 404
+    // ("No such authorization" / "Certificate not found"); a later attempt
+    // with the same order usually succeeds, so retry automatically.
+    topt.maxAttempts = 4;
     std::string name = (renew ? "续期证书 " : "申请证书 ") + domain;
     auto task = startTask(
         name, "ssl-issue", [opt](Task &t) { return issueDomain(t, opt); }, topt);
@@ -651,6 +662,7 @@ void startRenewalScheduler() {
             topt.payload = payload.dump();
             topt.resumable = true;
             topt.user = "system";
+            topt.maxAttempts = 4;
             startTask("续期证书 " + domain, "ssl-issue", [opt](Task &t) { return issueDomain(t, opt); }, topt);
           }
         }

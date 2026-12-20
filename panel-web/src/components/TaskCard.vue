@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NIcon, NProgress, NSpin, NTag, useMessage } from 'naive-ui'
 import { ChevronDown, ChevronRight, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
@@ -10,41 +10,93 @@ const props = defineProps<{ task: TaskItem; defaultOpen?: boolean }>()
 const emit = defineEmits<{ (e: 'changed'): void }>()
 const message = useMessage()
 
+// 展开中的进行中任务每秒拉取一次详情，日志随输出实时增长。
+const DETAIL_POLL_MS = 1000
+// 任务刚结束时稍等片刻再取最终日志，确保结束提示行已经写入。
+const FINAL_REFRESH_DELAY_MS = 200
+
 const expanded = ref(!!props.defaultOpen)
 const detail = ref<TaskDetail | null>(null)
 const loadingDetail = ref(false)
 const busy = ref('')
+const followLog = ref(true)
+const logPre = ref<HTMLElement | null>(null)
 
-const state = computed(() => taskStateKey(props.task))
-const label = computed(() => taskStateLabel(props.task))
-const tagType = computed(() => taskStateType(props.task))
-const progress = computed(() => Math.max(0, Math.min(100, Number(props.task.progress || 0))))
-const active = computed(() => isTaskActive(props.task))
-const succeeded = computed(() => isTaskSuccess(props.task))
+let detailTimer: number | null = null
+let detailBusy = false
+let detailSeq = 0
+
+// 展开时使用详情接口里更新的状态与进度，收起时退回列表数据。
+const current = computed<TaskItem>(() => (expanded.value && detail.value ? detail.value : props.task))
+const state = computed(() => taskStateKey(current.value))
+const label = computed(() => taskStateLabel(current.value))
+const tagType = computed(() => taskStateType(current.value))
+const progress = computed(() => Math.max(0, Math.min(100, Number(current.value.progress || 0))))
+const active = computed(() => isTaskActive(current.value))
+const succeeded = computed(() => isTaskSuccess(current.value))
 const logText = computed(() => detail.value?.log || '')
 const resultText = computed(() => detail.value?.result || '')
 const children = computed(() => detail.value?.children || [])
+const liveLogging = computed(() => expanded.value && active.value)
 
 const canCancel = computed(() => ['pending', 'running', 'retry_wait', 'paused'].includes(state.value))
 const canPause = computed(() => ['pending', 'running'].includes(state.value))
 const canResume = computed(() => state.value === 'paused')
 const canRetry = computed(() => ['failed', 'cancelled', 'interrupted'].includes(state.value))
 
-async function loadDetail() {
-  if (loadingDetail.value) return
-  loadingDetail.value = true
+async function loadDetail(showError = true) {
+  const id = props.task.id
+  if (detailBusy) return
+  detailBusy = true
+  const seq = ++detailSeq
+  if (!detail.value) loadingDetail.value = true
   try {
-    detail.value = await api.task(props.task.id)
+    const data = await api.task(id)
+    if (props.task.id === id && seq === detailSeq) detail.value = data
   } catch (e) {
-    message.error('获取任务详情失败：' + errorMessage(e))
+    if (showError) message.error('获取任务详情失败：' + errorMessage(e))
   } finally {
+    detailBusy = false
     loadingDetail.value = false
   }
 }
 
-async function toggle() {
+function shouldPoll(): boolean {
+  return expanded.value && (isTaskActive(props.task) || active.value)
+}
+
+function stopPolling() {
+  if (detailTimer !== null) {
+    window.clearTimeout(detailTimer)
+    detailTimer = null
+  }
+}
+
+function schedulePoll() {
+  stopPolling()
+  if (!shouldPoll()) return
+  detailTimer = window.setTimeout(async () => {
+    detailTimer = null
+    if (!shouldPoll()) return
+    if (!document.hidden) await loadDetail(false)
+    if (shouldPoll()) schedulePoll()
+  }, DETAIL_POLL_MS)
+}
+
+function scheduleFinalRefresh() {
+  stopPolling()
+  detailTimer = window.setTimeout(() => {
+    detailTimer = null
+    if (detailBusy) {
+      scheduleFinalRefresh()
+      return
+    }
+    void loadDetail(false)
+  }, FINAL_REFRESH_DELAY_MS)
+}
+
+function toggle() {
   expanded.value = !expanded.value
-  if (expanded.value) await loadDetail()
 }
 
 async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
@@ -62,6 +114,78 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
     busy.value = ''
   }
 }
+
+function onLogScroll() {
+  const el = logPre.value
+  if (!el) return
+  followLog.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+}
+
+watch(
+  () => props.task.id,
+  () => {
+    stopPolling()
+    detailSeq++
+    detail.value = null
+    followLog.value = true
+    if (expanded.value) {
+      void loadDetail()
+      schedulePoll()
+    }
+  },
+)
+
+watch(expanded, (open) => {
+  if (open) {
+    followLog.value = isTaskActive(props.task)
+    void loadDetail()
+    schedulePoll()
+  } else {
+    stopPolling()
+  }
+})
+
+// 仅监听状态值本身（列表每次刷新都会传入新对象，不能直接 watch 对象/数组）。
+const stateSig = computed(() => `${props.task.state ?? ''}:${props.task.status ?? ''}`)
+watch(stateSig, () => {
+  if (!expanded.value) return
+  if (isTaskActive(props.task)) {
+    schedulePoll()
+  } else {
+    // 任务从进行中变为结束：补一次最终详情（完整日志与结果），再停止轮询。
+    scheduleFinalRefresh()
+  }
+})
+
+// 新日志到达时保持贴底；用户手动上翻查看历史后不再强行拉回底部。
+watch(
+  () => [expanded.value, logText.value] as const,
+  async (curr, prev) => {
+    const open = curr[0]
+    const text = curr[1]
+    if (!open) return
+    const wasOpen = prev ? prev[0] : false
+    const prevText = prev ? prev[1] : ''
+    if (wasOpen && text === prevText) return
+    await nextTick()
+    const el = logPre.value
+    if (!el) return
+    if (!wasOpen) followLog.value = active.value
+    if (followLog.value) el.scrollTop = el.scrollHeight
+  },
+)
+
+onMounted(() => {
+  if (expanded.value) {
+    followLog.value = isTaskActive(props.task)
+    void loadDetail()
+    schedulePoll()
+  }
+})
+
+onBeforeUnmount(() => {
+  stopPolling()
+})
 </script>
 
 <template>
@@ -98,19 +222,22 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
     </div>
 
     <div v-if="expanded" class="task-detail">
-      <n-spin :show="loadingDetail">
+      <n-spin :show="loadingDetail && !detail">
         <div class="task-detail-grid">
-          <div><span class="ws-muted">开始：</span>{{ formatTime(task.started) }}</div>
-          <div><span class="ws-muted">结束：</span>{{ formatTime(task.finished) }}</div>
-          <div v-if="task.retry_at && state === 'retry_wait'"><span class="ws-muted">下次重试：</span>{{ formatTime(task.retry_at) }}</div>
+          <div><span class="ws-muted">开始：</span>{{ formatTime(current.started) }}</div>
+          <div><span class="ws-muted">结束：</span>{{ formatTime(current.finished) }}</div>
+          <div v-if="current.retry_at && state === 'retry_wait'"><span class="ws-muted">下次重试：</span>{{ formatTime(current.retry_at) }}</div>
         </div>
         <div v-if="resultText" class="task-block">
           <div class="task-block-title ws-muted">结果</div>
           <pre class="task-pre">{{ resultText }}</pre>
         </div>
         <div class="task-block">
-          <div class="task-block-title ws-muted">日志</div>
-          <pre v-if="logText" class="task-pre">{{ logText }}</pre>
+          <div class="task-block-title ws-muted task-block-head">
+            <span>日志</span>
+            <span v-if="liveLogging" class="task-live"><i class="task-live-dot" />实时刷新中</span>
+          </div>
+          <pre v-if="logText" ref="logPre" class="task-pre" @scroll.passive="onLogScroll">{{ logText }}</pre>
           <div v-else class="ws-muted task-empty">暂无日志输出</div>
         </div>
         <div v-if="children.length" class="task-block">
@@ -198,6 +325,33 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
 .task-block-title {
   font-size: 12px;
   margin-bottom: 4px;
+}
+.task-block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.task-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #16a34a;
+}
+.task-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  animation: task-live-pulse 1.2s ease-in-out infinite;
+}
+@keyframes task-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
 }
 .task-pre {
   margin: 0;

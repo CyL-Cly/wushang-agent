@@ -316,13 +316,30 @@ Response webModules(Request &req) {
     arr.push(j);
   }
   Json addons = Json::array();
-  for (const auto &a : addonCatalog()) addons.push(a);
+  for (const auto &a : addonCatalog()) {
+    Json j = Json::object();
+    j["id"] = a.id;
+    j["name"] = a.name;
+    j["desc"] = a.desc;
+    Json servers = Json::array();
+    if (a.nginx) servers.push("nginx");
+    if (a.openresty) servers.push("openresty");
+    j["servers"] = servers;
+    addons.push(j);
+  }
   Json j = Json::object();
   j["modules"] = arr;
   j["addons"] = addons;
   Json defs = Json::array();
   for (const auto &m : fixedModules()) defs.push(m);
   j["defaults"] = defs;
+  Json addonDefaults = Json::object();
+  for (const char *sid : {"openresty", "nginx"}) {
+    Json list = Json::array();
+    for (const auto &a : fixedAddons(sid)) list.push(a);
+    addonDefaults[sid] = list;
+  }
+  j["addon_defaults"] = addonDefaults;
   return Response::ok(j);
 }
 
@@ -331,12 +348,14 @@ Response webInstall(Request &req) {
   std::string id = body.at("id").str();
   check(validId(id), "id 只能是 openresty 或 nginx");
   std::string version = util::trim(body.at("version").str(""));
-  std::vector<std::string> modules, addons;
+  std::vector<std::string> modules, addons, customModules;
   if (body.contains("modules") && body.at("modules").isArray())
     for (const auto &m : body.at("modules").arr()) modules.push_back(m.str());
   if (body.contains("addons") && body.at("addons").isArray())
     for (const auto &a : body.at("addons").arr()) addons.push_back(a.str());
-  auto task = startWebServerInstall(id, version, modules, addons, req.user);
+  if (body.contains("custom_modules") && body.at("custom_modules").isArray())
+    for (const auto &m : body.at("custom_modules").arr()) customModules.push_back(m.str());
+  auto task = startWebServerInstall(id, version, modules, addons, customModules, req.user);
   check(task != nullptr, "该软件已有安装任务正在执行，请等待其完成");
   auditLog("webserver.install", id, "ok", version, &req);
   return Response::ok(taskToJson(*task));
@@ -575,7 +594,8 @@ Response siteConfigRestore(Request &req) {
 
 std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::string &versionIn,
                                             const std::vector<std::string> &modulesIn,
-                                            const std::vector<std::string> &addonsIn, const std::string &user) {
+                                            const std::vector<std::string> &addonsIn,
+                                            const std::vector<std::string> &customModulesIn, const std::string &user) {
   check(validId(id), "id 只能是 openresty 或 nginx");
   std::string version = util::trim(versionIn);
   if (version.empty()) {
@@ -587,9 +607,12 @@ std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::st
   check(validVersion(version), "版本号无效");
   auto modules = sanitizeModules(modulesIn);
   auto addons = sanitizeAddons(id, addonsIn);
+  std::vector<std::string> customModules;
+  std::string customErr;
+  check(normalizeCustomModules(customModulesIn, customModules, customErr), customErr);
   std::string staging = stagingPrefixOf(id, version);
   std::string stagedRoot = stagingRootOf(id, version);
-  std::string script = buildStagingScript(id, version, modules, addons, staging);
+  std::string script = buildStagingScript(id, version, modules, addons, staging, customModules);
 
   TaskOptions opt;
   opt.lockKey = "software:" + id;

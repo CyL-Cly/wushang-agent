@@ -17,12 +17,26 @@ struct ModuleInfo {
   const char *desc;
 };
 
+// Third-party addons that are downloaded and compiled in. `nginx` / `openresty`
+// record which server accepts them: OpenResty bundles echo / headers-more /
+// set-misc, so those are Nginx-only. `match` identifies the module in
+// --add-module paths (used to report the enabled addons of an installed build).
+struct AddonInfo {
+  const char *id;
+  const char *name;
+  const char *desc;
+  bool nginx;
+  bool openresty;
+  const char *match;
+};
+
 // Compile-time modules the panel knows how to enable.
 const std::vector<ModuleInfo> &moduleCatalog();
-// Third party addons that are downloaded and compiled in (plain Nginx only).
-const std::vector<std::string> &addonCatalog();
+const std::vector<AddonInfo> &addonCatalog();
 bool knownModule(const std::string &id);
 bool knownAddon(const std::string &id);
+// True when the addon exists and can be compiled into the given server.
+bool addonAvailable(const std::string &serverId, const std::string &addonId);
 
 std::vector<std::string> defaultModules();
 // Fixed configuration used when the caller does not pick modules explicitly.
@@ -32,6 +46,14 @@ std::vector<std::string> fixedAddons(const std::string &id);
 // nothing valid is left.
 std::vector<std::string> sanitizeModules(const std::vector<std::string> &in);
 std::vector<std::string> sanitizeAddons(const std::string &id, const std::vector<std::string> &in);
+
+// Custom modules ("添加模块"): either a source directory that already exists on
+// the server (absolute path) or an archive URL (.tar.gz / .tgz / .zip) fetched
+// and unpacked during the build.
+bool validCustomModule(const std::string &spec);
+// Trims, strips a leading "--add-module=", validates and de-duplicates. Returns
+// false and fills err for the first invalid entry.
+bool normalizeCustomModules(const std::vector<std::string> &in, std::vector<std::string> &out, std::string &err);
 
 bool validVersion(const std::string &v);
 // Numeric segment comparison; returns <0, 0 or >0.
@@ -74,12 +96,14 @@ std::vector<std::string> modulesFromArgs(const std::vector<std::string> &args);
 // Release list published upstream (openresty.org / nginx.org), newest first.
 std::vector<std::string> upstreamVersions(const std::string &id, std::string &err);
 std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &addLine);
+std::string buildCustomModuleCmd(const std::vector<std::string> &customModules, std::string &addLine);
 std::string buildFlags(const std::vector<std::string> &modules);
 // Compiles the requested version into `stagingPrefix` (never touches the
 // active tree) and returns the shell script to run.
 std::string buildStagingScript(const std::string &id, const std::string &version,
                                const std::vector<std::string> &modules,
-                               const std::vector<std::string> &addons, const std::string &stagingPrefix);
+                               const std::vector<std::string> &addons, const std::string &stagingPrefix,
+                               const std::vector<std::string> &customModules = {});
 std::string serviceUnitContent(const std::string &id);
 
 // ------------------------- configuration history -------------------------

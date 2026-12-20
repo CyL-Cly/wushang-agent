@@ -10,7 +10,10 @@
 #include "sites/web.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
 #include <chrono>
+#include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -170,6 +173,450 @@ Response siteDnsIp(Request &req) {
   Json result = Json::object();
   result["ip"] = ip;
   return Response::ok(result);
+}
+
+// ------------------------- live site selftest -------------------------
+//
+// Creates a real static site together with its DNS record, verifies it is
+// served locally and (when possible) from the public network, then removes the
+// temporary resources unless the operator asked to keep them. Every step is
+// reported individually so a failure points at the exact stage.
+
+namespace {
+
+constexpr const char *kSelftestMarker = "建站实测成功";
+
+size_t selftestWriteCb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+  auto *out = static_cast<std::string *>(userdata);
+  const size_t n = size * nmemb;
+  const size_t room = out->size() < 65536 ? 65536 - out->size() : 0;
+  if (room > 0) out->append(ptr, std::min(n, room));
+  return n;
+}
+
+bool selftestHttpGet(const std::string &url, const std::string &accept, std::string &body, std::string &err,
+                     int timeoutSec) {
+  CURL *c = curl_easy_init();
+  if (!c) {
+    err = "初始化 HTTP 客户端失败";
+    return false;
+  }
+  struct curl_slist *headers = nullptr;
+  if (!accept.empty()) headers = curl_slist_append(headers, ("Accept: " + accept).c_str());
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(c, CURLOPT_PROXY, "");
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(std::min(timeoutSec, 4)));
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, long(timeoutSec));
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "WushangPanel-SiteSelfTest/1.0");
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, selftestWriteCb);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+  CURLcode rc = curl_easy_perform(c);
+  long status = 0;
+  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+  curl_easy_cleanup(c);
+  if (headers) curl_slist_free_all(headers);
+  if (rc != CURLE_OK) {
+    err = curl_easy_strerror(rc);
+    return false;
+  }
+  if (status < 200 || status >= 300) {
+    err = "HTTP " + std::to_string(status);
+    return false;
+  }
+  return true;
+}
+
+struct DohAnswer {
+  bool answered = false;
+  std::vector<std::string> values;
+  std::string error;
+};
+
+// Asks public DNS-over-HTTPS resolvers what `host` currently resolves to.
+// Cloudflare is tried first and Google is the fallback.
+DohAnswer selftestResolvePublic(const std::string &host, const std::string &type) {
+  DohAnswer out;
+  const int qtype = type == "AAAA" ? 28 : 1;
+  const std::vector<std::pair<std::string, std::string>> endpoints = {
+      {"https://cloudflare-dns.com/dns-query?name=" + util::urlEncode(host) + "&type=" + std::to_string(qtype),
+       "application/dns-json"},
+      {"https://dns.google/resolve?name=" + util::urlEncode(host) + "&type=" + std::to_string(qtype),
+       "application/json"},
+  };
+  std::string lastErr = "未知错误";
+  for (const auto &[url, accept] : endpoints) {
+    std::string body, err;
+    if (!selftestHttpGet(url, accept, body, err, 6)) {
+      lastErr = err;
+      continue;
+    }
+    Json j = Json::parseOr(body, Json::object());
+    if (!j.isObject()) {
+      lastErr = "响应格式无效";
+      continue;
+    }
+    for (const auto &a : j.at("Answer").arr()) {
+      if (int(a.at("type").asInt(0)) != qtype) continue;
+      const std::string v = util::trim(a.at("data").str());
+      if (!v.empty()) out.values.push_back(v);
+    }
+    if (!out.values.empty()) {
+      out.answered = true;
+      return out;
+    }
+    const int status = int(j.at("Status").asInt(0));
+    out.error = status == 3 ? "NXDOMAIN（域名不存在）"
+                            : (status != 0 ? "DNS 状态码 " + std::to_string(status) : "尚无解析答案");
+    return out;
+  }
+  out.error = "公共 DNS 查询失败：" + lastErr;
+  return out;
+}
+
+bool selftestIsIp(const std::string &value, bool &v6) {
+  in_addr v4{};
+  in6_addr v6addr{};
+  if (inet_pton(AF_INET, value.c_str(), &v4) == 1) {
+    v6 = false;
+    return true;
+  }
+  if (inet_pton(AF_INET6, value.c_str(), &v6addr) == 1) {
+    v6 = true;
+    return true;
+  }
+  return false;
+}
+
+} // namespace
+
+Response sitesSelftest(Request &req) {
+  auto body = req.json();
+  const int64_t started = util::nowMs();
+  Json steps = Json::array();
+  Json data = Json::object();
+  const bool keep = body.at("keep").asBool(false);
+  const bool verifyPublic = body.contains("verify_public") ? body.at("verify_public").asBool(true) : true;
+  int waitSec = int(body.at("wait_seconds").asInt(20));
+  if (waitSec < 0) waitSec = 0;
+  if (waitSec > 60) waitSec = 60;
+  data["domain"] = "";
+  data["ip"] = "";
+  data["record_type"] = "";
+  data["keep"] = keep;
+  data["kept"] = false;
+  data["url"] = "";
+  data["site_id"] = 0;
+  data["site_name"] = "";
+  data["duration_ms"] = 0;
+  data["steps"] = steps;
+
+  auto addStep = [&](const std::string &id, const std::string &title, bool ok, const std::string &detail,
+                     int64_t begin) {
+    Json st = Json::object();
+    st["id"] = id;
+    st["title"] = title;
+    st["ok"] = ok;
+    st["detail"] = detail;
+    st["duration_ms"] = static_cast<int64_t>(util::nowMs() - begin);
+    steps.push(st);
+  };
+  auto finish = [&]() -> Response {
+    bool allOk = true;
+    for (const auto &s : steps.arr())
+      if (!s.at("ok").asBool()) allOk = false;
+    data["ok"] = allOk;
+    data["steps"] = steps;
+    data["duration_ms"] = static_cast<int64_t>(util::nowMs() - started);
+    return Response::ok(data);
+  };
+
+  // 1. Target domain and the managed DNS zone that hosts it.
+  int64_t t0 = util::nowMs();
+  std::string domain = util::lower(util::trim(body.at("domain").str()));
+  while (!domain.empty() && domain.back() == '.') domain.pop_back();
+  dns::ZoneRef zone;
+  std::string err;
+  if (domain.empty()) {
+    std::string zoneRow;
+    if (body.contains("zone_id")) {
+      const Json &zv = body.at("zone_id");
+      zoneRow = zv.isNumber() ? std::to_string(zv.asInt()) : util::trim(zv.str());
+    }
+    if (zoneRow.empty()) {
+      auto rows = db().query("SELECT id FROM dns_zones WHERE lost=0 AND authoritative=1 AND domain<>'' ORDER BY id LIMIT 1");
+      if (rows.empty()) {
+        addStep("domain", "域名与托管区域", false,
+                "没有可用的托管域名，请先在「域名管理」添加 DNS 账号并同步", t0);
+        return finish();
+      }
+      zoneRow = rows[0].get("id");
+    }
+    if (!dns::loadZone(zoneRow, zone, err)) {
+      addStep("domain", "域名与托管区域", false, "托管域名不可用：" + err, t0);
+      return finish();
+    }
+    std::string prefix = util::lower(util::trim(body.at("prefix").str()));
+    if (prefix.empty()) prefix = "wstest-" + util::lower(util::randomHex(3));
+    bool prefixOk = !prefix.empty() && prefix.size() <= 50 && prefix.front() != '-' && prefix.back() != '-';
+    for (char c : prefix)
+      if (!(std::isalnum((unsigned char)c) || c == '-')) prefixOk = false;
+    if (!prefixOk) {
+      addStep("domain", "域名与托管区域", false, "子域名前缀只能包含字母、数字和连字符，长度不超过 50", t0);
+      return finish();
+    }
+    domain = prefix + "." + zone.domain;
+  } else {
+    bool valid = !domain.empty() && domain.size() <= 253 && domain.find("..") == std::string::npos &&
+                 domain.find('*') == std::string::npos && domain.find('/') == std::string::npos &&
+                 domain.find(':') == std::string::npos && domain.find('.') != std::string::npos;
+    for (char c : domain)
+      if (!(std::isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_')) valid = false;
+    if (!valid) {
+      addStep("domain", "域名与托管区域", false, "域名格式无效，请填写不含端口和通配符的主机名，如 test.example.com", t0);
+      return finish();
+    }
+    if (!dns::findZoneForHost(domain, zone, err)) {
+      addStep("domain", "域名与托管区域", false, err, t0);
+      return finish();
+    }
+  }
+  data["domain"] = domain;
+  addStep("domain", "域名与托管区域", true, domain + " 属于托管域名 " + zone.domain + "（" + zone.provider + "）", t0);
+
+  // 2. Web server present and running.
+  t0 = util::nowMs();
+  auto ws = detectWebServer();
+  if (!ws.installed) {
+    addStep("web", "Web 服务器", false, "尚未安装 OpenResty 或 Nginx，请先到软件商店安装", t0);
+    return finish();
+  }
+  bool startedNow = false;
+  try {
+    if (webPid(ws) == 0) {
+      reloadWeb(ws, true);
+      startedNow = true;
+    }
+  } catch (const std::exception &e) {
+    addStep("web", "Web 服务器", false, std::string("Web 服务器启动/检查失败：") + e.what(), t0);
+    return finish();
+  }
+  if (webPid(ws) == 0) {
+    addStep("web", "Web 服务器", false, ws.display + " 启动后仍未运行", t0);
+    return finish();
+  }
+  addStep("web", "Web 服务器", true,
+          ws.display + " 运行中（PID " + std::to_string(webPid(ws)) + (startedNow ? "，已自动启动" : "") + "）", t0);
+
+  // 3. Target address + DNS record.
+  t0 = util::nowMs();
+  std::string ip = util::trim(body.at("ip").str());
+  bool v6 = false;
+  if (ip.empty()) {
+    std::string detectErr;
+    ip = dns::detectAddress("public4", "", "A", detectErr);
+    if (ip.empty()) {
+      addStep("dns", "创建 DNS 解析", false, "未填写目标 IP，且自动探测本机公网 IPv4 失败：" + detectErr, t0);
+      return finish();
+    }
+  }
+  if (!selftestIsIp(ip, v6)) {
+    addStep("dns", "创建 DNS 解析", false, "目标 IP 格式无效：" + ip, t0);
+    return finish();
+  }
+  const std::string recordType = v6 ? "AAAA" : "A";
+  data["ip"] = ip;
+  data["record_type"] = recordType;
+
+  dns::Record rec;
+  rec.type = recordType;
+  rec.name = domain;
+  rec.value = ip;
+  rec.ttl = 60;
+  rec.proxied = 0; // DNS only: verification must hit the origin server directly.
+  std::vector<dns::Record> existing;
+  if (!dns::refreshRecords(zone, existing, err)) {
+    addStep("dns", "创建 DNS 解析", false, "读取现有 DNS 记录失败：" + err, t0);
+    return finish();
+  }
+  auto conflicts = dns::detectConflicts(existing, rec, "");
+  if (!conflicts.empty()) {
+    addStep("dns", "创建 DNS 解析", false, conflicts[0].detail, t0);
+    return finish();
+  }
+  bool recordCreated = false;
+  if (!dns::createRecord(zone, rec, req.user, err)) {
+    addStep("dns", "创建 DNS 解析", false, "创建 " + recordType + " 记录失败：" + err, t0);
+    return finish();
+  }
+  recordCreated = true;
+  addStep("dns", "创建 DNS 解析", true, "已创建 " + recordType + " 记录 " + domain + " → " + ip + "（TTL 60，未开启代理）", t0);
+
+  // 4. Create the static site (same model as POST /api/sites).
+  t0 = util::nowMs();
+  int64_t siteId = 0;
+  std::string siteName;
+  try {
+    Site s;
+    s.type = "static";
+    s.enabled = 1;
+    s.created = util::nowSec();
+    s.settings = defaultSettings();
+    Json siteBody = Json::object();
+    Json doms = Json::array();
+    doms.push(domain);
+    siteBody["domains"] = doms;
+    siteBody["type"] = "static";
+    siteBody["remark"] = "建站实测（自动创建）";
+    s.domains = parseDomains(siteBody);
+    s.name = util::sanitizeName(domain);
+    if (!db().query("SELECT id FROM sites WHERE name=?", {s.name}).empty())
+      s.name = util::sanitizeName(domain + "-" + util::randomHex(2));
+    fillFromBody(s, siteBody);
+    util::mkdirp(s.root);
+    const std::string html =
+        "<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>建站实测 · " + domain +
+        "</title></head><body style=\"font-family:sans-serif;text-align:center;padding:80px\">"
+        "<h1>" + kSelftestMarker + "</h1><p>" + domain + " → " + ip +
+        "</p><p>由 Wushang Panel 建站实测自动创建，可随时删除。</p></body></html>\n";
+    check(util::writeFileAtomic(s.root + "/index.html", html, 0644), "无法写入站点首页文件");
+    insertSite(s);
+    siteId = s.id;
+    siteName = s.name;
+    try {
+      applySite(s, ws);
+    } catch (...) {
+      // applySite already rolled the config file back; drop the database row too.
+      deleteSite(s.id);
+      siteId = 0;
+      throw;
+    }
+    recordSiteHistory(ws, s, "create", req.user);
+  } catch (const std::exception &e) {
+    addStep("site", "创建站点", false, std::string("创建站点失败：") + e.what(), t0);
+  }
+  if (siteId == 0) {
+    if (!steps.arr().empty() && steps.arr().back().at("id").str() == "site") return finish(); // step already recorded
+    addStep("site", "创建站点", false, "创建站点失败", t0);
+    return finish();
+  }
+  data["site_id"] = siteId;
+  data["site_name"] = siteName;
+  addStep("site", "创建站点", true, "已创建静态站点 " + siteName + "（目录 " + std::string(kWebRoot) + "/" + siteName + "，配置已测试并重载）", t0);
+
+  bool siteOk = true;
+  // 5. Local HTTP check: connect to loopback with the site's Host header.
+  t0 = util::nowMs();
+  auto local = dns::probeTarget("http", "127.0.0.1", 80, domain, "/", "200", kSelftestMarker, 6);
+  if (local.ok) {
+    addStep("http_local", "本机 HTTP 校验", true,
+            "127.0.0.1:80（Host: " + domain + "）返回 200，页面包含「" + kSelftestMarker + "」（" +
+                std::to_string(local.latencyMs) + " ms）",
+            t0);
+  } else {
+    siteOk = false;
+    addStep("http_local", "本机 HTTP 校验", false,
+            "本机访问失败：" + local.error + (local.statusCode ? "（HTTP " + std::to_string(local.statusCode) + "）" : ""),
+            t0);
+  }
+
+  // 6. Public DNS answer (DoH) and public HTTP reachability.
+  if (verifyPublic && siteOk) {
+    t0 = util::nowMs();
+    bool resolved = false;
+    DohAnswer last;
+    const int64_t deadline = util::nowMs() + static_cast<int64_t>(waitSec) * 1000;
+    while (true) {
+      last = selftestResolvePublic(domain, recordType);
+      if (last.answered && std::find(last.values.begin(), last.values.end(), ip) != last.values.end()) {
+        resolved = true;
+        break;
+      }
+      if (util::nowMs() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+    if (resolved) {
+      addStep("dns_public", "公网 DNS 校验", true,
+              "公共 DNS（DoH）已解析到 " + ip + "（" + std::to_string(util::nowMs() - t0) + " ms）", t0);
+    } else {
+      std::string got = last.values.empty() ? (last.error.empty() ? "无解析结果" : last.error) : util::join(last.values, ", ");
+      addStep("dns_public", "公网 DNS 校验", false,
+              "等待 " + std::to_string(waitSec) + " 秒后公共 DNS 仍未解析到 " + ip + "（当前：" + got +
+                  "；权威记录已创建，稍后会自动生效）",
+              t0);
+    }
+    if (resolved) {
+      t0 = util::nowMs();
+      auto pub = dns::probeTarget("http", ip, 80, domain, "/", "200", kSelftestMarker, 8);
+      if (pub.ok) {
+        addStep("http_public", "公网 HTTP 校验", true,
+                "通过公网 " + ip + ":80 访问 http://" + domain + "/ 返回 200，页面包含「" + kSelftestMarker + "」（" +
+                    std::to_string(pub.latencyMs) + " ms）",
+                t0);
+      } else {
+        addStep("http_public", "公网 HTTP 校验", false,
+                "公网访问失败：" + pub.error + (pub.statusCode ? "（HTTP " + std::to_string(pub.statusCode) + "）" : "") +
+                    "。请检查服务器安全组/防火墙是否放行 80 端口",
+                t0);
+      }
+    }
+  }
+
+  data["url"] = "http://" + domain + "/";
+  if (keep) {
+    data["kept"] = true;
+    addStep("keep", "保留测试资源", true, "已保留站点与 DNS 记录：" + data["url"].str(), util::nowMs());
+    auditLog("site.selftest", "site:" + std::to_string(siteId), "ok", domain + " 建站实测（保留）", &req);
+    return finish();
+  }
+
+  // 7. Remove the temporary site and DNS record.
+  t0 = util::nowMs();
+  std::vector<std::string> cleanErrors;
+  try {
+    auto s = loadSite(std::to_string(siteId));
+    ::unlink(siteFile(ws, s.name).c_str());
+    ::unlink(htpasswdFile(ws, s.name).c_str());
+    deleteSite(s.id);
+    util::execArgs({"rm", "-rf", certsDir() + "/" + s.name}, 10);
+    reloadWeb(ws);
+    data["site_id"] = 0;
+    data["site_name"] = "";
+  } catch (const std::exception &e) {
+    cleanErrors.push_back(std::string("删除站点失败：") + e.what());
+  }
+  if (recordCreated) {
+    try {
+      std::vector<dns::Record> live;
+      std::string derr;
+      if (!dns::refreshRecords(zone, live, derr)) {
+        cleanErrors.push_back("刷新 DNS 记录失败：" + derr);
+      } else {
+        bool removed = false;
+        for (const auto &r : live) {
+          if (r.name == domain && r.type == recordType && r.value == ip) {
+            if (dns::deleteRecord(zone, r.id, ip, req.user, derr)) removed = true;
+            else cleanErrors.push_back("删除 DNS 记录失败：" + derr);
+            break;
+          }
+        }
+        if (!removed && cleanErrors.empty()) cleanErrors.push_back("未找到刚创建的 DNS 记录，无法删除");
+      }
+    } catch (const std::exception &e) {
+      cleanErrors.push_back(std::string("删除 DNS 记录异常：") + e.what());
+    }
+  }
+  if (cleanErrors.empty()) {
+    addStep("cleanup", "清理测试资源", true, "已删除测试站点与 DNS 记录（" + domain + "）", t0);
+  } else {
+    addStep("cleanup", "清理测试资源", false, "部分测试资源未清理：" + util::join(cleanErrors, "；"), t0);
+  }
+  auditLog("site.selftest", "domain:" + domain, cleanErrors.empty() && steps.arr().back().at("ok").asBool() ? "ok" : "warn",
+           "建站实测：" + domain, &req);
+  data["url"] = "";
+  return finish();
 }
 
 Response sitesCreate(Request &req) {
@@ -926,6 +1373,7 @@ void registerSiteRoutes() {
   r.add("GET", "/api/sites", sitesList);
   r.add("POST", "/api/sites", sitesCreate);
   r.add("POST", "/api/sites/dns-ip", siteDnsIp);
+  r.add("POST", "/api/sites/selftest", sitesSelftest);
   r.add("GET", "/api/sites/:id", sitesDetail);
   r.add("POST", "/api/sites/:id", sitesUpdate);
   r.add("POST", "/api/sites/:id/action", sitesAction);

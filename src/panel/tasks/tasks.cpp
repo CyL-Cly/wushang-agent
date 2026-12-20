@@ -560,7 +560,11 @@ std::vector<Json> listTasks() {
   {
     std::lock_guard lock(g_mu);
     for (auto &[id, t] : g_tasks) {
-      out.push_back(taskToJson(*t));
+      Json j = taskToJson(*t);
+      // The task list is polled frequently; logs are streamed through the
+      // detail endpoint so each list response stays small.
+      j["log"] = "";
+      out.push_back(std::move(j));
       seen.insert(id);
     }
   }
