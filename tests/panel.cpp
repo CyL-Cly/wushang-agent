@@ -10,6 +10,7 @@
 #include "dns/records.hpp"
 #include "dns/sync.hpp"
 #include "migrations.hpp"
+#include "monitor.hpp"
 #include "sites/baota.hpp"
 #include "sites/model.hpp"
 #include "sites/proxy.hpp"
@@ -2895,4 +2896,30 @@ TEST(PanelBootstrap, RandomPortRangePersistenceAndOverride) {
     throw;
   }
   restore();
+}
+
+TEST(PanelMonitor, FilterAndSortLocalAddressesSkipsLoopbackAndOrdersPrimaryFirst) {
+  std::vector<NetAddrCandidate> candidates = {
+      {"lo", "127.0.0.1", false, true, true},
+      {"eth0", "127.0.0.1", false, false, true},
+      {"eth0", "127.0.1.1", false, false, true},
+      {"lo", "::1", true, true, true},
+      {"eth0", "fe80::1", true, false, true},
+      {"eth0", "169.254.1.2", false, false, true},
+      {"eth0", "0.0.0.0", false, false, true},
+      {"eth0", "::", true, false, true},
+      {"eth1", "10.0.0.9", false, false, false},
+      {"docker0", "172.17.0.1", false, false, true},
+      {"br-123", "172.18.0.1", false, false, true},
+      {"eth0", "2408:8207::1", true, false, true},
+      {"eth0", "172.16.0.10", false, false, true},
+      {"eth2", "172.16.0.10", false, false, true},
+  };
+  const std::vector<std::string> expected = {
+      "172.16.0.10",
+      "2408:8207::1",
+      "172.17.0.1",
+      "172.18.0.1",
+  };
+  EXPECT_EQ(filterAndSortLocalAddresses(candidates), expected);
 }

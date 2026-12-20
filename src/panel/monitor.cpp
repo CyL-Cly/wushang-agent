@@ -1,22 +1,28 @@
 #include "monitor.hpp"
 #include "api.hpp"
 #include "agent.hpp"
+#include "bootstrap.hpp"
 #include "sites/baota.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <ifaddrs.h>
 #include <map>
 #include <mutex>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <set>
 #include <sstream>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -255,26 +261,42 @@ void sampleOnce() {
   while (g_ring.size() > 3600) g_ring.pop_front();
 }
 
+bool isVirtualIface(const std::string &name) {
+  static constexpr const char *kPrefixes[] = {
+      "docker", "br-", "veth", "cni", "flannel", "cali", "kube", "virbr", "podman",
+      "lxc",    "lxd", "tailscale", "wg", "tun", "tap", "utun", "zt", "dummy",
+  };
+  for (const char *prefix : kPrefixes) {
+    if (name.rfind(prefix, 0) == 0) return true;
+  }
+  return false;
+}
+
 std::vector<std::string> localAddresses() {
-  std::vector<std::string> out;
+  std::vector<NetAddrCandidate> candidates;
   struct ifaddrs *ifa = nullptr;
-  if (getifaddrs(&ifa) != 0) return out;
+  if (getifaddrs(&ifa) != 0) return {};
   for (auto *p = ifa; p; p = p->ifa_next) {
     if (!p->ifa_addr) continue;
+    NetAddrCandidate c;
+    c.iface = p->ifa_name ? p->ifa_name : "";
+    c.isLoopback = (p->ifa_flags & IFF_LOOPBACK) != 0;
+    c.isUp = (p->ifa_flags & IFF_UP) != 0;
     char buf[INET6_ADDRSTRLEN] = {0};
     if (p->ifa_addr->sa_family == AF_INET) {
-      inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(p->ifa_addr)->sin_addr, buf, sizeof buf);
+      c.isIpv6 = false;
+      if (!inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(p->ifa_addr)->sin_addr, buf, sizeof buf)) continue;
     } else if (p->ifa_addr->sa_family == AF_INET6) {
-      auto *v6 = reinterpret_cast<sockaddr_in6 *>(p->ifa_addr)->sin6_addr.s6_addr;
-      if (IN6_IS_ADDR_LINKLOCAL(v6) || IN6_IS_ADDR_LOOPBACK(v6)) continue;
-      inet_ntop(AF_INET6, v6, buf, sizeof buf);
+      c.isIpv6 = true;
+      if (!inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6 *>(p->ifa_addr)->sin6_addr, buf, sizeof buf)) continue;
     } else {
       continue;
     }
-    out.push_back(buf);
+    c.ip = buf;
+    candidates.push_back(std::move(c));
   }
   freeifaddrs(ifa);
-  return out;
+  return filterAndSortLocalAddresses(candidates);
 }
 
 Json disksJson() {
@@ -328,6 +350,46 @@ Json siteCounts() {
 }
 
 } // namespace
+
+std::vector<std::string> filterAndSortLocalAddresses(const std::vector<NetAddrCandidate> &candidates) {
+  struct RankedAddr {
+    int ifaceRank = 0;
+    int familyRank = 0;
+    size_t index = 0;
+    std::string ip;
+  };
+  std::vector<RankedAddr> ranked;
+  ranked.reserve(candidates.size());
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto &c = candidates[i];
+    if (c.ip.empty() || c.isLoopback || !c.isUp || c.iface == "lo") continue;
+    if (!c.isIpv6) {
+      struct in_addr in4{};
+      if (inet_pton(AF_INET, c.ip.c_str(), &in4) != 1) continue;
+      uint32_t addr = ntohl(in4.s_addr);
+      if ((addr & 0xff000000u) == 0x7f000000u) continue;
+      if ((addr & 0xff000000u) == 0x00000000u) continue;
+      if ((addr & 0xffff0000u) == 0xa9fe0000u) continue;
+    } else {
+      struct in6_addr in6{};
+      if (inet_pton(AF_INET6, c.ip.c_str(), &in6) != 1) continue;
+      if (IN6_IS_ADDR_LOOPBACK(&in6) || IN6_IS_ADDR_LINKLOCAL(&in6) || IN6_IS_ADDR_UNSPECIFIED(&in6) ||
+          IN6_IS_ADDR_MULTICAST(&in6)) {
+        continue;
+      }
+    }
+    ranked.push_back({isVirtualIface(c.iface) ? 1 : 0, c.isIpv6 ? 1 : 0, i, c.ip});
+  }
+  std::sort(ranked.begin(), ranked.end(), [](const RankedAddr &a, const RankedAddr &b) {
+    return std::tie(a.ifaceRank, a.familyRank, a.index) < std::tie(b.ifaceRank, b.familyRank, b.index);
+  });
+  std::vector<std::string> out;
+  std::set<std::string> seen;
+  for (const auto &r : ranked) {
+    if (seen.insert(r.ip).second) out.push_back(r.ip);
+  }
+  return out;
+}
 
 void startMonitorThread() {
   std::call_once(g_hostOnce, [] { g_host = detectHost(); });
@@ -402,6 +464,8 @@ Json overviewJson() {
   Json ips = Json::array();
   for (auto &ip : localAddresses()) ips.push(ip);
   host["ips"] = ips;
+  const std::string pub = publicIp(false);
+  if (!pub.empty()) host["public_ip"] = pub;
   j["host"] = host;
 
   Json cpu = Json::object();

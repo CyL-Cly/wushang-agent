@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { NAlert, NButton, NIcon, NRadioButton, NRadioGroup, NSelect, NTag, useMessage } from 'naive-ui'
+import { NAlert, NButton, NIcon, NPopover, NRadioButton, NRadioGroup, NSelect, NTag, useMessage } from 'naive-ui'
 import {
   Activity,
   ArrowDown,
   ArrowUp,
   Boxes,
   CalendarClock,
+  Check,
+  ChevronDown,
   Clock,
   Copy,
   Database,
@@ -255,6 +257,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (timer !== null) window.clearInterval(timer)
   if (memoTimer !== null) window.clearTimeout(memoTimer)
+  if (copiedIpTimer !== null) window.clearTimeout(copiedIpTimer)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('ws:refresh', onManualRefresh)
 })
@@ -339,13 +342,33 @@ const homeSoftware = computed(() => {
   return list.filter((item) => item.info?.installed)
 })
 
-async function copyText(text: string, label: string) {
-  if (!text) return
+async function copyText(text: string, label: string): Promise<boolean> {
+  if (!text) return false
   try {
     await navigator.clipboard.writeText(text)
     message.success(`已复制${label}`)
+    return true
   } catch {
+    try {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.setAttribute('readonly', '')
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      textarea.style.pointerEvents = 'none'
+      document.body.appendChild(textarea)
+      textarea.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(textarea)
+      if (ok) {
+        message.success(`已复制${label}`)
+        return true
+      }
+    } catch {
+      // fall through
+    }
     message.info(text)
+    return false
   }
 }
 
@@ -354,7 +377,77 @@ async function copyAddress() {
   await copyText(url, '面板地址')
 }
 
-const primaryIp = computed(() => (host.value?.ips && host.value.ips.length ? host.value.ips[0] : ''))
+interface IpEntry {
+  ip: string
+  tag: string
+  isPublic: boolean
+}
+
+function isIgnoredHostIp(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  const ip = trimmed.split('%')[0].toLowerCase()
+  if (!ip) return true
+  if (ip === '::1' || ip === '0:0:0:0:0:0:0:1' || ip === '::' || ip === '0:0:0:0:0:0:0:0') return true
+  if (/^fe[89ab][0-9a-f]:/.test(ip)) return true
+  if (/^::ffff:127\./.test(ip)) return true
+  if (/^127\./.test(ip)) return true
+  if (/^0\./.test(ip)) return true
+  if (/^169\.254\./.test(ip)) return true
+  return false
+}
+
+function classifyIpTag(ip: string): { tag: string; isPublic: boolean } {
+  if (ip.includes(':')) return { tag: 'IPv6', isPublic: false }
+  const parts = ip.split('.').map((p) => Number(p))
+  if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = parts
+    if (
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return { tag: '内网', isPublic: false }
+    }
+  }
+  return { tag: '公网', isPublic: true }
+}
+
+const ipEntries = computed<IpEntry[]>(() => {
+  const entries: IpEntry[] = []
+  const seen = new Set<string>()
+  const pub = host.value?.public_ip?.trim() || ''
+  if (pub && !isIgnoredHostIp(pub)) {
+    seen.add(pub)
+    entries.push({ ip: pub, tag: '公网', isPublic: true })
+  }
+  for (const raw of host.value?.ips || []) {
+    const ip = raw.trim()
+    if (!ip || isIgnoredHostIp(ip) || seen.has(ip)) continue
+    seen.add(ip)
+    const { tag, isPublic } = classifyIpTag(ip)
+    entries.push({ ip, tag, isPublic })
+  }
+  return entries
+})
+
+const primaryIp = computed(() => ipEntries.value[0]?.ip || '')
+const extraIpCount = computed(() => Math.max(0, ipEntries.value.length - 1))
+
+const copiedIp = ref('')
+let copiedIpTimer: number | null = null
+
+async function copyIp(ip: string) {
+  if (!ip) return
+  await copyText(ip, ` IP：${ip}`)
+  copiedIp.value = ip
+  if (copiedIpTimer !== null) window.clearTimeout(copiedIpTimer)
+  copiedIpTimer = window.setTimeout(() => {
+    copiedIp.value = ''
+    copiedIpTimer = null
+  }, 1500)
+}
 
 const quickActions = [
   { key: 'sites', label: '网站管理', desc: '建站与配置', icon: Globe, run: () => router.push('/sites') },
@@ -386,12 +479,54 @@ const quickActions = [
             <n-tag v-if="host?.kernel" size="tiny" :bordered="false" class="sys-kernel">内核 {{ host.kernel }}</n-tag>
           </div>
           <div class="sys-line-2 ws-muted">
-            <button v-if="primaryIp" class="ip-chip ws-mono" title="点击复制 IP" @click="copyText(primaryIp, '内网 IP')">
-              <n-icon :component="MonitorSmartphone" :size="12" />
-              <span>{{ primaryIp }}</span>
-              <span v-if="(host?.ips?.length || 0) > 1" class="ip-more">+{{ (host?.ips?.length || 1) - 1 }}</span>
-            </button>
-            <span class="sys-sep">·</span>
+            <n-popover
+              v-if="ipEntries.length > 0"
+              trigger="hover"
+              placement="bottom-start"
+              :delay="80"
+              :duration="180"
+              :show-arrow="false"
+              style="padding: 6px"
+            >
+              <template #trigger>
+                <button type="button" class="ip-chip ws-mono" @click="copyIp(primaryIp)">
+                  <n-icon :component="MonitorSmartphone" :size="12" />
+                  <span>{{ primaryIp }}</span>
+                  <span v-if="extraIpCount > 0" class="ip-more">+{{ extraIpCount }}</span>
+                  <n-icon v-if="extraIpCount > 0" :component="ChevronDown" :size="11" class="ip-caret" />
+                </button>
+              </template>
+              <div class="ip-dropdown">
+                <div class="ip-dropdown-head">
+                  <span>服务器 IP（{{ ipEntries.length }}）</span>
+                  <button
+                    v-if="ipEntries.length > 1"
+                    type="button"
+                    class="ip-copy-all"
+                    @click.stop="copyText(ipEntries.map((item) => item.ip).join('\n'), '全部 IP')"
+                  >
+                    复制全部
+                  </button>
+                </div>
+                <div class="ip-dropdown-list">
+                  <button
+                    v-for="item in ipEntries"
+                    :key="item.ip"
+                    type="button"
+                    class="ip-dropdown-item"
+                    :class="{ copied: copiedIp === item.ip }"
+                    @click.stop="copyIp(item.ip)"
+                  >
+                    <span class="ip-dropdown-addr ws-mono">{{ item.ip }}</span>
+                    <span class="ip-dropdown-meta">
+                      <span class="ip-dropdown-tag" :class="{ pub: item.isPublic }">{{ item.tag }}</span>
+                      <n-icon :component="copiedIp === item.ip ? Check : Copy" :size="12" class="ip-dropdown-copy" />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </n-popover>
+            <span v-if="primaryIp" class="sys-sep">·</span>
             <span class="sys-inline"><n-icon :component="Clock" :size="12" /> 运行 {{ formatDuration(host?.uptime) }}</span>
             <span v-if="updatedAt" class="sys-sep">·</span>
             <span v-if="updatedAt" class="ws-num">更新 {{ formatTime(updatedAt / 1000) }}</span>
@@ -825,6 +960,97 @@ const quickActions = [
 .ip-more {
   color: var(--ws-text-2);
   font-size: 10.5px;
+}
+.ip-caret {
+  color: var(--ws-text-2);
+  opacity: 0.8;
+}
+.ip-dropdown {
+  min-width: 220px;
+  max-width: 320px;
+}
+.ip-dropdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--ws-border);
+  font-size: 11.5px;
+  color: var(--ws-text-2);
+}
+.ip-copy-all {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ws-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ip-copy-all:hover {
+  text-decoration: underline;
+}
+.ip-dropdown-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ip-dropdown-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ws-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.ip-dropdown-item:hover {
+  background: var(--ws-bg-soft);
+}
+.ip-dropdown-item.copied {
+  color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+}
+.ip-dropdown-addr {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ip-dropdown-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.ip-dropdown-tag {
+  padding: 0 5px;
+  height: 17px;
+  line-height: 17px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  background: var(--ws-bg-2);
+  color: var(--ws-text-2);
+}
+.ip-dropdown-tag.pub {
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+}
+.ip-dropdown-copy {
+  color: var(--ws-text-2);
+}
+.ip-dropdown-item:hover .ip-dropdown-copy,
+.ip-dropdown-item.copied .ip-dropdown-copy {
+  color: var(--ws-primary);
 }
 .sys-right {
   display: flex;

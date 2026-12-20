@@ -253,3 +253,84 @@ test('监控页时间范围按钮触发查询，终端页可打开快捷命令�
   await page.getByRole('button', { name: '添加快捷命令' }).click()
   await expect(page.locator('.snip-item').filter({ hasText: '查看主机名' })).toBeVisible()
 })
+
+test('首页 IP 芯片过滤回环地址，悬停展开下拉列表并支持逐个复制', async ({ page }) => {
+  await page.addInitScript(() => {
+    const copied: string[] = []
+    ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts = copied
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied.push(text)
+        },
+      },
+    })
+  })
+  await page.route('https://panel.test/entry/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.slice('/entry/'.length)
+    if (serveDist(route, path)) return
+    let data: unknown = {}
+    if (path === 'api/auth/status') data = { logged_in: true, user: { name: 'admin', role: 'admin' } }
+    if (path === 'api/tasks') data = []
+    if (path === 'api/overview') {
+      data = {
+        time: 1700000100,
+        host: {
+          hostname: 'prod-node-ip',
+          os: 'Ubuntu 26.04.1 LTS',
+          kernel: '6.8.0',
+          arch: 'x86_64',
+          cpu_model: 'AMD EPYC',
+          cores: 4,
+          uptime: 86400,
+          boot_time: 1699913700,
+          ips: ['127.0.0.1', '::1', '10.0.0.8', '192.168.1.8', '172.17.0.1'],
+        },
+        cpu: { usage: 10, cores: 4, model: 'AMD EPYC', load: [0.1, 0.1, 0.1], processes: 64 },
+        mem: { total: 8 * 1024 ** 3, used: 2 * 1024 ** 3, available: 6 * 1024 ** 3, percent: 25, swap_total: 0, swap_used: 0 },
+        disks: [],
+        net: { up: 0, down: 0, interfaces: [] },
+        io: { read: 0, write: 0 },
+        counts: { sites: 0, sites_enabled: 0 },
+        chart: { cpu: [], mem: [], net_in: [], net_out: [], t: [] },
+      }
+    }
+    if (path === 'api/software') data = { tools: [] }
+    if (path === 'api/certificates') data = []
+    if (path === 'api/cron') data = []
+    if (path === 'api/docker') data = { installed: false }
+    if (path === 'api/security/overview') data = { firewall_enabled: false, high: 0 }
+    await route.fulfill({ json: { ok: true, data } })
+  })
+
+  await page.goto('https://panel.test/entry/#/')
+  const chip = page.locator('.ip-chip')
+  await expect(chip).toBeVisible()
+  await expect(chip).toContainText('10.0.0.8')
+  await expect(chip).toContainText('+2')
+  await expect(chip).not.toContainText('127.0.0.1')
+
+  await chip.hover()
+  const dropdown = page.locator('.ip-dropdown')
+  await expect(dropdown).toBeVisible()
+  const items = dropdown.locator('.ip-dropdown-item')
+  await expect(items).toHaveCount(3)
+  await expect(dropdown).toContainText('10.0.0.8')
+  await expect(dropdown).toContainText('192.168.1.8')
+  await expect(dropdown).toContainText('172.17.0.1')
+  await expect(dropdown).not.toContainText('127.0.0.1')
+
+  const row2 = items.filter({ hasText: '192.168.1.8' })
+  await row2.click()
+  await expect(row2).toHaveClass(/copied/)
+  await expect(page.getByText('已复制 IP：192.168.1.8')).toBeVisible()
+
+  const row3 = items.filter({ hasText: '172.17.0.1' })
+  await row3.click()
+  await expect(row3).toHaveClass(/copied/)
+  await expect(page.getByText('已复制 IP：172.17.0.1')).toBeVisible()
+
+  const copiedTexts = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)
+  expect(copiedTexts).toEqual(['192.168.1.8', '172.17.0.1'])
+})
