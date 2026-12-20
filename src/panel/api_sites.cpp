@@ -2,6 +2,7 @@
 #include "core/audit.hpp"
 #include "dns/automation.hpp"
 #include "dns/records.hpp"
+#include "sites/baota.hpp"
 #include "sites/model.hpp"
 #include "sites/proxy.hpp"
 #include "sites/render.hpp"
@@ -127,11 +128,14 @@ Response sitesList(Request &req) {
   (void)req;
   auto ws = detectWebServer();
   Json arr = Json::array();
+  std::set<std::string> managedNames;
   for (const auto &s : listSites()) {
+    managedNames.insert(util::lower(s.name));
     Json j = siteJson(s);
     j["config_exists"] = util::exists(siteFile(ws, s.name));
     arr.push(j);
   }
+  for (auto &s : baotaSites(managedNames)) arr.push(baotaSiteJson(std::move(s)));
   return Response::ok(arr);
 }
 

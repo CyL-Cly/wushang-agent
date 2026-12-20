@@ -10,6 +10,7 @@
 #include "dns/records.hpp"
 #include "dns/sync.hpp"
 #include "migrations.hpp"
+#include "sites/baota.hpp"
 #include "sites/model.hpp"
 #include "sites/proxy.hpp"
 #include "sites/render.hpp"
@@ -1893,6 +1894,56 @@ TEST(PanelSoftware, NodeVersionScanningIgnoresVhostAndInvalidEntries) {
   EXPECT_EQ(parseNodeVersion("V18.20.4\nextra"), "v18.20.4");
   EXPECT_EQ(parseNodeVersion("not-a-version"), "");
   EXPECT_EQ(parseNodeVersion(""), "");
+}
+
+TEST(PanelSites, BaotaInventoryUsesBindingsAndNeverImportsSites) {
+  ensureDb();
+  auto root = tempKeyPath();
+  auto path = root + "/data/default.db";
+  auto dir = root + "/vhost/nginx/";
+  std::filesystem::create_directories(root + "/data");
+  std::filesystem::create_directories(dir);
+  EXPECT_TRUE(sites::baotaSites({}, root).empty());
+  EXPECT_FALSE(std::filesystem::exists(path));
+  Db bt;
+  std::string err;
+  ASSERT_TRUE(bt.open(path, err)) << err;
+  bt.exec("CREATE TABLE sites(id INTEGER PRIMARY KEY,name TEXT,path TEXT,status TEXT,project_type TEXT);"
+          "CREATE TABLE domain(pid INTEGER,name TEXT,port INTEGER);"
+          "INSERT INTO sites VALUES(1,'Managed.test','/one','1','PHP'),(2,'off.test','/two','0','PHP'),"
+          "(3,'api.test','/three','1','proxy'),(4,'../outside','/bad','1','PHP');"
+          "INSERT INTO domain VALUES(2,'off.test',80),(3,'other.test',8080),(3,'api.test',80),"
+          "(3,'API.test',80),(3,'bad/host',80);");
+  bt.close();
+  ASSERT_TRUE(util::writeFileAtomic(dir + "api.test.conf",
+                                    "  ssl_certificate /cert.pem;\n"
+                                    "  proxy_pass https://user:secret@127.0.0.1:9000/private?key=abc;\n", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(dir + "off.test.conf",
+                                    "# ssl_certificate /old.pem;\n# proxy_pass http://old;\ninclude enable-php-00.conf;\n", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(dir + "0.default.conf", "server_name _;\n", 0600));
+  auto before = db().query("SELECT id FROM sites").size();
+  auto rows = sites::baotaSites({"managed.test"}, root);
+  ASSERT_EQ(rows.size(), 2u);
+  auto api = sites::baotaSiteJson(rows[0], root);
+  EXPECT_EQ(api.at("id").asInt(), -3);
+  EXPECT_EQ(api.at("source").str(), "baota");
+  EXPECT_EQ(api.at("type").str(), "proxy");
+  EXPECT_EQ(api.at("proxy_target").str(), "https://127.0.0.1:9000");
+  EXPECT_TRUE(api.at("enabled").asBool());
+  EXPECT_TRUE(api.at("ssl").asBool());
+  ASSERT_EQ(api.at("domains").size(), 2u);
+  EXPECT_EQ(api.at("domains").arr()[0].str(), "api.test");
+  EXPECT_EQ(api.at("domains").arr()[1].str(), "other.test:8080");
+  auto off = sites::baotaSiteJson(rows[1], root);
+  EXPECT_EQ(off.at("type").str(), "static");
+  EXPECT_EQ(off.at("root").str(), "/two");
+  EXPECT_FALSE(off.at("enabled").asBool());
+  EXPECT_FALSE(off.at("ssl").asBool());
+  EXPECT_THROW(sites::loadSite("-3"), ApiError);
+  EXPECT_EQ(db().query("SELECT id FROM sites").size(), before);
+  std::filesystem::remove(dir + "api.test.conf");
+  EXPECT_FALSE(sites::baotaSiteJson(rows[0], root).at("config_exists").asBool());
+  std::filesystem::remove_all(root);
 }
 
 // ------------------------- P7b: site model (src/panel/sites) -------------------------

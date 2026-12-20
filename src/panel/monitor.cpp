@@ -1,6 +1,7 @@
 #include "monitor.hpp"
 #include "api.hpp"
 #include "agent.hpp"
+#include "sites/baota.hpp"
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -305,13 +306,25 @@ Json disksJson() {
   return arr;
 }
 
-int countSites() {
+Json siteCounts() {
+  std::set<std::string> managedNames;
+  int total = 0, enabled = 0;
   try {
-    auto rows = db().query("SELECT enabled FROM sites");
-    return int(rows.size());
+    for (auto &row : db().query("SELECT name,enabled FROM sites")) {
+      managedNames.insert(util::lower(row.get("name")));
+      ++total;
+      if (row.getInt("enabled") == 1) ++enabled;
+    }
   } catch (...) {
-    return 0;
   }
+  for (const auto &site : sites::baotaSites(managedNames)) {
+    ++total;
+    if (site.enabled) ++enabled;
+  }
+  Json counts = Json::object();
+  counts["sites"] = total;
+  counts["sites_enabled"] = enabled;
+  return counts;
 }
 
 } // namespace
@@ -436,15 +449,7 @@ Json overviewJson() {
   io["write_total"] = s.ioWriteTotal;
   j["io"] = io;
 
-  Json counts = Json::object();
-  counts["sites"] = countSites();
-  try {
-    auto rows = db().query("SELECT COUNT(*) AS c FROM sites WHERE enabled=1");
-    counts["sites_enabled"] = rows.empty() ? 0 : rows[0].getInt("c");
-  } catch (...) {
-    counts["sites_enabled"] = 0;
-  }
-  j["counts"] = counts;
+  j["counts"] = siteCounts();
 
   Json chart = Json::object();
   Json cc = Json::array(), mm = Json::array(), ni = Json::array(), no = Json::array(), tt = Json::array();

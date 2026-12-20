@@ -248,6 +248,7 @@ export const certApi = {
 
 export interface Site extends Row {
   id: number
+  source?: 'baota'
   name: string
   type: string
   domains: string[]

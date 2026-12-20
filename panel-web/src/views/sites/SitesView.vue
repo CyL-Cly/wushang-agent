@@ -38,7 +38,7 @@ const router = useRouter()
 
 const web = ref<Record<string, any> | null>(null)
 const sites = useAsync(() => siteApi.list())
-const statusFilter = ref<'all' | 'enabled' | 'disabled' | 'ssl' | 'static' | 'proxy'>('all')
+const statusFilter = ref<'all' | 'enabled' | 'disabled' | 'ssl' | 'static' | 'proxy' | 'php' | 'baota'>('all')
 const keyword = ref('')
 const isNarrow = ref(typeof window !== 'undefined' ? window.innerWidth < 760 : false)
 
@@ -58,8 +58,10 @@ const siteCounts = computed(() => {
     enabled: list.filter((s) => s.enabled).length,
     disabled: list.filter((s) => !s.enabled).length,
     ssl: list.filter((s) => s.ssl).length,
-    static: list.filter((s) => s.type !== 'proxy').length,
+    static: list.filter((s) => s.type === 'static').length,
     proxy: list.filter((s) => s.type === 'proxy').length,
+    php: list.filter((s) => s.type === 'php').length,
+    baota: list.filter((s) => s.source === 'baota').length,
   }
 })
 
@@ -70,8 +72,8 @@ const filteredSites = computed(() => {
     if (statusFilter.value === 'enabled' && !s.enabled) return false
     if (statusFilter.value === 'disabled' && s.enabled) return false
     if (statusFilter.value === 'ssl' && !s.ssl) return false
-    if (statusFilter.value === 'static' && s.type === 'proxy') return false
-    if (statusFilter.value === 'proxy' && s.type !== 'proxy') return false
+    if (['static', 'proxy', 'php'].includes(statusFilter.value) && s.type !== statusFilter.value) return false
+    if (statusFilter.value === 'baota' && s.source !== 'baota') return false
     if (!kw) return true
     const hay = `${s.name || ''} ${(s.domains || []).join(' ')} ${s.root || ''} ${s.proxy_target || ''} ${s.remark || ''}`.toLowerCase()
     return hay.includes(kw)
@@ -469,7 +471,11 @@ const columns = computed<DataTableColumns<Site>>(() => [
     key: 'name',
     minWidth: 180,
     render: (row) =>
-      h('div', null, [h('div', { class: 'site-name' }, row.name), row.remark ? h('div', { class: 'ws-muted site-sub' }, row.remark) : null]),
+      h('div', null, [
+        h('div', { class: 'site-name' }, row.name),
+        row.source === 'baota' ? h(NTag, { size: 'small', bordered: false }, { default: () => '宝塔 · 只读' }) : null,
+        row.remark ? h('div', { class: 'ws-muted site-sub' }, row.remark) : null,
+      ]),
   },
   {
     title: '域名',
@@ -496,14 +502,14 @@ const columns = computed<DataTableColumns<Site>>(() => [
       ])
     },
   },
-  { title: '类型', key: 'type', width: 96, render: (row) => (row.type === 'proxy' ? '反向代理' : '静态网站') },
+  { title: '类型', key: 'type', width: 96, render: (row) => row.type === 'proxy' ? '反向代理' : row.type === 'php' ? 'PHP' : '静态网站' },
   {
     title: '目录 / 目标',
     key: 'root',
     minWidth: 220,
     render: (row) =>
       row.type === 'proxy'
-        ? h('span', { class: 'ws-mono' }, row.proxy_target)
+        ? h('span', { class: 'ws-mono' }, row.proxy_target || '—')
         : h(
             'button',
             {
@@ -528,11 +534,13 @@ const columns = computed<DataTableColumns<Site>>(() => [
               size: 'small',
               bordered: false,
               type: row.ssl ? 'info' : 'warning',
-              class: 'clickable-tag',
-              title: row.ssl ? '点击查看或管理 SSL 证书' : '点击部署或申请 SSL 证书',
-              onClick: () => openDetail(row, 'ssl'),
+              ...(row.source === 'baota' ? {} : {
+                class: 'clickable-tag',
+                title: row.ssl ? '点击查看或管理 SSL 证书' : '点击部署或申请 SSL 证书',
+                onClick: () => openDetail(row, 'ssl'),
+              }),
             },
-            { default: () => (row.ssl ? 'HTTPS' : '未部署 SSL') },
+            { default: () => row.source === 'baota' && !row.config_exists ? 'HTTPS 未知' : row.ssl ? 'HTTPS' : '未部署 SSL' },
           ),
           row.waf ? h(NTag, { size: 'small', bordered: false, type: 'success' }, { default: () => 'WAF' }) : null,
           row.custom_config ? h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '自定义' }) : null,
@@ -544,6 +552,7 @@ const columns = computed<DataTableColumns<Site>>(() => [
     key: 'actions',
     width: 290,
     render: (row) =>
+      row.source === 'baota' ? h('span', { class: 'ws-muted' }, '请在宝塔面板中管理') :
       h(NSpace, { size: 4, wrap: false }, {
         default: () => [
           h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetail(row) }, { icon: () => h(Settings2, { size: 13 }), default: () => '设置' }),
@@ -624,6 +633,8 @@ onBeforeUnmount(() => {
           <button class="pill-btn" :class="{ active: statusFilter === 'ssl' }" @click="statusFilter = 'ssl'">已开 HTTPS ({{ siteCounts.ssl }})</button>
           <button class="pill-btn" :class="{ active: statusFilter === 'static' }" @click="statusFilter = 'static'">静态 ({{ siteCounts.static }})</button>
           <button class="pill-btn" :class="{ active: statusFilter === 'proxy' }" @click="statusFilter = 'proxy'">反代 ({{ siteCounts.proxy }})</button>
+          <button v-if="siteCounts.php || statusFilter === 'php'" class="pill-btn" :class="{ active: statusFilter === 'php' }" @click="statusFilter = 'php'">PHP ({{ siteCounts.php }})</button>
+          <button v-if="siteCounts.baota || statusFilter === 'baota'" class="pill-btn" :class="{ active: statusFilter === 'baota' }" @click="statusFilter = 'baota'">宝塔 ({{ siteCounts.baota }})</button>
         </div>
         <n-input v-model:value="keyword" size="small" clearable placeholder="搜索站点名、域名、目录或备注" style="width: 240px">
           <template #prefix><n-icon :component="Search" :size="14" /></template>
