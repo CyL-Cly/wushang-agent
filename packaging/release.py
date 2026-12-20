@@ -1072,7 +1072,7 @@ def main(argv=None):
     if need_bump:
         info(f"\n正在更新 CMakeLists.txt -> {target_ver} 并提交...")
         write_cmake_version(target_ver)
-        run_git("commit", "--only", "--", "CMakeLists.txt", "-m", f"chore(release): {target_tag}")
+        run_git("commit", "--only", "-m", f"chore(release): {target_tag}", "--", "CMakeLists.txt")
 
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
         tf.write(notes + "\n")
