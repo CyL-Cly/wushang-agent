@@ -2991,3 +2991,15 @@ TEST(PanelMonitor, FilterAndSortLocalAddressesSkipsLoopbackAndOrdersPrimaryFirst
   };
   EXPECT_EQ(filterAndSortLocalAddresses(candidates), expected);
 }
+
+TEST(PanelUpdate, StandardPanelServiceUnitDetection) {
+  EXPECT_TRUE(isStandardPanelServiceUnit(
+      "[Unit]\nDescription=Wushang\n\n[Service]\nExecStart=/usr/local/bin/wushang-agent\n"));
+  EXPECT_TRUE(isStandardPanelServiceUnit(
+      "[Service]\r\nExecStart=/usr/local/bin/wushang-agent\r\nRestart=on-failure\r\n"));
+  EXPECT_FALSE(isStandardPanelServiceUnit(
+      "[Service]\nExecStart=/usr/local/bin/wushang-agent run /etc/wushang/config.toml\n"));
+  EXPECT_FALSE(isStandardPanelServiceUnit(
+      "[Service]\nExecStart=/opt/wushang-agent\n"));
+  EXPECT_FALSE(isStandardPanelServiceUnit(""));
+}

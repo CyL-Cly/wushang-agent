@@ -4,7 +4,10 @@
 #include "bootstrap.hpp"
 #include "crypto.hpp"
 #include "monitor.hpp"
+#include "update.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <curl/curl.h>
@@ -14,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -671,7 +675,192 @@ Response mailTest(Request &req) {
   return Response::ok(j);
 }
 
+// ------------------------- panel self-update -------------------------
+
+bool canSelfUpgrade(std::string &reason) {
+  reason.clear();
+  if (geteuid() != 0) {
+    reason = "当前面板未以 root 身份运行，无法自动替换程序";
+    return false;
+  }
+  std::error_code ec;
+  const fs::path exe = fs::canonical("/proc/self/exe", ec);
+  if (ec || exe != "/usr/local/bin/wushang-agent") {
+    reason = "当前并非标准安装路径（/usr/local/bin/wushang-agent），请手动更新";
+    return false;
+  }
+  ec.clear();
+  if (!fs::is_regular_file("/etc/wushang/update.sh", ec) || ec) {
+    reason = "缺少更新脚本 /etc/wushang/update.sh，请重新安装或手动更新";
+    return false;
+  }
+  std::string unit;
+  if (!util::readFile("/etc/systemd/system/wushang-agent.service", unit, 65536) ||
+      !isStandardPanelServiceUnit(unit)) {
+    reason = "未检测到标准 systemd 面板服务配置，请手动更新";
+    return false;
+  }
+  if (panelRoot() != "/var/lib/wushang/panel") {
+    reason = "当前数据目录非标准路径（/var/lib/wushang/panel），请手动更新";
+    return false;
+  }
+  if (util::execArgs({"sh", "-c", "command -v systemd-run >/dev/null 2>&1"}, 5).code != 0) {
+    reason = "系统缺少 systemd-run 命令，请手动更新";
+    return false;
+  }
+  if (util::execArgs({"systemctl", "is-active", "--quiet", "wushang-agent.service"}, 5).code != 0) {
+    reason = "wushang-agent.service 未处于运行状态，请手动更新";
+    return false;
+  }
+  return true;
+}
+
+Response panelUpdateCheck(Request &req) {
+  (void)req;
+  agent::update::Release release;
+  try {
+    release = agent::update::latest(15);
+  } catch (const std::exception &e) {
+    fail(std::string("检查更新失败：") + e.what(), 502);
+  }
+  bool hasUpdate = false;
+  try {
+    hasUpdate = agent::update::newer(release.version, WUSHANG_VERSION);
+  } catch (const std::exception &e) {
+    fail(std::string("检查更新失败：") + e.what(), 502);
+  }
+  std::string upgradeHint;
+  const bool canUpgrade = canSelfUpgrade(upgradeHint);
+  Json data = Json::object();
+  data["current"] = std::string(WUSHANG_VERSION);
+  data["latest"] = release.version;
+  data["has_update"] = hasUpdate;
+  data["size"] = int64_t(release.size);
+  data["sha256"] = release.sha;
+  data["release_url"] = agent::update::releaseUrl(release.version);
+  data["can_upgrade"] = canUpgrade;
+  data["upgrade_hint"] = upgradeHint;
+  data["checked_at"] = util::nowSec();
+  return Response::ok(data);
+}
+
+Response panelUpdateApply(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可执行面板更新", 403);
+  std::string hint;
+  check(canSelfUpgrade(hint), hint);
+
+  static std::atomic_bool g_panelUpdating{false};
+  if (g_panelUpdating.exchange(true)) {
+    fail("面板更新正在进行中，请稍候", 409);
+  }
+  struct UpdatingGuard {
+    std::atomic_bool &flag;
+    bool active = true;
+    ~UpdatingGuard() {
+      if (active) flag.store(false);
+    }
+  } guard{g_panelUpdating};
+
+  agent::update::Release release;
+  try {
+    release = agent::update::latest(20);
+  } catch (const std::exception &e) {
+    fail(std::string("获取最新版本失败：") + e.what(), 502);
+  }
+  bool hasUpdate = false;
+  try {
+    hasUpdate = agent::update::newer(release.version, WUSHANG_VERSION);
+  } catch (const std::exception &e) {
+    fail(std::string("解析版本失败：") + e.what(), 502);
+  }
+  if (!hasUpdate) {
+    Json data = Json::object();
+    data["started"] = false;
+    data["up_to_date"] = true;
+    data["current"] = std::string(WUSHANG_VERSION);
+    data["latest"] = release.version;
+    return Response::ok(data);
+  }
+
+  std::error_code ec;
+  const auto needBytes = release.size + 1048576u;
+  auto dataSpace = fs::space(dataDir(), ec);
+  if (ec || dataSpace.available < needBytes) fail("数据目录可用磁盘空间不足");
+  ec.clear();
+  auto binSpace = fs::space("/usr/local/bin", ec);
+  if (ec || binSpace.available < needBytes) fail("程序目录 /usr/local/bin 可用磁盘空间不足");
+
+  std::string binData;
+  try {
+    binData = agent::update::download(release, 180);
+  } catch (const std::exception &e) {
+    fail(std::string("下载更新包失败：") + e.what(), 502);
+  }
+
+  // Clean up any stale staged binaries left over from interrupted attempts.
+  ec.clear();
+  for (auto &entry : fs::directory_iterator(dataDir(), ec)) {
+    std::error_code fec;
+    if (!entry.is_regular_file(fec) || fec) continue;
+    const auto name = entry.path().filename().string();
+    if (util::startsWith(name, "wushang-agent.upgrade-")) {
+      ::unlink(entry.path().c_str());
+    }
+  }
+
+  const std::string staged = dataDir() + "/wushang-agent.upgrade-" + util::randomHex(4);
+  std::string werr;
+  if (!util::writeFileAtomic(staged, binData, 0755, &werr)) {
+    fail("写入更新文件失败：" + werr);
+  }
+
+  auto verRes = util::execArgs({staged, "version"}, 10);
+  if (verRes.code != 0 || util::trim(verRes.out) != release.version) {
+    ::unlink(staged.c_str());
+    fail("更新包版本自检失败");
+  }
+  auto helpRes = util::execArgs({staged, "--help"}, 10);
+  if (helpRes.code != 0 || helpRes.out.find("wushang-agent health") == std::string::npos) {
+    ::unlink(staged.c_str());
+    fail("更新包不包含面板功能，已取消更新");
+  }
+
+  auditLog("panel.update", release.version, "ok", "from " + std::string(WUSHANG_VERSION), &req);
+
+  auto runRes = util::execArgs(
+      {"systemd-run", "--no-block", "--unit=wushang-panel-upgrade-" + util::randomHex(4),
+       "--description=Wushang Panel Upgrade", "/bin/sh", "-c",
+       "sleep 1; /bin/sh /etc/wushang/update.sh panel-upgrade \"$1\"; rc=$?; rm -f \"$1\"; exit $rc",
+       "_", staged},
+      15);
+  if (runRes.code != 0) {
+    ::unlink(staged.c_str());
+    fail("启动更新服务失败：" + util::trim(runRes.out));
+  }
+
+  guard.active = false;
+  std::thread([]() {
+    std::this_thread::sleep_for(std::chrono::seconds(90));
+    g_panelUpdating.store(false);
+  }).detach();
+
+  Json data = Json::object();
+  data["started"] = true;
+  data["up_to_date"] = false;
+  data["current"] = std::string(WUSHANG_VERSION);
+  data["target"] = release.version;
+  return Response::ok(data);
+}
+
 } // namespace
+
+bool isStandardPanelServiceUnit(const std::string &unitContent) {
+  for (auto line : util::splitLines(unitContent)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == "ExecStart=/usr/local/bin/wushang-agent") return true;
+  }
+  return false;
+}
 
 void registerCoreRoutes() {
   auto &r = router();
@@ -703,6 +892,8 @@ void registerCoreRoutes() {
   r.add("GET", "/api/mail", mailGet);
   r.add("POST", "/api/mail", mailSet);
   r.add("POST", "/api/mail/test", mailTest);
+  r.add("GET", "/api/panel/update", panelUpdateCheck);
+  r.add("POST", "/api/panel/update/apply", panelUpdateApply);
 }
 
 } // namespace panel

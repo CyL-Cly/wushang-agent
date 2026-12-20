@@ -334,3 +334,110 @@ test('首页 IP 芯片过滤回环地址，悬停展开下拉列表并支持逐�
   const copiedTexts = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)
   expect(copiedTexts).toEqual(['192.168.1.8', '172.17.0.1'])
 })
+
+test('顶栏检查更新按钮：已是最新、发现新版本与在线升级、不可自动更新与失败重试', async ({ page }) => {
+  let checkCount = 0
+  let applyCount = 0
+  let statusPolls = 0
+  let mode: 'current' | 'available' | 'manual' | 'error' = 'current'
+  let currentVersion = '2.2.5'
+
+  await page.route('https://panel.test/entry/**', async (route) => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname.slice('/entry/'.length)
+    if (serveDist(route, path)) return
+    if (path === 'api/panel/update') {
+      checkCount += 1
+      if (mode === 'error') {
+        await route.fulfill({ status: 502, json: { ok: false, error: '检查更新失败：网络超时' } })
+        return
+      }
+      const hasUpdate = mode !== 'current'
+      const data = {
+        current: currentVersion,
+        latest: hasUpdate ? '2.3.0' : currentVersion,
+        has_update: hasUpdate,
+        size: 12 * 1024 * 1024,
+        sha256: 'a'.repeat(64),
+        release_url: `https://cnb.cool/runner_action/wushang-agent/-/releases/tag/v${hasUpdate ? '2.3.0' : currentVersion}`,
+        can_upgrade: mode !== 'manual',
+        upgrade_hint: mode === 'manual' ? '当前并非标准安装路径，请手动更新' : '',
+        checked_at: 1700000100,
+      }
+      await route.fulfill({ json: { ok: true, data } })
+      return
+    }
+    if (path === 'api/panel/update/apply') {
+      applyCount += 1
+      await route.fulfill({ json: { ok: true, data: { started: true, up_to_date: false, current: currentVersion, target: '2.3.0' } } })
+      return
+    }
+    let data: unknown = {}
+    if (path === 'api/auth/status') {
+      if (applyCount > 0) {
+        statusPolls += 1
+        if (statusPolls >= 2) currentVersion = '2.3.0'
+      }
+      data = { logged_in: true, panel_name: 'Wushang 测试面板', version: currentVersion, user: { name: 'admin', role: 'admin' } }
+    }
+    if (path === 'api/tasks') data = []
+    if (path === 'api/overview') {
+      data = {
+        host: { hostname: 'h1', os: 'Linux', cores: 2, uptime: 100, ips: [] },
+        cpu: { usage: 10, cores: 2, load: [0.1, 0.1, 0.1] },
+        mem: { total: 1000, used: 200, percent: 20 },
+        disks: [],
+        net: { up: 0, down: 0, interfaces: [] },
+        io: { read: 0, write: 0 },
+        counts: { sites: 0, sites_enabled: 0 },
+        chart: { cpu: [], mem: [], net_in: [], net_out: [], t: [] },
+      }
+    }
+    await route.fulfill({ json: { ok: true, data } })
+  })
+
+  await page.goto('https://panel.test/entry/#/')
+  // 初始加载不自动请求检查更新接口
+  expect(checkCount).toBe(0)
+
+  const trigger = page.locator('.update-trigger')
+  await expect(trigger).toBeVisible()
+  await expect(trigger).toContainText('检查更新')
+
+  // 1) 已是最新
+  await trigger.click()
+  const modal = page.locator('.n-modal').filter({ hasText: '面板更新' })
+  await expect(modal).toBeVisible()
+  await expect(modal).toContainText('当前已是最新版本，无需更新。')
+  await expect(modal.getByRole('button', { name: '立即更新' })).toHaveCount(0)
+  await modal.getByRole('button', { name: '关闭' }).click()
+  await expect(modal).toBeHidden()
+  expect(checkCount).toBe(1)
+
+  // 2) 检查失败并支持重试
+  mode = 'error'
+  await trigger.click()
+  await expect(modal).toContainText('检查更新失败：网络超时')
+  await expect(modal.getByRole('button', { name: '重试' })).toBeVisible()
+  mode = 'manual'
+  await modal.getByRole('button', { name: '重试' }).click()
+
+  // 3) 发现新版本但不可自动更新
+  await expect(modal).toContainText('发现新版本')
+  await expect(modal).toContainText('当前并非标准安装路径，请手动更新')
+  await expect(modal.getByRole('button', { name: '立即更新' })).toHaveCount(0)
+  await modal.getByRole('button', { name: '关闭' }).click()
+  await expect(trigger).toContainText('新版本 v2.3.0')
+  await expect(trigger).toHaveClass(/has-update/)
+
+  // 4) 可自动更新并确认升级
+  mode = 'available'
+  await trigger.click()
+  await expect(modal).toContainText('v2.3.0')
+  await modal.getByRole('button', { name: '立即更新' }).click()
+  await page.getByRole('button', { name: '确认更新' }).click()
+  await expect.poll(() => applyCount).toBe(1)
+  await expect(modal).toContainText('更新已启动，正在等待面板重启并恢复连接…')
+  await expect(page.getByText('面板已更新至 v2.3.0，即将刷新页面')).toBeVisible({ timeout: 10000 })
+  await expect.poll(() => currentVersion, { timeout: 10000 }).toBe('2.3.0')
+})

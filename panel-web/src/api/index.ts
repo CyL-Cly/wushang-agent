@@ -1,4 +1,4 @@
-import { get, post } from './client'
+import { get, post, request } from './client'
 
 export interface UserInfo {
   name: string
@@ -73,6 +73,26 @@ export interface PanelSettings {
   [k: string]: unknown
 }
 
+export interface PanelUpdateInfo {
+  current: string
+  latest: string
+  has_update: boolean
+  size: number
+  sha256: string
+  release_url: string
+  can_upgrade: boolean
+  upgrade_hint: string
+  checked_at: number
+}
+
+export interface PanelUpdateApplyResult {
+  started: boolean
+  up_to_date: boolean
+  current: string
+  target?: string
+  latest?: string
+}
+
 export interface TaskItem {
   id: string
   name?: string
@@ -98,12 +118,14 @@ export interface TaskDetail extends TaskItem {
 }
 
 export const api = {
-  status: () => get<AuthStatus>('/api/auth/status'),
+  status: (silent401 = false) => request<AuthStatus>('/api/auth/status', { silent401 }),
   login: (username: string, password: string) =>
     post<LoginResult>('/api/auth/login', { username, password }),
   logout: () => post<Record<string, unknown>>('/api/auth/logout', {}),
   changePassword: (oldPwd: string, newPwd: string) =>
     post<Record<string, unknown>>('/api/auth/password', { old: oldPwd, new: newPwd }),
+  checkUpdate: () => get<PanelUpdateInfo>('/api/panel/update'),
+  applyUpdate: () => post<PanelUpdateApplyResult>('/api/panel/update/apply', {}),
   overview: () => get<OverviewData>('/api/overview'),
   settings: () => get<PanelSettings>('/api/settings'),
   tasks: () => get<{ tasks?: TaskItem[] } | TaskItem[]>('/api/tasks'),

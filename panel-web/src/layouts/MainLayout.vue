@@ -22,6 +22,7 @@ import {
 import {
   Activity,
   Archive,
+  ArrowUpCircle,
   Bell,
   Boxes,
   CalendarClock,
@@ -62,6 +63,7 @@ import { apiUrl, errorMessage } from '../api/client'
 import { findMenuByPath, findMenuTrail, menuItems, type MenuItem } from '../router/menu'
 import CommandPalette, { type PaletteAction } from '../components/CommandPalette.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
+import UpdateModal from '../components/UpdateModal.vue'
 
 const auth = useAuthStore()
 const theme = useThemeStore()
@@ -97,6 +99,9 @@ const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1')
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 900 : false)
 const mobileNav = ref(false)
 const paletteOpen = ref(false)
+const updateOpen = ref(false)
+const updateChecking = ref(false)
+const updateBadge = ref<{ hasUpdate: boolean; latest: string } | null>(null)
 const pwdOpen = ref(false)
 const pwdSaving = ref(false)
 const pwdForm = ref({ old: '', next: '', confirm: '' })
@@ -391,6 +396,7 @@ const paletteActions = computed<PaletteAction[]>(() => [
   { id: 'theme-dark', title: '主题模式：深色', subtitle: '外观', keywords: 'theme dark 主题', run: () => theme.setMode('dark' as ThemeMode) },
   { id: 'theme-system', title: '主题模式：跟随系统', subtitle: '外观', keywords: 'theme system 主题', run: () => theme.setMode('system' as ThemeMode) },
   { id: 'copy-url', title: '复制面板登录地址', subtitle: '操作', keywords: 'copy url entry 入口', run: copyEntryUrl },
+  { id: 'check-update', title: '检查面板更新', subtitle: '操作', keywords: 'update upgrade version 检查更新 升级 版本', run: () => { updateOpen.value = true } },
   { id: 'open-tasks', title: '打开任务中心', subtitle: '操作', keywords: 'task 任务', run: () => tasks.openTaskCenter() },
   {
     id: 'password',
@@ -532,6 +538,28 @@ onBeforeUnmount(() => {
             <kbd>Ctrl K</kbd>
           </button>
 
+          <button
+            class="update-trigger"
+            :class="{ 'has-update': updateBadge?.hasUpdate }"
+            title="检查面板更新"
+            aria-label="检查更新"
+            @click="updateOpen = true"
+          >
+            <n-icon
+              :component="updateChecking ? Loader2 : ArrowUpCircle"
+              :size="15"
+              :class="{ 'task-spin': updateChecking }"
+            />
+            <span v-if="updateBadge?.hasUpdate && !updateChecking" class="update-dot" />
+            <span class="update-text">{{
+              updateChecking
+                ? '检查中…'
+                : updateBadge?.hasUpdate
+                  ? '新版本 v' + updateBadge.latest
+                  : '检查更新'
+            }}</span>
+          </button>
+
           <n-button quaternary circle size="small" title="本机终端" @click="navigate('/terminal')">
             <template #icon>
               <n-icon :component="SquareTerminal" :size="17" />
@@ -654,6 +682,11 @@ onBeforeUnmount(() => {
     <TaskDrawer
       :show="tasks.drawerOpen"
       @update:show="(v: boolean) => (v ? tasks.openTaskCenter() : tasks.closeTaskCenter())"
+    />
+    <UpdateModal
+      v-model:show="updateOpen"
+      @checking="(v: boolean) => (updateChecking = v)"
+      @checked="(info) => (updateBadge = info)"
     />
 
     <!-- 修改密码 / 首次登录强制改密 -->
@@ -945,6 +978,43 @@ onBeforeUnmount(() => {
   line-height: 17px;
   background: var(--ws-bg-card);
 }
+.update-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  margin-right: 2px;
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  background: var(--ws-bg-soft);
+  color: var(--ws-text-2);
+  cursor: pointer;
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.update-trigger:hover {
+  border-color: var(--ws-primary);
+  color: var(--ws-text);
+}
+.update-trigger.has-update {
+  border-color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.update-trigger.has-update:hover {
+  color: var(--ws-primary);
+}
+.update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ws-primary);
+  flex: none;
+}
 .task-pill {
   display: inline-flex;
   align-items: center;
@@ -1179,12 +1249,19 @@ onBeforeUnmount(() => {
 @media (max-width: 780px) {
   .search-text,
   .search-trigger kbd,
+  .update-text,
   .user-name,
   .theme-quick-btn {
     display: none;
   }
-  .search-trigger {
+  .search-trigger,
+  .update-trigger {
     padding: 0 8px;
+  }
+  .update-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
   }
   .topbar {
     padding: 0 8px;

@@ -66,6 +66,7 @@ string get(const string &path, size_t limit, long timeout = 120) {
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
   curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
   curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout);
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
@@ -113,11 +114,25 @@ bool matches(const Release &r, const string &data) {
   }
   return hash == r.sha;
 }
-static Release latest(long timeout) {
+Release latest(long timeout) {
   if (!*platform)
     throw std::runtime_error("unsupported update platform");
   const auto path = string("latest/download/wushang-agent-") + platform + ".manifest";
   return verify(get(path, 512, timeout), platform);
+}
+string download(const Release &release, long timeout) {
+  if (!*platform)
+    throw std::runtime_error("unsupported update platform");
+  parse(release.version);
+  const auto stem = string("wushang-agent-") + platform;
+  const auto data = get("download/v" + release.version + "/" + stem + ".bin", release.size, timeout);
+  if (!matches(release, data))
+    throw std::runtime_error("update checksum mismatch");
+  return data;
+}
+string releaseUrl(const string &version) {
+  parse(version);
+  return string(base) + "tag/v" + version;
 }
 std::future<UpdateCheckResult> request(const string &id) {
   // One device-wide cooldown across reconnects and all paired panels.
@@ -157,7 +172,6 @@ int check(bool stage) {
   const auto cfg = setup::defaultConfig();
   if (stage && !setup::autoUpdate(cfg))
     return 0;
-  auto stem = string("wushang-agent-") + platform;
   auto release = latest(120);
   std::cout << "installed " << WUSHANG_VERSION << " latest " << release.version << std::endl;
   if (!stage || !newer(release.version, WUSHANG_VERSION))
@@ -169,9 +183,7 @@ int check(bool stage) {
 #endif
   if (fs::space(dest.parent_path()).available < release.size + 1048576)
     throw std::runtime_error("insufficient free space");
-  const auto data = get("download/v" + release.version + "/" + stem + ".bin", release.size);
-  if (!matches(release, data))
-    throw std::runtime_error("update checksum mismatch");
+  const auto data = download(release, 120);
   if (!setup::autoUpdate(cfg))
     return 0;
   // Only the service installer invokes this in a protected program directory.

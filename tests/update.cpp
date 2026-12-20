@@ -39,3 +39,9 @@ TEST(Update, GlobalPolicyIsLocal) {
   EXPECT_TRUE(setup::autoUpdate(path));
   fs::remove(path);
 }
+TEST(Update, ReleaseUrlValidatesVersion) {
+  EXPECT_EQ(releaseUrl("2.2.5"),
+            "https://cnb.cool/runner_action/wushang-agent/-/releases/tag/v2.2.5");
+  for (auto s : {"2.01.2", "v2.2.5", "2.2", "2.2.5/../evil"})
+    EXPECT_THROW(releaseUrl(s), std::runtime_error);
+}

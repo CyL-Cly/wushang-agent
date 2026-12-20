@@ -79,6 +79,7 @@ std::string composeDir();
 
 // Route modules
 void registerCoreRoutes();
+bool isStandardPanelServiceUnit(const std::string &unitContent);
 void registerSiteRoutes();
 void registerFileRoutes();
 void registerSoftwareRoutes();
