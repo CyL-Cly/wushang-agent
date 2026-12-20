@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -7,14 +7,17 @@ import {
   NDataTable,
   NInput,
   NPopconfirm,
-  NSelect,
+  NRadioButton,
+  NRadioGroup,
   NSpace,
+  NSwitch,
   NTabPane,
   NTabs,
+  NTag,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Skull } from 'lucide-vue-next'
+import { RefreshCw, Skull, Zap } from 'lucide-vue-next'
 import { monitorApi } from '../../api/modules'
 import { errorMessage, formatBytes, formatRate } from '../../api/client'
 import { useThemeStore } from '../../stores/theme'
@@ -30,12 +33,14 @@ const processes = ref<Row[]>([])
 const network = ref<Row | null>(null)
 const keyword = ref('')
 const loading = ref(false)
+const autoRefresh = ref(false)
+let timer: number | null = null
 
 const rangeOptions = [
-  { label: '最近 1 小时', value: 60 },
-  { label: '最近 24 小时', value: 1440 },
-  { label: '最近 7 天', value: 10080 },
-  { label: '最近 30 天', value: 43200 },
+  { label: '1 小时', value: 60 },
+  { label: '24 小时', value: 1440 },
+  { label: '7 天', value: 10080 },
+  { label: '30 天', value: 43200 },
 ]
 
 async function loadHistory() {
@@ -66,16 +71,36 @@ async function loadNetwork() {
   }
 }
 
+async function refreshAll() {
+  await Promise.all([loadHistory(), loadProcesses(), loadNetwork()])
+}
+
+function stopTimer() {
+  if (timer !== null) {
+    window.clearInterval(timer)
+    timer = null
+  }
+}
+
+watch(autoRefresh, (on) => {
+  stopTimer()
+  if (on) {
+    timer = window.setInterval(() => {
+      if (!document.hidden) void refreshAll()
+    }, 10000)
+  }
+})
+
 const times = computed(() => rows.value.map((r) => Number(r.t)))
 const cpuSeries = computed<TrendSeries[]>(() => [
-  { name: 'CPU', data: rows.value.map((r) => Number(r.cpu || 0)), color: '#2563eb' },
+  { name: 'CPU', data: rows.value.map((r) => Number(r.cpu || 0)), color: theme.primary },
   { name: '负载', data: rows.value.map((r) => Number(r.load || 0)), color: '#f59e0b' },
 ])
 const memSeries = computed<TrendSeries[]>(() => [
   { name: '内存占用', data: rows.value.map((r) => Number(r.mem || 0)), color: '#8b5cf6' },
 ])
 const netSeries = computed<TrendSeries[]>(() => [
-  { name: '上行', data: rows.value.map((r) => Number(r.net_out || 0)), color: '#16a34a' },
+  { name: '上行', data: rows.value.map((r) => Number(r.net_out || 0)), color: '#f97316' },
   { name: '下行', data: rows.value.map((r) => Number(r.net_in || 0)), color: '#2563eb' },
 ])
 const ioSeries = computed<TrendSeries[]>(() => [
@@ -98,7 +123,7 @@ const filtered = computed(() => {
 async function kill(pid: number, signal = 15) {
   try {
     await monitorApi.kill(pid, signal)
-    message.success(`已向进程 ${pid} 发送信号`)
+    message.success(`已向进程 ${pid} 发送 ${signal === 9 ? 'SIGKILL' : 'SIGTERM'}`)
     await loadProcesses()
   } catch (e) {
     message.error('操作失败：' + errorMessage(e))
@@ -106,27 +131,52 @@ async function kill(pid: number, signal = 15) {
 }
 
 const procColumns = computed<DataTableColumns<Row>>(() => [
-  { title: 'PID', key: 'pid', width: 90 },
-  { title: '名称', key: 'name', minWidth: 160 },
-  { title: '用户', key: 'user', width: 110 },
-  { title: 'CPU %', key: 'cpu', width: 100, render: (r) => Number(r.cpu || 0).toFixed(1) },
-  { title: '内存', key: 'mem', width: 110, render: (r) => formatBytes(r.mem) },
-  { title: '线程', key: 'threads', width: 80 },
-  { title: '状态', key: 'status', width: 80 },
+  { title: 'PID', key: 'pid', width: 85, sorter: (a, b) => Number(a.pid || 0) - Number(b.pid || 0) },
+  { title: '名称', key: 'name', minWidth: 160, sorter: (a, b) => String(a.name || '').localeCompare(String(b.name || '')) },
+  { title: '用户', key: 'user', width: 100 },
+  {
+    title: 'CPU %',
+    key: 'cpu',
+    width: 95,
+    defaultSortOrder: 'descend',
+    sorter: (a, b) => Number(a.cpu || 0) - Number(b.cpu || 0),
+    render: (r) => h('span', { class: 'ws-num' }, Number(r.cpu || 0).toFixed(1)),
+  },
+  {
+    title: '内存',
+    key: 'mem',
+    width: 110,
+    sorter: (a, b) => Number(a.mem || 0) - Number(b.mem || 0),
+    render: (r) => h('span', { class: 'ws-num' }, formatBytes(r.mem)),
+  },
+  { title: '线程', key: 'threads', width: 72 },
+  { title: '状态', key: 'status', width: 78 },
   { title: '路径', key: 'path', minWidth: 220, render: (r) => h('span', { class: 'ws-mono' }, r.path || '-') },
   {
     title: '操作',
     key: 'actions',
-    width: 130,
+    width: 170,
     render: (row) =>
-      h(
-        NPopconfirm,
-        { onPositiveClick: () => kill(row.pid) },
-        {
-          trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, { icon: () => h(Skull, { size: 13 }), default: () => '结束' }),
-          default: () => `向进程 ${row.pid}（${row.name}）发送 SIGTERM？`,
-        },
-      ),
+      h(NSpace, { size: 4, wrap: false }, {
+        default: () => [
+          h(
+            NPopconfirm,
+            { onPositiveClick: () => kill(row.pid, 15) },
+            {
+              trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'warning' }, { icon: () => h(Skull, { size: 13 }), default: () => '结束' }),
+              default: () => `向进程 ${row.pid}（${row.name}）发送 SIGTERM？`,
+            },
+          ),
+          h(
+            NPopconfirm,
+            { onPositiveClick: () => kill(row.pid, 9) },
+            {
+              trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, { icon: () => h(Zap, { size: 13 }), default: () => '强制' }),
+              default: () => `向进程 ${row.pid}（${row.name}）发送 SIGKILL 强制结束？`,
+            },
+          ),
+        ],
+      }),
   },
 ])
 
@@ -139,7 +189,13 @@ const ifaceColumns = computed<DataTableColumns<Row>>(() => [
 ])
 
 onMounted(async () => {
-  await Promise.all([loadHistory(), loadProcesses(), loadNetwork()])
+  window.addEventListener('ws:refresh', refreshAll)
+  await refreshAll()
+})
+
+onBeforeUnmount(() => {
+  stopTimer()
+  window.removeEventListener('ws:refresh', refreshAll)
 })
 </script>
 
@@ -148,12 +204,18 @@ onMounted(async () => {
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">监控</h1>
-        <div class="ws-muted head-sub">历史趋势、进程与网络详情；历史数据按面板设置保留。</div>
+        <div class="ws-muted head-sub">历史趋势、进程管理与网络详情；支持按时间范围切换与自动刷新。</div>
       </div>
-      <n-space>
-        <n-select v-model:value="minutes" :options="rangeOptions" style="width: 160px" @update:value="loadHistory" />
-        <n-button secondary @click="loadHistory">
-          <template #icon><RefreshCw :size="15" /></template>
+      <n-space align="center" :size="10">
+        <n-radio-group v-model:value="minutes" size="small" @update:value="loadHistory">
+          <n-radio-button v-for="opt in rangeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</n-radio-button>
+        </n-radio-group>
+        <div class="auto-wrap">
+          <span class="ws-muted" style="font-size: 12px">自动刷新 (10s)</span>
+          <n-switch v-model:value="autoRefresh" size="small" />
+        </div>
+        <n-button size="small" secondary :loading="loading" @click="refreshAll">
+          <template #icon><RefreshCw :size="14" /></template>
           刷新
         </n-button>
       </n-space>
@@ -168,7 +230,7 @@ onMounted(async () => {
         <TrendChart :series="cpuSeries" :times="times" mode="percent" :height="220" :dark="theme.isDark" />
       </n-card>
       <n-card :bordered="true" title="内存占用" size="small">
-        <TrendChart :series="memSeries" :times="times" mode="rate" :height="220" :dark="theme.isDark" />
+        <TrendChart :series="memSeries" :times="times" mode="bytes" :height="220" :dark="theme.isDark" />
       </n-card>
       <n-card :bordered="true" title="网络速率" size="small">
         <TrendChart :series="netSeries" :times="times" mode="rate" :height="220" :dark="theme.isDark" />
@@ -181,10 +243,13 @@ onMounted(async () => {
     <n-card :bordered="true" content-style="padding: 12px" style="margin-top: 12px">
       <n-tabs type="line">
         <n-tab-pane name="procs" tab="进程">
-          <n-space style="margin-bottom: 10px">
-            <n-input v-model:value="keyword" placeholder="搜索进程名、命令、用户或 PID" clearable style="width: 300px" />
-            <n-button size="small" secondary @click="loadProcesses">刷新</n-button>
-          </n-space>
+          <div class="ws-filter-bar">
+            <n-space align="center">
+              <n-input v-model:value="keyword" size="small" placeholder="搜索进程名、命令、用户或 PID" clearable style="width: 280px" />
+              <n-tag size="small" :bordered="false">共 {{ filtered.length }} / {{ processes.length }} 个进程</n-tag>
+            </n-space>
+            <n-button size="small" secondary @click="loadProcesses">刷新进程</n-button>
+          </div>
           <n-data-table :columns="procColumns" :data="filtered" :row-key="(r: Row) => r.pid" size="small" />
         </n-tab-pane>
         <n-tab-pane name="net" tab="网络">
@@ -201,8 +266,13 @@ onMounted(async () => {
 
 <style scoped>
 .head-sub {
-  font-size: 13px;
-  margin-top: 4px;
+  font-size: 12.5px;
+  margin-top: 3px;
+}
+.auto-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .chart-grid {
   display: grid;
@@ -212,5 +282,10 @@ onMounted(async () => {
 .net-sum {
   font-size: 13px;
   margin-bottom: 10px;
+}
+@media (max-width: 520px) {
+  .chart-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

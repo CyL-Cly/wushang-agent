@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NIcon, NProgress, NSpin, NTag, useMessage } from 'naive-ui'
-import { ChevronDown, ChevronRight, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
 import { errorMessage, formatTime } from '../api/client'
 import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType } from '../stores/tasks'
@@ -112,6 +112,16 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
     message.error('操作失败：' + errorMessage(e))
   } finally {
     busy.value = ''
+  }
+}
+
+async function copyLog() {
+  if (!logText.value) return
+  try {
+    await navigator.clipboard.writeText(logText.value)
+    message.success('日志已复制')
+  } catch {
+    message.warning('复制失败，请手动选择复制')
   }
 }
 
@@ -236,6 +246,9 @@ onBeforeUnmount(() => {
           <div class="task-block-title ws-muted task-block-head">
             <span>日志</span>
             <span v-if="liveLogging" class="task-live"><i class="task-live-dot" />实时刷新中</span>
+            <n-button v-if="logText" size="tiny" quaternary style="margin-left: auto" @click="copyLog">
+              <template #icon><n-icon :component="Copy" :size="12" /></template>复制
+            </n-button>
           </div>
           <pre v-if="logText" ref="logPre" class="task-pre" @scroll.passive="onLogScroll">{{ logText }}</pre>
           <div v-else class="ws-muted task-empty">暂无日志输出</div>
@@ -262,7 +275,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 .task-card.active {
-  border-color: rgba(37, 99, 235, 0.45);
+  border-color: var(--ws-primary);
 }
 .task-row {
   display: flex;

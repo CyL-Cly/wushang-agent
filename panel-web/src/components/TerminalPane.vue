@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Terminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
 import { wsUrl } from '../api/client'
 
-const props = defineProps<{
-  dark: boolean
-  fontSize: number
-  visible: boolean
-}>()
+export type TermColorScheme = 'classic' | 'midnight' | 'auto'
+
+const props = withDefaults(
+  defineProps<{
+    dark: boolean
+    fontSize: number
+    visible: boolean
+    colorScheme?: TermColorScheme
+  }>(),
+  { colorScheme: 'classic' },
+)
 
 const emit = defineEmits<{
   (e: 'status', v: { state: 'connecting' | 'open' | 'closed' | 'error'; message?: string }): void
@@ -28,8 +34,39 @@ let userClosed = false
 let dataSub: { dispose: () => void } | null = null
 let resizeSub: { dispose: () => void } | null = null
 
-function themeFor(dark: boolean) {
-  if (dark) {
+const bgColor = computed(() => {
+  if (props.colorScheme === 'classic') return '#111418'
+  if (props.colorScheme === 'midnight') return '#0b1220'
+  return props.dark ? '#0b1220' : '#ffffff'
+})
+
+function themeFor(scheme: TermColorScheme, dark: boolean) {
+  if (scheme === 'classic') {
+    return {
+      background: '#111418',
+      foreground: '#e6edf3',
+      cursor: '#20a53a',
+      cursorAccent: '#111418',
+      selectionBackground: 'rgba(32,165,58,0.35)',
+      black: '#1f2937',
+      red: '#f87171',
+      green: '#4ade80',
+      yellow: '#facc15',
+      blue: '#60a5fa',
+      magenta: '#c084fc',
+      cyan: '#22d3ee',
+      white: '#e6edf3',
+      brightBlack: '#6b7280',
+      brightRed: '#fca5a5',
+      brightGreen: '#86efac',
+      brightYellow: '#fde047',
+      brightBlue: '#93c5fd',
+      brightMagenta: '#d8b4fe',
+      brightCyan: '#67e8f9',
+      brightWhite: '#ffffff',
+    }
+  }
+  if (scheme === 'midnight' || dark) {
     return {
       background: '#0b1220',
       foreground: '#e2e8f0',
@@ -57,9 +94,9 @@ function themeFor(dark: boolean) {
   return {
     background: '#ffffff',
     foreground: '#1f2937',
-    cursor: '#2563eb',
+    cursor: '#20a53a',
     cursorAccent: '#ffffff',
-    selectionBackground: 'rgba(37,99,235,0.22)',
+    selectionBackground: 'rgba(32,165,58,0.22)',
     black: '#1f2937',
     red: '#dc2626',
     green: '#16a34a',
@@ -101,6 +138,15 @@ function sendResize() {
   if (ws && ws.readyState === WebSocket.OPEN && term) {
     ws.send(JSON.stringify({ t: 'r', c: term.cols, r: term.rows }))
   }
+}
+
+function sendInput(data: string): boolean {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ t: 'i', d: data }))
+    term?.focus()
+    return true
+  }
+  return false
 }
 
 function connect() {
@@ -183,7 +229,7 @@ function focus() {
   if (term) term.focus()
 }
 
-defineExpose({ reconnect, clearScreen, focus, fit: doFit })
+defineExpose({ reconnect, clearScreen, focus, fit: doFit, sendInput })
 
 onMounted(async () => {
   const [{ Terminal: XTerm }, { FitAddon: XFitAddon }] = await Promise.all([
@@ -195,11 +241,11 @@ onMounted(async () => {
   term = new XTerm({
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
     fontSize: props.fontSize,
-    lineHeight: 1.2,
+    lineHeight: 1.25,
     cursorBlink: true,
     scrollback: 8000,
     allowTransparency: false,
-    theme: themeFor(props.dark),
+    theme: themeFor(props.colorScheme, props.dark),
   })
   fit = new XFitAddon()
   term.loadAddon(fit)
@@ -228,9 +274,9 @@ watch(
 )
 
 watch(
-  () => props.dark,
-  (v) => {
-    if (term) term.options.theme = themeFor(v)
+  () => [props.colorScheme, props.dark] as const,
+  ([scheme, dark]) => {
+    if (term) term.options.theme = themeFor(scheme, dark)
   },
 )
 
@@ -268,7 +314,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="term-pane">
+  <div class="term-pane" :style="{ background: bgColor }">
     <div ref="hostEl" class="term-host"></div>
     <div ref="measureEl" style="display: none"></div>
   </div>
@@ -278,12 +324,8 @@ onBeforeUnmount(() => {
 .term-pane {
   width: 100%;
   height: 100%;
-  background: #fff;
   padding: 6px 4px 4px 8px;
   overflow: hidden;
-}
-:global(html[data-theme='dark']) .term-pane {
-  background: #0b1220;
 }
 .term-host {
   width: 100%;

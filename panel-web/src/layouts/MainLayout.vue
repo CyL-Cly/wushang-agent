@@ -3,7 +3,6 @@ import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import {
   NAvatar,
-  NBadge,
   NButton,
   NDrawer,
   NDrawerContent,
@@ -14,6 +13,7 @@ import {
   NInput,
   NMenu,
   NModal,
+  NPopover,
   NTag,
   useDialog,
   useMessage,
@@ -25,19 +25,23 @@ import {
   Bell,
   Boxes,
   CalendarClock,
+  ChevronRight,
   Cog,
   Folder,
   Globe,
+  KeyRound,
   LayoutDashboard,
   ListTodo,
+  Loader2,
   LogOut,
   Menu as MenuIcon,
   Monitor,
   Moon,
   Package,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
-  KeyRound,
+  RefreshCw,
   ScrollText,
   Search,
   Server,
@@ -48,14 +52,14 @@ import {
   SquareTerminal,
   Sun,
   Users,
+  X,
 } from 'lucide-vue-next'
 import { useAuthStore } from '../stores/auth'
-import { useThemeStore, type ThemeMode } from '../stores/theme'
+import { ACCENT_PRESETS, useThemeStore, type AccentKey, type ThemeMode } from '../stores/theme'
 import { useTaskStore } from '../stores/tasks'
 import { api } from '../api'
-import { errorMessage } from '../api/client'
-import { menuItems, type MenuItem } from '../router/menu'
-import { apiUrl } from '../api/client'
+import { apiUrl, errorMessage } from '../api/client'
+import { findMenuByPath, findMenuTrail, menuItems, type MenuItem } from '../router/menu'
 import CommandPalette, { type PaletteAction } from '../components/CommandPalette.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
 
@@ -68,6 +72,7 @@ const message = useMessage()
 const dialog = useDialog()
 
 const COLLAPSE_KEY = 'wushang.sider.collapsed'
+const TABS_KEY = 'wushang.open.tabs'
 const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1')
 const isMobile = ref(typeof window !== 'undefined' ? window.innerWidth < 900 : false)
 const mobileNav = ref(false)
@@ -76,6 +81,74 @@ const pwdOpen = ref(false)
 const pwdSaving = ref(false)
 const pwdForm = ref({ old: '', next: '', confirm: '' })
 const pwdError = ref('')
+const expandedKeys = ref<string[]>([])
+
+interface OpenTab {
+  path: string
+  title: string
+}
+
+function loadInitialTabs(): OpenTab[] {
+  const home: OpenTab = { path: '/', title: '首页' }
+  try {
+    const raw = sessionStorage.getItem(TABS_KEY)
+    if (!raw) return [home]
+    const parsed = JSON.parse(raw) as OpenTab[]
+    if (!Array.isArray(parsed)) return [home]
+    const valid = parsed.filter((t) => t && typeof t.path === 'string' && typeof t.title === 'string')
+    if (!valid.some((t) => t.path === '/')) valid.unshift(home)
+    return valid.slice(0, 10)
+  } catch {
+    return [home]
+  }
+}
+
+const openTabs = ref<OpenTab[]>(loadInitialTabs())
+
+function saveTabs() {
+  try {
+    sessionStorage.setItem(TABS_KEY, JSON.stringify(openTabs.value))
+  } catch {
+    // ignore
+  }
+}
+
+function ensureTab(path: string) {
+  if (!path || path === '/login') return
+  const menuItem = findMenuByPath(path)
+  const title = menuItem?.label || (route.meta.title as string) || '页面'
+  if (openTabs.value.some((t) => t.path === path)) return
+  if (path === '/') {
+    openTabs.value.unshift({ path: '/', title: '首页' })
+  } else {
+    openTabs.value.push({ path, title })
+    while (openTabs.value.length > 10) {
+      const idx = openTabs.value.findIndex((t) => t.path !== '/' && t.path !== path)
+      if (idx >= 0) openTabs.value.splice(idx, 1)
+      else break
+    }
+  }
+  saveTabs()
+}
+
+function closeTab(path: string) {
+  if (path === '/') return
+  const idx = openTabs.value.findIndex((t) => t.path === path)
+  if (idx < 0) return
+  openTabs.value.splice(idx, 1)
+  saveTabs()
+  if (route.path === path) {
+    const next = openTabs.value[Math.max(0, idx - 1)] || openTabs.value[0]
+    void router.push(next.path)
+  }
+}
+
+function closeOtherTabs() {
+  const current = openTabs.value.find((t) => t.path === route.path)
+  openTabs.value = [{ path: '/', title: '首页' }]
+  if (current && current.path !== '/') openTabs.value.push(current)
+  saveTabs()
+}
 
 const iconMap: Record<string, unknown> = {
   dashboard: LayoutDashboard,
@@ -98,18 +171,64 @@ const iconMap: Record<string, unknown> = {
   settings: Settings,
 }
 
-function buildOptions(items: MenuItem[]): MenuOption[] {
-  return items.map((it) => ({
+function buildMenuOption(it: MenuItem): MenuOption {
+  return {
     key: it.path || it.key,
     label: it.label,
     icon: it.icon && iconMap[it.icon] ? () => h(NIcon, { component: iconMap[it.icon!] as never }) : undefined,
-    children: it.children ? buildOptions(it.children) : undefined,
-  }))
+    children: it.children ? it.children.map(buildMenuOption) : undefined,
+  }
 }
 
-const menuOptions = computed(() => buildOptions(menuItems))
+const desktopMenuOptions = computed<MenuOption[]>(() => {
+  if (collapsed.value) {
+    return menuItems.map(buildMenuOption)
+  }
+  const groups: Array<{ name: string; items: MenuItem[] }> = []
+  for (const it of menuItems) {
+    const g = it.group || '其他'
+    let bucket = groups.find((x) => x.name === g)
+    if (!bucket) {
+      bucket = { name: g, items: [] }
+      groups.push(bucket)
+    }
+    bucket.items.push(it)
+  }
+  return groups.map((g) => ({
+    type: 'group',
+    label: g.name,
+    key: `group:${g.name}`,
+    children: g.items.map(buildMenuOption),
+  }))
+})
+
+const mobileMenuOptions = computed<MenuOption[]>(() => menuItems.map(buildMenuOption))
 const activeKey = computed(() => route.path)
-const currentTitle = computed(() => (route.meta.title as string) || '')
+const trail = computed(() => {
+  const found = findMenuTrail(route.path)
+  if (found.length) return found
+  const title = (route.meta.title as string) || ''
+  return title ? [{ label: title }] : []
+})
+
+function syncExpandedForPath(path: string) {
+  const found = findMenuTrail(path)
+  const next = new Set(expandedKeys.value)
+  for (const item of found) {
+    if (item.parentKey) next.add(item.parentKey)
+  }
+  expandedKeys.value = Array.from(next)
+}
+
+watch(
+  () => route.path,
+  (p) => {
+    mobileNav.value = false
+    syncExpandedForPath(p)
+    ensureTab(p)
+  },
+  { immediate: true },
+)
 
 watch(collapsed, (v) => {
   try {
@@ -119,13 +238,6 @@ watch(collapsed, (v) => {
   }
 })
 
-watch(
-  () => route.fullPath,
-  () => {
-    mobileNav.value = false
-  },
-)
-
 function onResize() {
   isMobile.value = window.innerWidth < 900
   if (!isMobile.value) mobileNav.value = false
@@ -133,20 +245,26 @@ function onResize() {
 
 function navigate(key: string) {
   mobileNav.value = false
-  if (key !== route.path) void router.push(key)
+  if (key.startsWith('/') && key !== route.path) void router.push(key)
 }
 
-// ---- 主题 ----
-const themeOptions = [
-  { label: '明亮', key: 'light', icon: () => h(NIcon, { component: Sun }) },
-  { label: '深色', key: 'dark', icon: () => h(NIcon, { component: Moon }) },
-  { label: '跟随系统', key: 'system', icon: () => h(NIcon, { component: Monitor }) },
+function refreshCurrent() {
+  window.dispatchEvent(new CustomEvent('ws:refresh'))
+}
+
+// ---- 主题与配色 ----
+const themeModeItems: Array<{ label: string; key: ThemeMode; icon: unknown }> = [
+  { label: '明亮', key: 'light', icon: Sun },
+  { label: '深色', key: 'dark', icon: Moon },
+  { label: '跟随系统', key: 'system', icon: Monitor },
 ]
 const themeIcon = computed(() => (theme.mode === 'system' ? Monitor : theme.isDark ? Moon : Sun))
 
 // ---- 用户菜单 ----
 function onUserMenu(key: string) {
-  if (key === 'password') {
+  if (key === 'settings') {
+    void router.push('/settings')
+  } else if (key === 'password') {
     pwdForm.value = { old: '', next: '', confirm: '' }
     pwdError.value = ''
     pwdOpen.value = true
@@ -165,12 +283,15 @@ function onUserMenu(key: string) {
 }
 
 const userOptions = [
+  { label: '面板设置', key: 'settings', icon: () => h(NIcon, { component: Settings }) },
   { label: '修改密码', key: 'password', icon: () => h(NIcon, { component: KeyRound }) },
   { type: 'divider', key: 'd1' },
   { label: '退出登录', key: 'logout', icon: () => h(NIcon, { component: LogOut }) },
 ]
 
-const roleLabel = computed(() => (auth.isAdmin ? '管理员' : auth.user?.role === 'readonly' || auth.user?.role === 'viewer' ? '只读用户' : auth.user?.role || ''))
+const roleLabel = computed(() =>
+  auth.isAdmin ? '管理员' : auth.user?.role === 'readonly' || auth.user?.role === 'viewer' ? '只读用户' : auth.user?.role || '',
+)
 
 // ---- 修改密码 ----
 async function savePassword() {
@@ -235,10 +356,20 @@ async function copyEntryUrl() {
 }
 
 const paletteActions = computed<PaletteAction[]>(() => [
-  { id: 'refresh', title: '刷新当前页面数据', subtitle: '操作', keywords: 'refresh reload', run: () => window.dispatchEvent(new CustomEvent('ws:refresh')) },
-  { id: 'theme-light', title: '主题：明亮', subtitle: '操作', keywords: 'theme light 主题', run: () => theme.setMode('light' as ThemeMode) },
-  { id: 'theme-dark', title: '主题：深色', subtitle: '操作', keywords: 'theme dark 主题', run: () => theme.setMode('dark' as ThemeMode) },
-  { id: 'theme-system', title: '主题：跟随系统', subtitle: '操作', keywords: 'theme system 主题', run: () => theme.setMode('system' as ThemeMode) },
+  { id: 'refresh', title: '刷新当前页面数据', subtitle: '操作', keywords: 'refresh reload', run: refreshCurrent },
+  { id: 'dir-wwwroot', title: '打开目录：/www/wwwroot', subtitle: '常用目录', keywords: 'files wwwroot 网站目录', run: () => router.push({ path: '/files', query: { path: '/www/wwwroot' } }) },
+  { id: 'dir-etc', title: '打开目录：/etc', subtitle: '常用目录', keywords: 'files etc 配置', run: () => router.push({ path: '/files', query: { path: '/etc' } }) },
+  { id: 'dir-log', title: '打开目录：/var/log', subtitle: '常用目录', keywords: 'files log 日志目录', run: () => router.push({ path: '/files', query: { path: '/var/log' } }) },
+  ...ACCENT_PRESETS.map((p) => ({
+    id: `accent-${p.key}`,
+    title: `主题配色：${p.name}`,
+    subtitle: '外观',
+    keywords: `accent color theme 配色 主题 ${p.name}`,
+    run: () => theme.setAccent(p.key as AccentKey),
+  })),
+  { id: 'theme-light', title: '主题模式：明亮', subtitle: '外观', keywords: 'theme light 主题', run: () => theme.setMode('light' as ThemeMode) },
+  { id: 'theme-dark', title: '主题模式：深色', subtitle: '外观', keywords: 'theme dark 主题', run: () => theme.setMode('dark' as ThemeMode) },
+  { id: 'theme-system', title: '主题模式：跟随系统', subtitle: '外观', keywords: 'theme system 主题', run: () => theme.setMode('system' as ThemeMode) },
   { id: 'copy-url', title: '复制面板登录地址', subtitle: '操作', keywords: 'copy url entry 入口', run: copyEntryUrl },
   { id: 'open-tasks', title: '打开任务中心', subtitle: '操作', keywords: 'task 任务', run: () => tasks.openTaskCenter() },
   {
@@ -283,98 +414,215 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="shell">
-    <!-- 桌面端侧栏 -->
+    <!-- 桌面端侧栏（宝塔经典深炭灰） -->
     <aside v-if="!isMobile" class="sider" :class="{ collapsed }">
       <div class="sider-brand" @click="router.push('/')">
-        <div class="brand-logo">
-          <n-icon :component="Server" :size="20" />
+        <div class="brand-logo" :style="{ background: theme.palette.gradient }">
+          <n-icon :component="Server" :size="18" />
         </div>
         <div v-if="!collapsed" class="brand-text">
           <div class="brand-name">{{ auth.panelName }}</div>
-          <div class="brand-ver">v{{ auth.version || '-' }}</div>
+          <div class="brand-ver">
+            <span class="ws-status-dot ok" />
+            <span>v{{ auth.version || '-' }}</span>
+          </div>
         </div>
       </div>
       <div class="sider-menu">
         <n-menu
+          v-model:expanded-keys="expandedKeys"
           :value="activeKey"
-          :options="menuOptions"
+          :options="desktopMenuOptions"
           :collapsed="collapsed"
-          :collapsed-width="64"
-          :collapsed-icon-size="20"
+          :collapsed-width="60"
+          :collapsed-icon-size="18"
           :indent="18"
-          :root-indent="18"
+          :root-indent="16"
           @update:value="navigate"
         />
       </div>
       <div class="sider-foot" :class="{ center: collapsed }">
-        <span v-if="!collapsed">Wushang Server Panel</span>
+        <span v-if="!collapsed" class="foot-inner">
+          <span class="ws-status-dot ok" />
+          <span>服务运行正常</span>
+        </span>
+        <span v-else class="ws-status-dot ok" title="服务运行正常" />
       </div>
     </aside>
 
     <!-- 移动端抽屉菜单 -->
-    <n-drawer v-model:show="mobileNav" placement="left" :width="250" display-directive="show">
+    <n-drawer v-model:show="mobileNav" placement="left" :width="240" display-directive="show">
       <n-drawer-content body-content-style="padding: 0" :native-scrollbar="false">
         <div class="sider-brand drawer-brand">
-          <div class="brand-logo">
-            <n-icon :component="Server" :size="20" />
+          <div class="brand-logo" :style="{ background: theme.palette.gradient }">
+            <n-icon :component="Server" :size="18" />
           </div>
           <div class="brand-text">
             <div class="brand-name">{{ auth.panelName }}</div>
-            <div class="brand-ver">v{{ auth.version || '-' }}</div>
+            <div class="brand-ver">
+              <span class="ws-status-dot ok" />
+              <span>v{{ auth.version || '-' }}</span>
+            </div>
           </div>
         </div>
-        <n-menu :value="activeKey" :options="menuOptions" @update:value="navigate" />
+        <n-menu v-model:expanded-keys="expandedKeys" :value="activeKey" :options="mobileMenuOptions" @update:value="navigate" />
       </n-drawer-content>
     </n-drawer>
 
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <n-button v-if="!isMobile" quaternary circle :title="collapsed ? '展开菜单' : '收起菜单'" @click="collapsed = !collapsed">
+          <n-button
+            v-if="!isMobile"
+            quaternary
+            circle
+            size="small"
+            :title="collapsed ? '展开菜单' : '收起菜单'"
+            @click="collapsed = !collapsed"
+          >
             <template #icon>
-              <n-icon :component="collapsed ? PanelLeftOpen : PanelLeftClose" />
+              <n-icon :component="collapsed ? PanelLeftOpen : PanelLeftClose" :size="17" />
             </template>
           </n-button>
-          <n-button v-else quaternary circle title="打开菜单" @click="mobileNav = true">
+          <n-button v-else quaternary circle size="small" title="打开菜单" @click="mobileNav = true">
             <template #icon>
-              <n-icon :component="MenuIcon" />
+              <n-icon :component="MenuIcon" :size="18" />
             </template>
           </n-button>
-          <span class="topbar-title">{{ currentTitle }}</span>
+
+          <nav class="topbar-crumb" aria-label="面包屑">
+            <template v-for="(item, idx) in trail" :key="item.label + idx">
+              <n-icon v-if="idx > 0" :component="ChevronRight" :size="14" class="crumb-sep" />
+              <span class="crumb-label" :class="{ active: idx === trail.length - 1 }">{{ item.label }}</span>
+            </template>
+          </nav>
+
+          <n-button quaternary circle size="small" title="刷新当前页面" @click="refreshCurrent">
+            <template #icon>
+              <n-icon :component="RefreshCw" :size="15" />
+            </template>
+          </n-button>
         </div>
 
         <div class="topbar-right">
           <button class="search-trigger" title="全局搜索 (Ctrl+K)" @click="paletteOpen = true">
-            <n-icon :component="Search" :size="16" />
+            <n-icon :component="Search" :size="15" />
             <span class="search-text">搜索页面或操作…</span>
             <kbd>Ctrl K</kbd>
           </button>
 
-          <n-badge :value="tasks.activeCount" :max="99" :show="tasks.activeCount > 0" type="info">
-            <n-button quaternary circle title="任务中心" @click="tasks.openTaskCenter()">
-              <template #icon>
-                <n-icon :component="Bell" />
-              </template>
-            </n-button>
-          </n-badge>
+          <n-button quaternary circle size="small" title="本机终端" @click="navigate('/terminal')">
+            <template #icon>
+              <n-icon :component="SquareTerminal" :size="17" />
+            </template>
+          </n-button>
 
-          <n-dropdown trigger="click" :options="themeOptions" :value="theme.mode" @select="(k: ThemeMode) => theme.setMode(k)">
-            <n-button quaternary circle :title="'主题：' + (theme.mode === 'system' ? '跟随系统' : theme.mode === 'dark' ? '深色' : '明亮')">
-              <template #icon>
-                <n-icon :component="themeIcon" />
-              </template>
-            </n-button>
-          </n-dropdown>
+          <button
+            v-if="tasks.activeCount > 0"
+            class="task-pill"
+            title="打开任务中心"
+            @click="tasks.openTaskCenter()"
+          >
+            <n-icon :component="Loader2" :size="14" class="task-spin" />
+            <span>{{ tasks.activeCount }} 个任务进行中</span>
+          </button>
+          <n-button v-else quaternary circle size="small" title="任务中心" @click="tasks.openTaskCenter()">
+            <template #icon>
+              <n-icon :component="Bell" :size="17" />
+            </template>
+          </n-button>
+
+          <n-popover trigger="click" placement="bottom-end" :width="220">
+            <template #trigger>
+              <n-button
+                quaternary
+                circle
+                size="small"
+                :title="'外观与配色（' + theme.palette.name + '）'"
+              >
+                <template #icon>
+                  <n-icon :component="Palette" :size="17" />
+                </template>
+              </n-button>
+            </template>
+            <div class="theme-pop">
+              <div class="theme-pop-title">主题模式</div>
+              <div class="theme-mode-row">
+                <button
+                  v-for="m in themeModeItems"
+                  :key="m.key"
+                  class="theme-mode-btn"
+                  :class="{ active: theme.mode === m.key }"
+                  @click="theme.setMode(m.key)"
+                >
+                  <n-icon :component="m.icon as never" :size="14" />
+                  <span>{{ m.label }}</span>
+                </button>
+              </div>
+              <div class="theme-pop-title" style="margin-top: 12px">主题配色</div>
+              <div class="accent-row">
+                <button
+                  v-for="p in ACCENT_PRESETS"
+                  :key="p.key"
+                  class="accent-dot"
+                  :class="{ active: theme.accent === p.key }"
+                  :style="{ background: p.primary }"
+                  :title="p.name"
+                  :aria-label="'切换配色：' + p.name"
+                  @click="theme.setAccent(p.key)"
+                >
+                  <span v-if="theme.accent === p.key" class="accent-check">✓</span>
+                </button>
+              </div>
+              <div class="accent-caption ws-muted">当前：{{ theme.palette.name }} · {{ theme.mode === 'system' ? '跟随系统' : theme.mode === 'dark' ? '深色' : '明亮' }}</div>
+            </div>
+          </n-popover>
+
+          <n-button
+            quaternary
+            circle
+            size="small"
+            class="theme-quick-btn"
+            :title="'主题：' + (theme.mode === 'system' ? '跟随系统' : theme.mode === 'dark' ? '深色' : '明亮')"
+            @click="theme.setMode(theme.isDark ? 'light' : 'dark')"
+          >
+            <template #icon>
+              <n-icon :component="themeIcon" :size="16" />
+            </template>
+          </n-button>
 
           <n-dropdown trigger="click" :options="userOptions" @select="onUserMenu">
             <button class="user-trigger">
-              <n-avatar round :size="28" color="#2563eb">{{ (auth.user?.name || '?').slice(0, 1).toUpperCase() }}</n-avatar>
+              <n-avatar round :size="26" :color="theme.primary">{{ (auth.user?.name || '?').slice(0, 1).toUpperCase() }}</n-avatar>
               <span class="user-name">{{ auth.user?.name }}</span>
-              <n-tag v-if="roleLabel" size="tiny" :bordered="false" :type="auth.isAdmin ? 'info' : 'default'">{{ roleLabel }}</n-tag>
+              <n-tag v-if="roleLabel" size="tiny" :bordered="false" :type="auth.isAdmin ? 'success' : 'default'">{{ roleLabel }}</n-tag>
             </button>
           </n-dropdown>
         </div>
       </header>
+
+      <!-- 快捷页面多标签栏（桌面端） -->
+      <div v-if="!isMobile" class="tab-bar">
+        <div class="tab-scroll">
+          <div
+            v-for="t in openTabs"
+            :key="t.path"
+            class="page-tab"
+            :class="{ active: t.path === route.path }"
+            @click="navigate(t.path)"
+            @auxclick.middle.prevent="closeTab(t.path)"
+          >
+            <span class="page-tab-dot" />
+            <span class="page-tab-label">{{ t.title }}</span>
+            <button v-if="t.path !== '/'" class="page-tab-close" :title="'关闭 ' + t.title" @click.stop="closeTab(t.path)">
+              <n-icon :component="X" :size="12" />
+            </button>
+          </div>
+        </div>
+        <button v-if="openTabs.length > 2" class="tab-clear" title="关闭其他标签" @click="closeOtherTabs">
+          关闭其他
+        </button>
+      </div>
 
       <main class="content">
         <router-view />
@@ -432,7 +680,7 @@ onBeforeUnmount(() => {
   background: var(--ws-bg);
 }
 .sider {
-  width: 220px;
+  width: 208px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -444,50 +692,57 @@ onBeforeUnmount(() => {
   color: var(--ws-sidebar-text);
   transition: width 0.18s ease;
   overflow: hidden;
+  border-right: 1px solid rgba(255, 255, 255, 0.04);
 }
 .sider.collapsed {
-  width: 64px;
+  width: 60px;
 }
 .sider-brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 14px 14px;
+  padding: 0 14px;
   cursor: pointer;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.15);
-  min-height: 58px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  height: 50px;
   flex: none;
 }
 .sider.collapsed .sider-brand {
   justify-content: center;
-  padding: 14px 0;
+  padding: 0;
 }
 .sider-brand .brand-logo {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: linear-gradient(135deg, #2563eb, #0ea5e9);
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   color: #fff;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
 }
 .brand-text {
   min-width: 0;
 }
 .brand-name {
-  font-weight: 600;
-  font-size: 15px;
+  font-weight: 700;
+  font-size: 14px;
   color: #f8fafc;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 150px;
+  max-width: 142px;
+  line-height: 1.25;
 }
 .brand-ver {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   color: #94a3b8;
+  line-height: 1.2;
+  margin-top: 1px;
 }
 .sider-menu {
   flex: 1 1 auto;
@@ -495,37 +750,98 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 6px 0;
+  padding: 4px 0 10px;
 }
 .sider-foot {
-  padding: 10px 14px;
-  font-size: 11px;
-  color: #64748b;
-  border-top: 1px solid rgba(148, 163, 184, 0.15);
+  padding: 8px 14px;
+  font-size: 11.5px;
+  color: #8b9bb4;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
   white-space: nowrap;
   flex: none;
+  height: 34px;
+  display: flex;
+  align-items: center;
 }
 .sider-foot.center {
-  text-align: center;
+  justify-content: center;
+  padding: 8px 0;
+}
+.foot-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
 }
 .drawer-brand {
   background: var(--ws-sidebar-bg);
   color: var(--ws-sidebar-text);
 }
-:deep(.sider .n-menu-item-content-header) {
+
+/* 宝塔风格侧栏菜单覆盖 */
+:deep(.sider .n-menu .n-menu-item-group .n-menu-item-group-title) {
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  height: 26px;
+  padding-left: 16px !important;
+  margin-top: 4px;
+}
+:deep(.sider .n-menu .n-menu-item) {
+  height: 36px;
+  margin-top: 1px;
+}
+:deep(.sider .n-menu .n-menu-item-content) {
   color: var(--ws-sidebar-text);
+  padding-right: 12px;
+  position: relative;
 }
-:deep(.sider .n-menu-item-content--selected .n-menu-item-content-header) {
-  color: #fff;
+:deep(.sider .n-menu .n-menu-item-content::before) {
+  left: 6px;
+  right: 6px;
+  border-radius: 6px;
+  background-color: transparent;
 }
-:deep(.sider .n-menu-item-content--selected) {
-  background: var(--ws-sidebar-active) !important;
+:deep(.sider .n-menu .n-menu-item-content:hover::before) {
+  background-color: var(--ws-sidebar-hover);
 }
-:deep(.sider .n-menu-item-content--selected::before) {
-  background: transparent !important;
+:deep(.sider .n-menu .n-menu-item-content:hover .n-menu-item-content-header),
+:deep(.sider .n-menu .n-menu-item-content:hover .n-menu-item-content__icon) {
+  color: #f8fafc;
 }
-:deep(.sider .n-menu-item-content) {
+:deep(.sider .n-menu .n-menu-item-content-header) {
   color: var(--ws-sidebar-text);
+  font-size: 13px;
+}
+:deep(.sider .n-menu .n-menu-item-content__icon) {
+  color: #94a3b8;
+}
+:deep(.sider .n-menu .n-menu-item-content__arrow) {
+  color: #7c8ca5;
+}
+:deep(.sider .n-menu .n-menu-item-content--selected::before) {
+  background-color: rgba(255, 255, 255, 0.09) !important;
+}
+:deep(.sider .n-menu .n-menu-item-content--selected::after) {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--ws-primary);
+}
+:deep(.sider .n-menu .n-menu-item-content--selected .n-menu-item-content-header) {
+  color: #ffffff !important;
+  font-weight: 600;
+}
+:deep(.sider .n-menu .n-menu-item-content--selected .n-menu-item-content__icon) {
+  color: var(--ws-primary) !important;
+}
+:deep(.sider .n-menu .n-menu-item-content--child-active .n-menu-item-content-header),
+:deep(.sider .n-menu .n-menu-item-content--child-active .n-menu-item-content__icon) {
+  color: #f1f5f9;
 }
 
 .main {
@@ -535,61 +851,171 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 .topbar {
-  height: 58px;
+  height: 50px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 14px;
+  padding: 0 12px;
   background: var(--ws-bg-card);
   border-bottom: 1px solid var(--ws-border);
 }
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
-.topbar-title {
-  font-size: 16px;
-  font-weight: 600;
+.topbar-crumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin: 0 2px;
+}
+.crumb-sep {
+  color: var(--ws-text-2);
+  opacity: 0.6;
+  flex: none;
+}
+.crumb-label {
+  font-size: 13.5px;
+  color: var(--ws-text-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.crumb-label.active {
+  color: var(--ws-text);
+  font-weight: 600;
+}
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: none;
 }
 .search-trigger {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 34px;
+  gap: 7px;
+  height: 30px;
   padding: 0 10px;
   margin-right: 4px;
   border: 1px solid var(--ws-border);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--ws-bg-soft);
   color: var(--ws-text-2);
   cursor: pointer;
-  font-size: 13px;
-  transition: border-color 0.15s;
+  font-size: 12.5px;
+  transition: border-color 0.15s, color 0.15s;
 }
 .search-trigger:hover {
-  border-color: #2563eb;
+  border-color: var(--ws-primary);
+  color: var(--ws-text);
 }
 .search-trigger kbd {
-  font-size: 11px;
+  font-size: 10.5px;
   font-family: inherit;
   border: 1px solid var(--ws-border);
   border-radius: 4px;
-  padding: 0 5px;
-  line-height: 18px;
+  padding: 0 4px;
+  line-height: 17px;
   background: var(--ws-bg-card);
+}
+.task-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-primary);
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.task-spin {
+  animation: ws-spin 1.1s linear infinite;
+}
+@keyframes ws-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.theme-pop {
+  padding: 2px 0;
+}
+.theme-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ws-text-2);
+  margin-bottom: 8px;
+}
+.theme-mode-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.theme-mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 4px;
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  background: var(--ws-bg-soft);
+  color: var(--ws-text-2);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.theme-mode-btn:hover {
+  border-color: var(--ws-primary);
+  color: var(--ws-text);
+}
+.theme-mode-btn.active {
+  border-color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.accent-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.accent-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+.accent-dot:hover {
+  transform: scale(1.08);
+}
+.accent-dot.active {
+  box-shadow: 0 0 0 2px var(--ws-bg-card), 0 0 0 4px var(--ws-primary);
+}
+.accent-caption {
+  font-size: 11.5px;
+  margin-top: 8px;
 }
 .user-trigger {
   display: flex;
@@ -598,14 +1024,112 @@ onBeforeUnmount(() => {
   border: none;
   background: transparent;
   cursor: pointer;
-  padding: 4px 6px;
-  border-radius: 8px;
+  padding: 3px 6px;
+  border-radius: 6px;
   color: var(--ws-text);
   font-size: 13px;
 }
 .user-trigger:hover {
   background: var(--ws-bg-soft);
 }
+
+/* 多标签快捷栏 */
+.tab-bar {
+  height: 34px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  background: var(--ws-bg-card);
+  border-bottom: 1px solid var(--ws-border);
+}
+.tab-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  min-width: 0;
+  flex: 1;
+  scrollbar-width: none;
+}
+.tab-scroll::-webkit-scrollbar {
+  display: none;
+}
+.page-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px 0 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--ws-text-2);
+  background: var(--ws-bg-soft);
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: all 0.12s;
+  user-select: none;
+}
+.page-tab:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-border);
+}
+.page-tab.active {
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  border-color: rgba(32, 165, 58, 0.25);
+  border-color: color-mix(in srgb, var(--ws-primary) 30%, transparent);
+  font-weight: 600;
+}
+.page-tab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+}
+.page-tab.active .page-tab-dot {
+  opacity: 1;
+}
+.page-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0;
+  opacity: 0.65;
+}
+.page-tab-close:hover {
+  opacity: 1;
+  background: rgba(148, 163, 184, 0.28);
+}
+.tab-clear {
+  border: none;
+  background: transparent;
+  color: var(--ws-text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  flex: none;
+}
+.tab-clear:hover {
+  color: var(--ws-primary);
+  background: var(--ws-bg-soft);
+}
+
 .content {
   flex: 1;
   overflow: auto;
@@ -631,14 +1155,15 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-left: auto;
 }
-@media (max-width: 700px) {
+@media (max-width: 780px) {
   .search-text,
   .search-trigger kbd,
-  .user-name {
+  .user-name,
+  .theme-quick-btn {
     display: none;
   }
   .search-trigger {
-    padding: 0 9px;
+    padding: 0 8px;
   }
   .topbar {
     padding: 0 8px;

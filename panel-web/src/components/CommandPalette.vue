@@ -20,6 +20,7 @@ const router = useRouter()
 const query = ref('')
 const active = ref(0)
 const inputRef = ref<InstanceType<typeof NInput> | null>(null)
+const listRef = ref<HTMLDivElement | null>(null)
 
 interface Entry {
   title: string
@@ -60,6 +61,12 @@ const filtered = computed<Entry[]>(() => {
 
 watch(filtered, () => {
   active.value = 0
+})
+
+watch(active, async (idx) => {
+  await nextTick()
+  const el = listRef.value?.children[idx] as HTMLElement | undefined
+  el?.scrollIntoView({ block: 'nearest' })
 })
 
 watch(
@@ -107,13 +114,13 @@ function onKeydown(e: KeyboardEvent) {
 <template>
   <n-modal :show="show" preset="card" :bordered="false" :style="{ width: 'min(620px, 94vw)', padding: '0' }" content-style="padding: 0" :closable="false" @update:show="emit('update:show', $event)" @keydown="onKeydown">
     <div class="pal-head">
-      <n-input ref="inputRef" v-model:value="query" size="large" placeholder="搜索页面和操作…" clearable :bordered="false" @keydown="onKeydown">
+      <n-input ref="inputRef" v-model:value="query" size="large" placeholder="搜索页面、常用目录或操作…" clearable :bordered="false" @keydown="onKeydown">
         <template #prefix>
           <n-icon :component="Search" />
         </template>
       </n-input>
     </div>
-    <div class="pal-list">
+    <div ref="listRef" class="pal-list">
       <div v-if="filtered.length === 0" class="pal-empty ws-muted">没有匹配的结果</div>
       <div
         v-for="(item, i) in filtered"
@@ -127,7 +134,7 @@ function onKeydown(e: KeyboardEvent) {
           <div class="pal-item-title">{{ item.title }}</div>
           <div class="pal-item-sub ws-muted">{{ item.subtitle }}</div>
         </div>
-        <n-icon :component="ArrowRight" :size="16" class="ws-muted" />
+        <n-icon :component="ArrowRight" :size="15" class="pal-arrow" />
       </div>
     </div>
     <div class="pal-foot ws-muted">
@@ -149,8 +156,9 @@ function onKeydown(e: KeyboardEvent) {
   padding: 8px;
 }
 .pal-empty {
-  padding: 32px 0;
+  padding: 36px 0;
   text-align: center;
+  font-size: 13px;
 }
 .pal-item {
   display: flex;
@@ -160,15 +168,25 @@ function onKeydown(e: KeyboardEvent) {
   padding: 8px 12px;
   border-radius: 6px;
   cursor: pointer;
+  transition: background 0.1s;
 }
 .pal-item.active {
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--ws-primary-soft);
+}
+.pal-item.active .pal-item-title,
+.pal-item.active .pal-arrow {
+  color: var(--ws-primary);
+}
+.pal-arrow {
+  color: var(--ws-text-2);
+  flex: none;
 }
 .pal-item-title {
   font-weight: 500;
+  font-size: 13.5px;
 }
 .pal-item-sub {
-  font-size: 12px;
+  font-size: 11.5px;
 }
 .pal-foot {
   display: flex;
@@ -176,6 +194,7 @@ function onKeydown(e: KeyboardEvent) {
   padding: 8px 16px;
   font-size: 12px;
   border-top: 1px solid var(--ws-border);
+  background: var(--ws-bg-soft);
 }
 .pal-foot kbd {
   display: inline-block;
@@ -187,6 +206,7 @@ function onKeydown(e: KeyboardEvent) {
   text-align: center;
   border: 1px solid var(--ws-border);
   border-radius: 4px;
+  background: var(--ws-bg-card);
   font-family: inherit;
 }
 </style>

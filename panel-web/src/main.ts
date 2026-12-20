@@ -17,19 +17,49 @@ import './styles/main.css'
 const app = createApp({
   render() {
     const theme = useThemeStore()
+    const p = theme.palette
+    const isDark = theme.isDark
     return h(
       NConfigProvider,
       {
-        theme: theme.isDark ? darkTheme : null,
+        theme: isDark ? darkTheme : null,
         locale: zhCN,
         dateLocale: dateZhCN,
         themeOverrides: {
           common: {
-            primaryColor: theme.primary,
-            primaryColorHover: '#3b82f6',
-            primaryColorPressed: '#1d4ed8',
-            primaryColorSuppl: '#3b82f6',
-            borderRadius: '6px',
+            primaryColor: p.primary,
+            primaryColorHover: p.hover,
+            primaryColorPressed: p.pressed,
+            primaryColorSuppl: p.hover,
+            borderRadius: '8px',
+            borderRadiusSmall: '6px',
+          },
+          Card: {
+            paddingSmall: '12px 14px',
+            paddingMedium: '16px',
+            borderRadius: '8px',
+            borderColor: isDark ? '#2a3140' : '#e4e8ef',
+            color: isDark ? '#171b24' : '#ffffff',
+          },
+          DataTable: {
+            thColor: isDark ? '#1d222d' : '#f6f8fa',
+            thColorHover: isDark ? '#242a38' : '#eef1f6',
+            tdColorHover: isDark ? '#1d222d' : '#f6f8fa',
+            borderColor: isDark ? '#2a3140' : '#e4e8ef',
+            thTextColor: isDark ? '#94a3b8' : '#475569',
+            thFontWeight: '600',
+            borderRadius: '8px',
+          },
+          Tabs: {
+            tabGapSmallLine: '20px',
+            tabGapMediumLine: '24px',
+            tabFontWeightActive: '600',
+            tabTextColorActiveLine: p.primary,
+            tabTextColorHoverLine: p.hover,
+            barColor: p.primary,
+          },
+          Progress: {
+            railColor: isDark ? '#262d3c' : '#e9edf3',
           },
         },
       },

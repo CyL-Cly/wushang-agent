@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NIcon, NTag, NTooltip } from 'naive-ui'
-import { Maximize2, Minimize2, Plus, RefreshCw, RotateCcw, Trash2, X } from 'lucide-vue-next'
-import TerminalPane from '../components/TerminalPane.vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { NButton, NCheckbox, NIcon, NInput, NSelect, NTag, NTooltip, useMessage } from 'naive-ui'
+import { Command, Maximize2, Minimize2, Plus, RefreshCw, RotateCcw, Send, Trash2, X } from 'lucide-vue-next'
+import TerminalPane, { type TermColorScheme } from '../components/TerminalPane.vue'
 import { useThemeStore } from '../stores/theme'
 
 interface Tab {
@@ -12,9 +12,104 @@ interface Tab {
   message?: string
 }
 
+interface Snippet {
+  id: string
+  name: string
+  cmd: string
+  builtin?: boolean
+}
+
+const BUILTIN_SNIPPETS: Snippet[] = [
+  { id: 'df', name: '查看磁盘空间', cmd: 'df -h', builtin: true },
+  { id: 'free', name: '查看内存使用', cmd: 'free -h', builtin: true },
+  { id: 'ports', name: '监听端口列表', cmd: 'ss -tulpn', builtin: true },
+  { id: 'uptime', name: '系统负载与运行时间', cmd: 'uptime', builtin: true },
+  { id: 'nginx-t', name: 'Nginx 语法测试', cmd: 'nginx -t', builtin: true },
+  { id: 'docker-ps', name: 'Docker 容器列表', cmd: 'docker ps -a', builtin: true },
+]
+
 const theme = useThemeStore()
+const message = useMessage()
 const FONT_KEY = 'wushang.term.fontSize'
+const SCHEME_KEY = 'wushang.term.scheme'
+const SNIPPETS_KEY = 'wushang.term.snippets'
+
 const fontSize = ref(Number(localStorage.getItem(FONT_KEY)) || 14)
+const colorScheme = ref<TermColorScheme>(
+  (['classic', 'midnight', 'auto'].includes(localStorage.getItem(SCHEME_KEY) || '')
+    ? localStorage.getItem(SCHEME_KEY)
+    : 'classic') as TermColorScheme,
+)
+const schemeOptions = [
+  { label: '经典黑', value: 'classic' },
+  { label: '极夜蓝', value: 'midnight' },
+  { label: '跟随主题', value: 'auto' },
+]
+
+const showSnippets = ref(false)
+const autoEnter = ref(true)
+const customSnippets = ref<Snippet[]>(loadCustomSnippets())
+const newSnip = reactive({ name: '', cmd: '' })
+
+function loadCustomSnippets(): Snippet[] {
+  try {
+    const raw = localStorage.getItem(SNIPPETS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((s) => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.cmd === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+function saveCustomSnippets() {
+  try {
+    localStorage.setItem(SNIPPETS_KEY, JSON.stringify(customSnippets.value))
+  } catch {
+    // ignore
+  }
+}
+
+const allSnippets = computed(() => [...BUILTIN_SNIPPETS, ...customSnippets.value])
+
+function addSnippet() {
+  const name = newSnip.name.trim()
+  const cmd = newSnip.cmd.trim()
+  if (!name || !cmd) {
+    message.warning('请填写命令名称和内容')
+    return
+  }
+  customSnippets.value.push({ id: `c_${Date.now()}`, name, cmd })
+  saveCustomSnippets()
+  newSnip.name = ''
+  newSnip.cmd = ''
+  message.success('已添加快捷命令')
+}
+
+function removeSnippet(id: string) {
+  const idx = customSnippets.value.findIndex((s) => s.id === id)
+  if (idx >= 0) {
+    customSnippets.value.splice(idx, 1)
+    saveCustomSnippets()
+  }
+}
+
+function runSnippet(s: Snippet) {
+  const ok = pane()?.sendInput(s.cmd + (autoEnter.value ? '\r' : ''))
+  if (!ok) message.warning('当前终端未连接')
+}
+
+function onSchemeChange(v: TermColorScheme) {
+  colorScheme.value = v
+  try {
+    localStorage.setItem(SCHEME_KEY, v)
+  } catch {
+    // ignore
+  }
+}
+
 let seq = 1
 const tabs = ref<Tab[]>([{ id: seq, title: '终端 1', state: 'connecting' }])
 const activeId = ref(seq)
@@ -88,6 +183,11 @@ function changeFont(delta: number) {
   }
 }
 
+function toggleSnippets() {
+  showSnippets.value = !showSnippets.value
+  nextTick(() => pane()?.fit())
+}
+
 async function toggleFullscreen() {
   if (!wrapEl.value) return
   try {
@@ -112,7 +212,7 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
     <div class="ws-page-head">
       <div>
         <h1 class="ws-page-title">终端</h1>
-        <div class="ws-muted term-sub">本机 Shell 终端，仅管理员可用；会话在面板服务重启或退出登录后自动失效</div>
+        <div class="ws-muted term-sub">本机 Shell 终端，仅管理员可用；点击右侧「快捷命令」可一键发送常用运维命令</div>
       </div>
     </div>
 
@@ -132,8 +232,19 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
         </div>
         <div class="term-tools">
           <n-tag size="small" :type="stateType[activeTab.state]" :bordered="false">{{ stateLabel[activeTab.state] || activeTab.state }}</n-tag>
+          <n-select
+            :value="colorScheme"
+            :options="schemeOptions"
+            size="tiny"
+            style="width: 94px"
+            @update:value="onSchemeChange"
+          />
+          <n-button size="small" :type="showSnippets ? 'primary' : 'default'" :secondary="!showSnippets" @click="toggleSnippets">
+            <template #icon><n-icon :component="Command" :size="14" /></template>
+            快捷命令
+          </n-button>
           <n-button size="small" quaternary :title="'减小字号'" @click="changeFont(-1)">A-</n-button>
-          <span class="ws-muted term-font">{{ fontSize }}px</span>
+          <span class="ws-muted term-font ws-num">{{ fontSize }}px</span>
           <n-button size="small" quaternary title="增大字号" @click="changeFont(1)">A+</n-button>
           <n-button size="small" quaternary title="清屏" @click="clearScreen">
             <template #icon><n-icon :component="Trash2" /></template>
@@ -161,16 +272,47 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
         <n-button size="tiny" secondary style="margin-left: 8px" @click="reconnect">重新连接</n-button>
       </div>
 
-      <div class="term-body">
-        <div v-for="t in tabs" v-show="t.id === activeId" :key="t.id" class="term-pane-wrap">
-          <TerminalPane
-            :ref="(el) => setPaneRef(t.id, el)"
-            :dark="theme.isDark"
-            :font-size="fontSize"
-            :visible="t.id === activeId"
-            @status="(s) => onStatus(t.id, s)"
-          />
+      <div class="term-split">
+        <div class="term-body">
+          <div v-for="t in tabs" v-show="t.id === activeId" :key="t.id" class="term-pane-wrap">
+            <TerminalPane
+              :ref="(el) => setPaneRef(t.id, el)"
+              :dark="theme.isDark"
+              :font-size="fontSize"
+              :color-scheme="colorScheme"
+              :visible="t.id === activeId"
+              @status="(s) => onStatus(t.id, s)"
+            />
+          </div>
         </div>
+
+        <aside v-if="showSnippets" class="snip-panel">
+          <div class="snip-head">
+            <span class="snip-title">快捷命令库</span>
+            <n-checkbox v-model:checked="autoEnter" size="small">自动回车</n-checkbox>
+          </div>
+          <div class="snip-list">
+            <div v-for="s in allSnippets" :key="s.id" class="snip-item">
+              <div class="snip-info" @click="runSnippet(s)">
+                <div class="snip-name">{{ s.name }}</div>
+                <div class="snip-cmd ws-mono ws-muted">{{ s.cmd }}</div>
+              </div>
+              <div class="snip-acts">
+                <n-button size="tiny" quaternary title="发送到当前终端" @click="runSnippet(s)">
+                  <template #icon><n-icon :component="Send" :size="12" /></template>
+                </n-button>
+                <n-button v-if="!s.builtin" size="tiny" quaternary type="error" title="删除" @click="removeSnippet(s.id)">
+                  <template #icon><n-icon :component="Trash2" :size="12" /></template>
+                </n-button>
+              </div>
+            </div>
+          </div>
+          <div class="snip-add">
+            <n-input v-model:value="newSnip.name" size="small" placeholder="命令名称，如 重启 Nginx" />
+            <n-input v-model:value="newSnip.cmd" size="small" placeholder="命令内容，如 systemctl reload nginx" class="ws-mono" @keyup.enter="addSnippet" />
+            <n-button size="small" type="primary" block @click="addSnippet">添加快捷命令</n-button>
+          </div>
+        </aside>
       </div>
     </div>
   </div>
@@ -185,7 +327,7 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
 }
 .term-sub {
   font-size: 12px;
-  margin-top: 4px;
+  margin-top: 3px;
 }
 .term-wrap {
   flex: 1;
@@ -219,11 +361,11 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  height: 29px;
   padding: 0 8px 0 10px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--ws-text-2);
   border: 1px solid transparent;
   user-select: none;
@@ -232,6 +374,7 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
   background: var(--ws-bg-card);
   color: var(--ws-text);
   border-color: var(--ws-border);
+  font-weight: 600;
 }
 .term-dot {
   width: 7px;
@@ -253,8 +396,8 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   border: none;
   background: transparent;
   border-radius: 4px;
@@ -289,13 +432,101 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFsChang
 .term-banner.error {
   color: #ef4444;
 }
+.term-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
 .term-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   position: relative;
 }
 .term-pane-wrap {
   position: absolute;
   inset: 0;
+}
+.snip-panel {
+  width: 260px;
+  flex: none;
+  border-left: 1px solid var(--ws-border);
+  background: var(--ws-bg-card);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.snip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.snip-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.snip-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.snip-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  background: var(--ws-bg-soft);
+}
+.snip-item:hover {
+  border-color: var(--ws-primary);
+}
+.snip-info {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.snip-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.snip-cmd {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+.snip-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.snip-add {
+  padding: 8px;
+  border-top: 1px solid var(--ws-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--ws-bg-soft);
+}
+@media (max-width: 720px) {
+  .term-split {
+    flex-direction: column;
+  }
+  .snip-panel {
+    width: 100%;
+    max-height: 260px;
+    border-left: none;
+    border-top: 1px solid var(--ws-border);
+  }
 }
 </style>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -10,6 +11,7 @@ import {
   NEmpty,
   NForm,
   NFormItem,
+  NIcon,
   NInput,
   NModal,
   NPopconfirm,
@@ -20,7 +22,7 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Download, Play, Square, RotateCw, Trash2, Settings2, Plus, Copy, Code2, ExternalLink } from 'lucide-vue-next'
+import { RefreshCw, Download, Play, Square, RotateCw, Trash2, Settings2, Plus, Copy, Code2, ExternalLink, Search, ArrowUpRight } from 'lucide-vue-next'
 import {
   settingsApi,
   softwareApi,
@@ -35,7 +37,46 @@ import { useTaskStore } from '../../stores/tasks'
 
 const message = useMessage()
 const tasks = useTaskStore()
+const router = useRouter()
 type Row = Record<string, any>
+
+const PINNED_KEY = 'wushang.home.pinned'
+const swTab = ref<'all' | 'runtime' | 'store' | 'installed' | 'tools'>('all')
+const pinnedIds = ref<string[]>(loadPinned())
+
+function loadPinned(): string[] {
+  try {
+    const raw = localStorage.getItem(PINNED_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function isPinned(id: string): boolean {
+  if (pinnedIds.value.length === 0) return !!data.value?.[id]?.installed
+  return pinnedIds.value.includes(id)
+}
+
+function togglePin(id: string, checked: boolean) {
+  let next = pinnedIds.value.length
+    ? [...pinnedIds.value]
+    : SERVICES.filter((s) => data.value?.[s.id]?.installed).map((s) => s.id)
+  if (checked) {
+    if (!next.includes(id)) next.push(id)
+  } else {
+    next = next.filter((x) => x !== id)
+  }
+  pinnedIds.value = next
+  try {
+    localStorage.setItem(PINNED_KEY, JSON.stringify(next))
+  } catch {
+    // ignore
+  }
+  message.success(checked ? '已固定到首页' : '已从首页取消固定')
+}
 
 const data = ref<Row | null>(null)
 const webserver = ref('auto')
@@ -92,12 +133,35 @@ const sourcesModal = reactive({
 })
 
 const SERVICES = [
-  { id: 'openresty', name: 'OpenResty' },
-  { id: 'nginx', name: 'Nginx' },
-  { id: 'redis', name: 'Redis' },
-  { id: 'docker', name: 'Docker' },
-  { id: 'nodejs', name: 'Node.js' },
+  { id: 'openresty', name: 'OpenResty', desc: '高性能 Web 服务器与 Lua 扩展', color: '#16a34a', route: '/sites/webserver' },
+  { id: 'nginx', name: 'Nginx', desc: '轻量稳定的反向代理与静态服务器', color: '#15803d', route: '/sites/webserver' },
+  { id: 'redis', name: 'Redis', desc: '内存数据结构与高速缓存服务', color: '#dc2626', route: '' },
+  { id: 'docker', name: 'Docker', desc: '容器运行时与 Compose 编排', color: '#2563eb', route: '/docker' },
+  { id: 'nodejs', name: 'Node.js', desc: 'JavaScript 服务端运行环境', color: '#65a30d', route: '' },
 ]
+
+const filteredServices = computed(() => {
+  const q = storeSearch.value.trim().toLowerCase()
+  return SERVICES.filter((s) => {
+    if (swTab.value === 'installed' && !data.value?.[s.id]?.installed) return false
+    if (!q) return true
+    return s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q) || s.desc.toLowerCase().includes(q)
+  })
+})
+
+const filteredTools = computed(() => {
+  const list: Row[] = data.value?.tools || []
+  const q = storeSearch.value.trim().toLowerCase()
+  return list.filter((t) => {
+    if (swTab.value === 'installed' && !t.installed) return false
+    if (!q) return true
+    return `${t.name || ''} ${t.id || ''} ${t.description || ''}`.toLowerCase().includes(q)
+  })
+})
+
+const showStoreSection = computed(() => swTab.value === 'all' || swTab.value === 'store' || swTab.value === 'installed')
+const showRuntimeSection = computed(() => swTab.value === 'all' || swTab.value === 'runtime' || swTab.value === 'installed')
+const showToolsSection = computed(() => swTab.value === 'all' || swTab.value === 'tools' || swTab.value === 'installed')
 
 async function load() {
   loading.value = true
@@ -160,6 +224,7 @@ const categoryOptions = computed(() => {
 const filteredStoreApps = computed(() => {
   const q = storeSearch.value.trim().toLowerCase()
   return storeApps.value.filter((app) => {
+    if (swTab.value === 'installed' && !app.installed) return false
     if (storeCategory.value && app.category !== storeCategory.value) return false
     if (!q) return true
     return (
@@ -498,7 +563,31 @@ onMounted(refreshAll)
       </n-space>
     </div>
 
-    <n-card :bordered="true" size="small" style="margin-bottom: 12px">
+    <!-- 宝塔风分类筛选条 -->
+    <div class="ws-card sw-filter-card">
+      <div class="sw-pills">
+        <button class="pill-btn" :class="{ active: swTab === 'all' }" @click="swTab = 'all'">全部</button>
+        <button class="pill-btn" :class="{ active: swTab === 'runtime' }" @click="swTab = 'runtime'">运行环境 ({{ SERVICES.length }})</button>
+        <button class="pill-btn" :class="{ active: swTab === 'store' }" @click="swTab = 'store'">应用商店 ({{ storeApps.length }})</button>
+        <button class="pill-btn" :class="{ active: swTab === 'installed' }" @click="swTab = 'installed'">已安装</button>
+        <button class="pill-btn" :class="{ active: swTab === 'tools' }" @click="swTab = 'tools'">系统工具 ({{ (data?.tools || []).length }})</button>
+      </div>
+      <n-space :size="8" align="center">
+        <n-input v-model:value="storeSearch" size="small" clearable placeholder="搜索软件名称 / 标识" style="width: 220px">
+          <template #prefix><n-icon :component="Search" :size="14" /></template>
+        </n-input>
+        <n-select
+          v-model:value="storeCategory"
+          size="small"
+          clearable
+          placeholder="全部分类"
+          :options="categoryOptions"
+          style="width: 130px"
+        />
+      </n-space>
+    </div>
+
+    <n-card v-show="showStoreSection" :bordered="true" size="small" style="margin-bottom: 12px">
       <template #header>
         <div class="store-head">
           <n-space align="center" :size="8">
@@ -506,19 +595,6 @@ onMounted(refreshAll)
             <n-tag v-if="hostArch" size="tiny" :bordered="false" type="info">当前架构: {{ hostArch }}</n-tag>
           </n-space>
         </div>
-      </template>
-      <template #header-extra>
-        <n-space :size="8" align="center">
-          <n-input v-model:value="storeSearch" size="small" clearable placeholder="搜索软件名称 / 标识" style="width: 210px" />
-          <n-select
-            v-model:value="storeCategory"
-            size="small"
-            clearable
-            placeholder="全部分类"
-            :options="categoryOptions"
-            style="width: 130px"
-          />
-        </n-space>
       </template>
 
       <n-alert v-if="failedSources.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
@@ -616,7 +692,7 @@ onMounted(refreshAll)
       <n-empty v-else :description="storeLoading ? '正在加载应用商店...' : '暂无匹配的应用，请点击「同步商店」或检查商店源配置'" />
     </n-card>
 
-    <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+    <n-alert v-show="showRuntimeSection" type="info" :show-icon="true" style="margin-bottom: 12px">
       当前 Web 服务器：{{ webserver === 'auto' ? '自动选择' : webserver }}
       <n-space style="margin-left: 12px" :size="6">
         <n-button size="tiny" quaternary @click="switchWebServer('auto')">自动</n-button>
@@ -625,30 +701,49 @@ onMounted(refreshAll)
       </n-space>
     </n-alert>
 
-    <div class="svc-grid">
-      <n-card v-for="s in SERVICES" :key="s.id" :bordered="true" size="small" :title="s.name">
+    <div v-show="showRuntimeSection" class="svc-grid">
+      <n-card v-for="s in filteredServices" :key="s.id" :bordered="true" size="small" class="svc-card">
+        <template #header>
+          <div class="svc-head">
+            <div class="svc-badge" :style="{ background: s.color }">{{ s.name.slice(0, 1) }}</div>
+            <div class="svc-title-wrap">
+              <div class="svc-name-row">
+                <span>{{ s.name }}</span>
+                <span
+                  v-if="data?.[s.id] && 'running' in data[s.id]"
+                  class="ws-status-dot"
+                  :class="data[s.id].running ? 'ok' : 'off'"
+                />
+              </div>
+              <div class="ws-muted svc-desc">{{ s.desc }}</div>
+            </div>
+          </div>
+        </template>
+        <template #header-extra>
+          <n-tag v-if="data?.[s.id]" size="tiny" :bordered="false" :type="data[s.id].installed ? 'success' : 'default'">
+            {{ data[s.id].installed ? '已安装' : '未安装' }}
+          </n-tag>
+        </template>
         <template v-if="data?.[s.id]">
           <div class="svc-line">
-            <span>状态</span>
-            <n-tag size="small" :bordered="false" :type="data[s.id].installed ? 'success' : 'default'">
-              {{ data[s.id].installed ? '已安装' : '未安装' }}
-            </n-tag>
-          </div>
-          <div class="svc-line">
-            <span>版本</span>
+            <span class="ws-muted">版本</span>
             <span class="ws-mono">{{ data[s.id].version || '-' }}</span>
           </div>
           <div v-if="'running' in data[s.id]" class="svc-line">
-            <span>服务</span>
+            <span class="ws-muted">服务状态</span>
             <n-tag size="small" :bordered="false" :type="data[s.id].running ? 'success' : 'warning'">
               {{ data[s.id].running ? '运行中' : '未运行' }}
             </n-tag>
           </div>
           <div v-if="data[s.id].versions?.length" class="svc-line">
-            <span>已装版本</span>
+            <span class="ws-muted">已装版本</span>
             <span class="ws-mono">{{ data[s.id].versions.join('、') }}</span>
           </div>
-          <n-space style="margin-top: 10px" :size="6">
+          <div class="svc-line">
+            <span class="ws-muted">首页显示</span>
+            <n-switch size="small" :value="isPinned(s.id)" @update:value="(v: boolean) => togglePin(s.id, v)" />
+          </div>
+          <n-space style="margin-top: 10px" :size="6" wrap>
             <template v-if="!data[s.id].installed">
               <n-button size="small" type="primary" @click="openInstall(s.id)">
                 <template #icon><Download :size="14" /></template>
@@ -668,6 +763,10 @@ onMounted(refreshAll)
                 <template #icon><RotateCw :size="13" /></template>
                 重启
               </n-button>
+              <n-button v-if="s.route" size="small" quaternary @click="router.push(s.route)">
+                <template #icon><ArrowUpRight :size="13" /></template>
+                管理
+              </n-button>
               <n-popconfirm @positive-click="uninstall(s.id)">
                 <template #trigger>
                   <n-button size="small" quaternary type="error">
@@ -683,8 +782,8 @@ onMounted(refreshAll)
       </n-card>
     </div>
 
-    <n-card :bordered="true" title="系统工具" style="margin-top: 12px" content-style="padding: 0">
-      <n-data-table :columns="toolColumns" :data="data?.tools || []" :row-key="(r: Row) => r.id" size="small" />
+    <n-card v-show="showToolsSection" :bordered="true" title="系统工具" style="margin-top: 12px" content-style="padding: 0">
+      <n-data-table :columns="toolColumns" :data="filteredTools" :row-key="(r: Row) => r.id" size="small" />
     </n-card>
 
     <n-modal
@@ -838,6 +937,75 @@ onMounted(refreshAll)
 .head-sub {
   font-size: 13px;
   margin-top: 4px;
+}
+.sw-filter-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.sw-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pill-btn {
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg-soft);
+  color: var(--ws-text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.pill-btn:hover {
+  border-color: var(--ws-primary);
+  color: var(--ws-text);
+}
+.pill-btn.active {
+  border-color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.svc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.svc-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.svc-title-wrap {
+  min-width: 0;
+}
+.svc-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.svc-desc {
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.3;
+  margin-top: 1px;
 }
 .store-head {
   display: flex;

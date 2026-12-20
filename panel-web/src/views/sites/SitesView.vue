@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -9,6 +9,7 @@ import {
   NDrawerContent,
   NForm,
   NFormItem,
+  NIcon,
   NInput,
   NModal,
   NPopconfirm,
@@ -23,7 +24,7 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck } from 'lucide-vue-next'
+import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck, ExternalLink, FolderOpen, Search } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type DnsZone, type Site, type SiteSelftestResult } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
@@ -37,6 +38,56 @@ const router = useRouter()
 
 const web = ref<Record<string, any> | null>(null)
 const sites = useAsync(() => siteApi.list())
+const statusFilter = ref<'all' | 'enabled' | 'disabled' | 'ssl' | 'static' | 'proxy'>('all')
+const keyword = ref('')
+const isNarrow = ref(typeof window !== 'undefined' ? window.innerWidth < 760 : false)
+
+function onResize() {
+  isNarrow.value = window.innerWidth < 760
+}
+
+function onGlobalRefresh() {
+  void loadWeb()
+  void sites.run()
+}
+
+const siteCounts = computed(() => {
+  const list = sites.data.value || []
+  return {
+    all: list.length,
+    enabled: list.filter((s) => s.enabled).length,
+    disabled: list.filter((s) => !s.enabled).length,
+    ssl: list.filter((s) => s.ssl).length,
+    static: list.filter((s) => s.type !== 'proxy').length,
+    proxy: list.filter((s) => s.type === 'proxy').length,
+  }
+})
+
+const filteredSites = computed(() => {
+  const list = sites.data.value || []
+  const kw = keyword.value.trim().toLowerCase()
+  return list.filter((s) => {
+    if (statusFilter.value === 'enabled' && !s.enabled) return false
+    if (statusFilter.value === 'disabled' && s.enabled) return false
+    if (statusFilter.value === 'ssl' && !s.ssl) return false
+    if (statusFilter.value === 'static' && s.type === 'proxy') return false
+    if (statusFilter.value === 'proxy' && s.type !== 'proxy') return false
+    if (!kw) return true
+    const hay = `${s.name || ''} ${(s.domains || []).join(' ')} ${s.root || ''} ${s.proxy_target || ''} ${s.remark || ''}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+function siteUrl(site: Site | null): string {
+  const d = site?.domains?.[0]
+  if (!d) return ''
+  return `${site?.ssl ? 'https' : 'http'}://${d}`
+}
+
+function openRootDir(site: Site | null) {
+  if (!site?.root) return
+  void router.push({ path: '/files', query: { path: site.root } })
+}
 
 const creator = reactive({
   show: false,
@@ -242,9 +293,9 @@ async function runSelftest() {
   }
 }
 
-async function openDetail(row: Site) {
+async function openDetail(row: Site, initialTab = 'basic') {
   detail.show = true
-  detail.tab = 'basic'
+  detail.tab = initialTab
   detail.site = row
   detail.loading = true
   detail.form = {
@@ -262,7 +313,7 @@ async function openDetail(row: Site) {
   } finally {
     detail.loading = false
   }
-  if (detail.tab === 'basic') await loadTab('basic')
+  await loadTab(initialTab)
 }
 
 async function loadTab(tab: string) {
@@ -424,25 +475,67 @@ const columns = computed<DataTableColumns<Site>>(() => [
     title: '域名',
     key: 'domains',
     minWidth: 220,
-    render: (row) => h('div', { class: 'site-domains' }, (row.domains || []).join('、')),
+    render: (row) => {
+      const url = siteUrl(row)
+      return h('div', { class: 'site-domains-cell' }, [
+        h('span', { class: 'site-domains' }, (row.domains || []).join('、')),
+        url
+          ? h(
+              'a',
+              {
+                href: url,
+                target: '_blank',
+                rel: 'noreferrer',
+                class: 'site-ext-link',
+                title: '在新窗口访问 ' + url,
+                onClick: (e: MouseEvent) => e.stopPropagation(),
+              },
+              [h(ExternalLink, { size: 12 })],
+            )
+          : null,
+      ])
+    },
   },
-  { title: '类型', key: 'type', width: 100, render: (row) => (row.type === 'proxy' ? '反向代理' : '静态网站') },
+  { title: '类型', key: 'type', width: 96, render: (row) => (row.type === 'proxy' ? '反向代理' : '静态网站') },
   {
     title: '目录 / 目标',
     key: 'root',
     minWidth: 220,
-    render: (row) => h('span', { class: 'ws-mono' }, row.type === 'proxy' ? row.proxy_target : row.root),
+    render: (row) =>
+      row.type === 'proxy'
+        ? h('span', { class: 'ws-mono' }, row.proxy_target)
+        : h(
+            'button',
+            {
+              class: 'root-link ws-mono',
+              title: '在文件管理中打开 ' + row.root,
+              onClick: () => openRootDir(row),
+            },
+            [h(FolderOpen, { size: 13 }), h('span', row.root)],
+          ),
   },
   {
     title: '状态',
     key: 'state',
-    width: 150,
+    width: 210,
     render: (row) =>
       h(NSpace, { size: 4, wrap: false }, {
         default: () => [
-          h(NTag, { size: 'small', bordered: false, type: row.enabled ? 'success' : 'default' }, { default: () => (row.enabled ? '已启用' : '已停用') }),
-          row.ssl ? h(NTag, { size: 'small', bordered: false, type: 'info' }, { default: () => 'HTTPS' }) : null,
-          row.custom_config ? h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '自定义配置' }) : null,
+          h(NTag, { size: 'small', bordered: false, type: row.enabled ? 'success' : 'default' }, { default: () => (row.enabled ? '运行中' : '已停用') }),
+          h(
+            NTag,
+            {
+              size: 'small',
+              bordered: false,
+              type: row.ssl ? 'info' : 'warning',
+              class: 'clickable-tag',
+              title: row.ssl ? '点击查看或管理 SSL 证书' : '点击部署或申请 SSL 证书',
+              onClick: () => openDetail(row, 'ssl'),
+            },
+            { default: () => (row.ssl ? 'HTTPS' : '未部署 SSL') },
+          ),
+          row.waf ? h(NTag, { size: 'small', bordered: false, type: 'success' }, { default: () => 'WAF' }) : null,
+          row.custom_config ? h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '自定义' }) : null,
         ],
       }),
   },
@@ -478,8 +571,15 @@ const statusRows = computed(() => {
 })
 
 onMounted(async () => {
+  window.addEventListener('resize', onResize)
+  window.addEventListener('ws:refresh', onGlobalRefresh)
   await loadWeb()
   await sites.run()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  window.removeEventListener('ws:refresh', onGlobalRefresh)
 })
 </script>
 
@@ -515,10 +615,23 @@ onMounted(async () => {
       <div v-for="(warning, index) in dnsWarnings" :key="index">{{ warning }}</div>
     </n-alert>
 
-    <n-card :bordered="true" content-style="padding: 0">
+    <n-card :bordered="true" content-style="padding: 12px">
+      <div class="ws-filter-bar">
+        <div class="filter-pills">
+          <button class="pill-btn" :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">全部 ({{ siteCounts.all }})</button>
+          <button class="pill-btn" :class="{ active: statusFilter === 'enabled' }" @click="statusFilter = 'enabled'">运行中 ({{ siteCounts.enabled }})</button>
+          <button class="pill-btn" :class="{ active: statusFilter === 'disabled' }" @click="statusFilter = 'disabled'">已停用 ({{ siteCounts.disabled }})</button>
+          <button class="pill-btn" :class="{ active: statusFilter === 'ssl' }" @click="statusFilter = 'ssl'">已开 HTTPS ({{ siteCounts.ssl }})</button>
+          <button class="pill-btn" :class="{ active: statusFilter === 'static' }" @click="statusFilter = 'static'">静态 ({{ siteCounts.static }})</button>
+          <button class="pill-btn" :class="{ active: statusFilter === 'proxy' }" @click="statusFilter = 'proxy'">反代 ({{ siteCounts.proxy }})</button>
+        </div>
+        <n-input v-model:value="keyword" size="small" clearable placeholder="搜索站点名、域名、目录或备注" style="width: 240px">
+          <template #prefix><n-icon :component="Search" :size="14" /></template>
+        </n-input>
+      </div>
       <n-data-table
         :columns="columns"
-        :data="sites.data.value || []"
+        :data="filteredSites"
         :loading="sites.loading.value"
         :row-key="(r: Site) => r.id"
         size="small"
@@ -676,9 +789,24 @@ onMounted(async () => {
     </n-modal>
 
     <!-- 站点详情 -->
-    <n-drawer v-model:show="detail.show" placement="right" :width="860">
-      <n-drawer-content :title="`站点设置 · ${detail.site?.name || ''}`" :native-scrollbar="false">
-        <n-tabs v-model:value="detail.tab" type="line" animated @update:value="loadTab">
+    <n-drawer v-model:show="detail.show" placement="right" :width="900">
+      <n-drawer-content :native-scrollbar="false">
+        <template #header>
+          <div class="drawer-head-row">
+            <span>站点设置 · {{ detail.site?.name || '' }}</span>
+            <n-space :size="6">
+              <n-button v-if="detail.site?.type !== 'proxy' && detail.site?.root" size="tiny" secondary @click="openRootDir(detail.site)">
+                <template #icon><FolderOpen :size="13" /></template>
+                打开目录
+              </n-button>
+              <n-button v-if="siteUrl(detail.site)" size="tiny" secondary tag="a" :href="siteUrl(detail.site)" target="_blank" rel="noreferrer">
+                <template #icon><ExternalLink :size="13" /></template>
+                访问站点
+              </n-button>
+            </n-space>
+          </div>
+        </template>
+        <n-tabs v-model:value="detail.tab" type="line" :placement="isNarrow ? 'top' : 'left'" animated @update:value="loadTab">
           <n-tab-pane name="basic" tab="基本设置">
             <n-form label-placement="top">
               <n-form-item label="域名（每行一个）">
@@ -835,8 +963,77 @@ onMounted(async () => {
 .site-sub {
   font-size: 12px;
 }
+.site-domains-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .site-domains {
   word-break: break-all;
+}
+.site-ext-link {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ws-text-2);
+  flex: none;
+}
+.site-ext-link:hover {
+  color: var(--ws-primary);
+}
+.root-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--ws-text);
+  cursor: pointer;
+  text-align: left;
+  word-break: break-all;
+}
+.root-link:hover {
+  color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+}
+.clickable-tag {
+  cursor: pointer;
+}
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pill-btn {
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg-soft);
+  color: var(--ws-text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.pill-btn:hover {
+  border-color: var(--ws-primary);
+  color: var(--ws-text);
+}
+.pill-btn.active {
+  border-color: var(--ws-primary);
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.drawer-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
 }
 .meta-line {
   font-size: 12px;

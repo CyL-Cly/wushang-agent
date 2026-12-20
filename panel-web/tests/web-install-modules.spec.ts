@@ -84,7 +84,8 @@ test('Web 服务器与软件商店的编译安装可选择常用模块并添加�
     addons: ['brotli'],
     custom_modules: ['/opt/nginx-mod-cache-purge', 'https://example.com/mods/foo-1.0.tar.gz'],
   })
-  // 安装后会自动打开任务中心，先关闭再继续操作。
+  // 安装后会自动打开任务中心，等待抽屉出现后关闭再继续操作。
+  await expect(page.getByRole('dialog')).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog')).toBeHidden()
 
@@ -100,6 +101,7 @@ test('Web 服务器与软件商店的编译安装可选择常用模块并添加�
     addons: ['echo', 'vts'],
     custom_modules: ['/opt/nginx-mod-cache-purge', 'https://example.com/mods/foo-1.0.tar.gz'],
   })
+  await expect(page.getByRole('dialog')).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog')).toBeHidden()
 

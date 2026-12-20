@@ -1,31 +1,47 @@
 :root {
-  --ws-bg: #f3f5f9;
+  --ws-bg: #f1f4f8;
   --ws-bg-card: #ffffff;
-  --ws-bg-soft: #f7f8fa;
-  --ws-border: #e5e7eb;
-  --ws-text: #1f2937;
-  --ws-text-2: #6b7280;
-  --ws-sidebar-bg: #0f172a;
-  --ws-sidebar-text: #cbd5e1;
-  --ws-sidebar-active: #2563eb;
-  --ws-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --ws-bg-soft: #f6f8fa;
+  --ws-bg-2: #f4f6f9;
+  --ws-border: #e4e8ef;
+  --ws-text: #1e293b;
+  --ws-text-2: #64748b;
+  --ws-sidebar-bg: #242933;
+  --ws-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --ws-sidebar-text: #c2cad6;
+  --ws-sidebar-active: #20a53a;
+  --ws-primary: #20a53a;
+  --ws-primary-hover: #27b844;
+  --ws-primary-pressed: #198a2f;
+  --ws-primary-soft: rgba(32, 165, 58, 0.12);
+  --ws-primary-gradient: linear-gradient(135deg, #20a53a, #16a34a);
+  --ws-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --ws-shadow-hover: 0 4px 12px rgba(15, 23, 42, 0.08);
   --ws-up: #16a34a;
   --ws-down: #2563eb;
+  --ws-ok: #20a53a;
+  --ws-warn: #f59e0b;
+  --ws-err: #ef4444;
 }
 
 html[data-theme='dark'] {
-  --ws-bg: #101014;
-  --ws-bg-card: #18181c;
-  --ws-bg-soft: #1f1f24;
-  --ws-border: #2d2d35;
-  --ws-text: #e5e7eb;
-  --ws-text-2: #9ca3af;
-  --ws-sidebar-bg: #0b1220;
+  --ws-bg: #0f1218;
+  --ws-bg-card: #171b24;
+  --ws-bg-soft: #1d222d;
+  --ws-bg-2: #1f2532;
+  --ws-border: #2a3140;
+  --ws-text: #e2e8f0;
+  --ws-text-2: #94a3b8;
+  --ws-sidebar-bg: #12161f;
+  --ws-sidebar-hover: rgba(255, 255, 255, 0.05);
   --ws-sidebar-text: #94a3b8;
-  --ws-sidebar-active: #3b82f6;
-  --ws-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --ws-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  --ws-shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.5);
   --ws-up: #22c55e;
   --ws-down: #60a5fa;
+  --ws-ok: #22c55e;
+  --ws-warn: #f59e0b;
+  --ws-err: #f87171;
 }
 
 * {
@@ -42,7 +58,7 @@ body,
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
     'Helvetica Neue', Arial, sans-serif;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.5;
   color: var(--ws-text);
   background: var(--ws-bg);
@@ -55,20 +71,27 @@ a {
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.45);
+  background: rgba(148, 163, 184, 0.42);
   border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.65);
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
+.n-drawer {
+  max-width: 100vw !important;
+}
+
 .ws-page {
-  padding: 16px;
-  max-width: 1600px;
+  padding: 14px 16px;
+  max-width: 1680px;
   margin: 0 auto;
 }
 
@@ -77,14 +100,15 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
   flex-wrap: wrap;
 }
 
 .ws-page-title {
-  font-size: 20px;
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 700;
   margin: 0;
+  letter-spacing: -0.01em;
 }
 
 .ws-card {
@@ -102,6 +126,10 @@ a {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
 }
 
+.ws-num {
+  font-variant-numeric: tabular-nums;
+}
+
 .ws-entry-url {
   word-break: break-all;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
@@ -109,7 +137,49 @@ a {
 
 .ws-grid {
   display: grid;
-  gap: 16px;
+  gap: 14px;
+}
+
+.ws-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.ws-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: #94a3b8;
+}
+.ws-status-dot.ok {
+  background: var(--ws-ok);
+  box-shadow: 0 0 0 0 rgba(32, 165, 58, 0.5);
+  animation: ws-dot-pulse 2s ease-in-out infinite;
+}
+.ws-status-dot.warn {
+  background: var(--ws-warn);
+}
+.ws-status-dot.err {
+  background: var(--ws-err);
+}
+.ws-status-dot.off {
+  background: #94a3b8;
+}
+
+@keyframes ws-dot-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(34, 197, 94, 0);
+  }
 }
 
 .ws-fade-enter-active,

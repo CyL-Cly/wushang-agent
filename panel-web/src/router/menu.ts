@@ -3,17 +3,29 @@ export interface MenuItem {
   label: string
   path?: string
   icon?: string
+  group?: string
   children?: MenuItem[]
   keywords?: string
 }
 
+export interface MenuTrailItem {
+  label: string
+  path?: string
+  parentKey?: string
+}
+
 // 菜单仅包含已经具备真实后端能力的页面，新增模块在对应阶段接入。
 export const menuItems: MenuItem[] = [
-  { key: 'dashboard', label: '首页', path: '/', icon: 'dashboard', keywords: 'home overview 概览 监控' },
+  { key: 'dashboard', label: '首页', path: '/', icon: 'dashboard', group: '核心运维', keywords: 'home overview 概览 监控' },
+  { key: 'monitor', label: '监控', path: '/monitor', icon: 'monitor', group: '核心运维', keywords: 'cpu 内存 网络 磁盘 进程 历史' },
+  { key: 'files', label: '文件', path: '/files', icon: 'files', group: '核心运维', keywords: 'file 文件管理 上传 下载 编辑 压缩' },
+  { key: 'terminal', label: '终端', path: '/terminal', icon: 'terminal', group: '核心运维', keywords: 'shell ssh 命令行' },
+
   {
     key: 'sites',
     label: '网站',
     icon: 'site',
+    group: '网站与域名',
     keywords: 'site website 网站 建站',
     children: [
       { key: 'site-list', label: '全部网站', path: '/sites', keywords: '静态 反向代理 域名绑定' },
@@ -24,6 +36,7 @@ export const menuItems: MenuItem[] = [
     key: 'domains',
     label: '域名',
     icon: 'globe',
+    group: '网站与域名',
     keywords: 'domain dns 域名 解析',
     children: [
       { key: 'zones', label: '域名列表', path: '/domains/zones', keywords: 'zone 托管域名' },
@@ -37,24 +50,24 @@ export const menuItems: MenuItem[] = [
   {
     key: 'ssl',
     label: 'SSL 证书',
+    path: '/ssl/certificates',
     icon: 'cert',
-    keywords: 'ssl tls certificate 证书 https',
-    children: [{ key: 'certificates', label: '证书列表', path: '/ssl/certificates', keywords: 'acme letsencrypt 续期 部署' }],
+    group: '网站与域名',
+    keywords: 'ssl tls certificate 证书 https acme letsencrypt 续期 部署',
   },
-  { key: 'files', label: '文件', path: '/files', icon: 'files', keywords: 'file 文件管理 上传 下载 编辑 压缩' },
-  { key: 'docker', label: 'Docker', path: '/docker', icon: 'docker', keywords: 'container 容器 镜像 compose 卷 网络' },
-  { key: 'monitor', label: '监控', path: '/monitor', icon: 'monitor', keywords: 'cpu 内存 网络 磁盘 进程 历史' },
-  { key: 'security', label: '安全', path: '/security', icon: 'security', keywords: 'firewall 防火墙 ssh fail2ban 扫描' },
-  { key: 'waf', label: 'WAF', path: '/waf', icon: 'waf', keywords: 'waf 防护 拦截 cc 规则' },
-  { key: 'logs', label: '日志', path: '/logs', icon: 'logs', keywords: 'log 日志 访问 错误 审计' },
-  { key: 'terminal', label: '终端', path: '/terminal', icon: 'terminal', keywords: 'shell ssh 命令行' },
-  { key: 'cron', label: '计划任务', path: '/cron', icon: 'cron', keywords: 'cron 定时 计划任务 脚本' },
-  { key: 'backup', label: '备份恢复', path: '/backup', icon: 'backup', keywords: 'backup 备份 恢复 下载' },
-  { key: 'software', label: '软件商店', path: '/software', icon: 'software', keywords: 'software 安装 升级 nginx openresty redis node docker codexrm 应用商店 商店源' },
-  { key: 'services', label: '系统服务', path: '/services', icon: 'services', keywords: 'systemd 服务 启动 停止 自启' },
-  { key: 'accounts', label: '账号管理', path: '/accounts', icon: 'accounts', keywords: 'user 账号 会话 登录 密码' },
-  { key: 'tasks', label: '后台任务', path: '/tasks', icon: 'tasks', keywords: 'task 队列 进度' },
-  { key: 'settings', label: '设置', path: '/settings', icon: 'settings', keywords: 'setting 设置 端口 https 入口 邮件' },
+  { key: 'waf', label: 'WAF', path: '/waf', icon: 'waf', group: '网站与域名', keywords: 'waf 防护 拦截 cc 规则' },
+
+  { key: 'docker', label: 'Docker', path: '/docker', icon: 'docker', group: '系统与自动化', keywords: 'container 容器 镜像 compose 卷 网络' },
+  { key: 'software', label: '软件商店', path: '/software', icon: 'software', group: '系统与自动化', keywords: 'software 安装 升级 nginx openresty redis node docker codexrm 应用商店 商店源' },
+  { key: 'security', label: '安全', path: '/security', icon: 'security', group: '系统与自动化', keywords: 'firewall 防火墙 ssh fail2ban 扫描' },
+  { key: 'cron', label: '计划任务', path: '/cron', icon: 'cron', group: '系统与自动化', keywords: 'cron 定时 计划任务 脚本' },
+  { key: 'services', label: '系统服务', path: '/services', icon: 'services', group: '系统与自动化', keywords: 'systemd 服务 启动 停止 自启' },
+  { key: 'logs', label: '日志', path: '/logs', icon: 'logs', group: '系统与自动化', keywords: 'log 日志 访问 错误 审计' },
+  { key: 'backup', label: '备份恢复', path: '/backup', icon: 'backup', group: '系统与自动化', keywords: 'backup 备份 恢复 下载' },
+
+  { key: 'tasks', label: '后台任务', path: '/tasks', icon: 'tasks', group: '面板管理', keywords: 'task 队列 进度' },
+  { key: 'accounts', label: '账号管理', path: '/accounts', icon: 'accounts', group: '面板管理', keywords: 'user 账号 会话 登录 密码' },
+  { key: 'settings', label: '设置', path: '/settings', icon: 'settings', group: '面板管理', keywords: 'setting 设置 端口 https 入口 邮件' },
 ]
 
 export interface SearchEntry {
@@ -74,4 +87,28 @@ export function flattenMenu(items: MenuItem[] = menuItems, parents: string[] = [
     if (it.children) out.push(...flattenMenu(it.children, [...parents, it.label]))
   }
   return out
+}
+
+export function findMenuTrail(path: string, items: MenuItem[] = menuItems, parents: MenuTrailItem[] = []): MenuTrailItem[] {
+  for (const it of items) {
+    if (it.path === path) {
+      return [...parents, { label: it.label, path: it.path }]
+    }
+    if (it.children) {
+      const found = findMenuTrail(path, it.children, [...parents, { label: it.label, parentKey: it.key }])
+      if (found.length) return found
+    }
+  }
+  return []
+}
+
+export function findMenuByPath(path: string, items: MenuItem[] = menuItems): MenuItem | null {
+  for (const it of items) {
+    if (it.path === path) return it
+    if (it.children) {
+      const found = findMenuByPath(path, it.children)
+      if (found) return found
+    }
+  }
+  return null
 }
