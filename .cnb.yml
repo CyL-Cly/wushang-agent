@@ -16,6 +16,32 @@
         JOBS="${JOBS:-$(nproc)}" sh build.sh
         ls -la dist/
         sha256sum dist/wushang-agent-linux-amd64.tar.gz
+    - name: upload-prerelease
+      script: |
+        set -e
+        tag="${PRERELEASE_TAG:-prerelease}"
+        stage="$(mktemp -d)"
+        body_file="$(mktemp)"
+        trap 'rm -rf "$stage" "$body_file"' EXIT
+        cp dist/wushang-agent-linux-amd64.tar.gz "$stage/"
+        (cd "$stage" && sha256sum wushang-agent-linux-amd64.tar.gz > SHA256SUMS)
+        commit="$(git rev-parse --short HEAD)"
+        full_commit="$(git rev-parse HEAD)"
+        branch="${CNB_BRANCH:-unknown}"
+        build_id="${CNB_BUILD_ID:-unknown}"
+        {
+          printf 'CI 预发布构建产物（非正式版，不触发自动更新）。\n\n'
+          printf -- '- 分支：`%s`\n' "$branch"
+          printf -- '- 提交：`%s`\n' "$commit"
+          printf -- '- 构建：`%s`\n' "$build_id"
+        } > "$body_file"
+        python3 packaging/cnb-release.py \
+          --tag "$tag" \
+          --dir "$stage" \
+          --target "$full_commit" \
+          --name "Wushang Agent Pre-release ($tag)" \
+          --body-file "$body_file" \
+          --prerelease
 
 # 发布流水线（CNB 侧）：构建 Linux 包 → 签名 → 上传到 CNB Release。
 # Windows 包由 GitHub Actions 构建后调用同一个 packaging/cnb-release.py 上传；

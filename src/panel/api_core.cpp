@@ -145,7 +145,7 @@ Response settingsSet(Request &req) {
       "mail_tls"};
   bool rebind = false;
   std::string bind = getSetting("panel_bind", "0.0.0.0");
-  std::string port = getSetting("panel_port", "8888");
+  std::string port = getSetting("panel_port");
   for (auto &[k, v] : body.obj()) {
     if (!allowed.count(k)) continue;
     std::string val = v.isString() ? v.asString() : v.dump();
@@ -191,9 +191,9 @@ Response settingsSet(Request &req) {
   }
   Json data = Json::object();
   data["rebind"] = rebind;
-  int portNum = 8888;
+  int portNum = configuredPanelPort();
   try {
-    portNum = std::stoi(port);
+    if (!port.empty()) portNum = std::stoi(port);
   } catch (...) {
   }
   data["url"] = panelUrl(bind, portNum, getSetting("panel_https", "1") != "0", false);

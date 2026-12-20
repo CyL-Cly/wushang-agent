@@ -1,5 +1,23 @@
 #!/bin/sh
 set -eu
+case "${1:-}" in
+  -h|--help)
+    cat <<'EOF'
+Usage: install.sh [panel|--panel|--no-panel|monitor|upgrade|uninstall]
+
+Linux options:
+  (no args)   Prompt whether to enable the server panel (interactive),
+              or honor WUSHANG_PANEL=0|1 (default: 1 in non-interactive mode).
+  panel       Enable and install the server panel service (--panel).
+  monitor     Install monitoring-only agent without the server panel (--no-panel).
+  upgrade     Upgrade the existing service while keeping its current mode.
+  uninstall   Stop and remove the service and binary (keeps /etc/wushang).
+
+Environment:
+  WUSHANG_PANEL=0|1   Disable or enable the server panel during install.
+EOF
+    exit 0 ;;
+esac
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || exit 1
 umask 077
@@ -30,16 +48,49 @@ if [ "${1:-}" = uninstall ]; then
 fi
 sha256sum -c SHA256SUMS
 mode=monitor
+mode_set=0
 if [ ! -f wushang-agent.init ]; then
   case "${1:-}" in
-    '') mode=panel ;;
-    monitor) ;;
+    '') ;;
+    panel|--panel|--enable-panel|--panel=1|--panel=yes|--panel=true|--panel=on)
+      mode=panel
+      mode_set=1 ;;
+    monitor|--no-panel|--disable-panel|--panel=0|--panel=no|--panel=false|--panel=off)
+      mode=monitor
+      mode_set=1 ;;
     upgrade)
+      mode_set=1
       if [ -f "$init" ] && grep -qx 'ExecStart=/usr/local/bin/wushang-agent' "$init"; then
         mode=panel
       fi ;;
-    *) echo 'Usage: install.sh [monitor|upgrade|uninstall]' >&2; exit 2 ;;
+    *)
+      echo 'Usage: install.sh [panel|--panel|--no-panel|monitor|upgrade|uninstall]' >&2
+      exit 2 ;;
   esac
+  if [ "$mode_set" = 0 ]; then
+    panel_opt="${WUSHANG_PANEL-${ENABLE_PANEL-}}"
+    if [ -n "$panel_opt" ]; then
+      case "$panel_opt" in
+        1|y|Y|yes|YES|true|TRUE|on|ON) mode=panel ;;
+        0|n|N|no|NO|false|FALSE|off|OFF) mode=monitor ;;
+        *)
+          echo "Invalid WUSHANG_PANEL value: $panel_opt (expected 0 or 1)" >&2
+          exit 2 ;;
+      esac
+    elif [ -t 0 ]; then
+      printf '是否启用服务器管理面板？[Y/n]: '
+      read -r ans || ans=''
+      case "$ans" in
+        ''|y|Y|yes|YES|Yes|1) mode=panel ;;
+        n|N|no|NO|No|0) mode=monitor ;;
+        *)
+          echo "无效选项：$ans（请输入 y 或 n）" >&2
+          exit 2 ;;
+      esac
+    else
+      mode=panel
+    fi
+  fi
 fi
 if [ "$mode" = panel ]; then
   # Validate the executable and host before making any changes.
@@ -70,7 +121,7 @@ if [ "$mode" = panel ]; then
     if systemctl is-active --quiet wushang-agent.service && "$bin" health; then ready=1; break; fi
   done
   if [ "$ready" != 1 ]; then
-    echo 'Panel health check failed. Inspect journalctl -u wushang-agent and check port 8888.' >&2
+    echo 'Panel health check failed. Inspect journalctl -u wushang-agent and check the configured panel port.' >&2
     systemctl disable --now wushang-agent.service
     exit 1
   fi

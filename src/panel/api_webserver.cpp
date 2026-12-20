@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "core/audit.hpp"
+#include "sites/web.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
 #include <chrono>
@@ -16,12 +17,12 @@ using namespace webserver;
 
 // ------------------------- small helpers -------------------------
 
-bool installed(const std::string &id) { return access(binOf(id).c_str(), X_OK) == 0; }
+bool installed(const std::string &id) { return resolveWebServer(id).installed; }
 
 std::string bannerVersion(const std::string &id) {
-  if (!installed(id)) return "";
-  auto r = util::execArgs({binOf(id), "-v"}, 5);
-  return parseVersionBanner(r.out);
+  auto ws = resolveWebServer(id);
+  if (!ws.installed) return "";
+  return ws.version;
 }
 
 std::string readMarker(const std::string &id, const char *name) {
@@ -103,7 +104,12 @@ bool replaceActive(const std::string &id, const std::string &sourceRoot, std::st
 }
 
 bool testConfig(const std::string &id, std::string &out) {
-  auto r = util::execArgs({binOf(id), "-t", "-c", confFileOf(id)}, 20);
+  auto ws = resolveWebServer(id);
+  if (!ws.installed) {
+    out = "尚未安装 " + displayName(id);
+    return false;
+  }
+  auto r = util::execArgs({ws.bin, "-t", "-c", ws.confPath}, 20);
   out = r.out;
   return r.code == 0;
 }
@@ -121,42 +127,12 @@ void writeUnit(const std::string &id) {
 }
 
 bool restartService(const std::string &id, std::string &out) {
-  std::string unit = unitOf(id);
-  if (systemdReady() && util::exists("/etc/systemd/system/" + unit + ".service")) {
-    auto r = util::execArgs({"systemctl", "restart", unit}, 40);
-    out = r.out;
-    return r.code == 0;
-  }
-  // No usable unit (yet): fall back to the binary itself.
-  auto pid = util::trim(util::readSmall(pidFileOf(id), 32));
-  auto alive = [&] { return !pid.empty() && util::isDir("/proc/" + pid); };
-  if (alive()) util::execArgs({binOf(id), "-s", "quit", "-c", confFileOf(id)}, 15);
-  for (int i = 0; i < 30 && alive(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  auto r = util::execArgs({binOf(id), "-c", confFileOf(id)}, 20);
-  out = r.out;
-  return r.code == 0;
+  auto ws = sites::makeWebServer(id);
+  return sites::controlWebServer(ws, "restart", out);
 }
 
 int64_t masterPid(const std::string &id) {
-  std::string pid = util::trim(util::readSmall(pidFileOf(id), 32));
-  if (!pid.empty() && util::isDir("/proc/" + pid)) {
-    try {
-      return std::stoll(pid);
-    } catch (...) {
-    }
-  }
-  auto r = util::execArgs({"pgrep", "-o", "-f", binOf(id)}, 5);
-  if (r.code == 0) {
-    auto lines = util::splitLines(r.out);
-    if (!lines.empty()) {
-      try {
-        int64_t p = std::stoll(util::trim(lines[0]));
-        if (p > 0 && util::isDir("/proc/" + std::to_string(p))) return p;
-      } catch (...) {
-      }
-    }
-  }
-  return 0;
+  return sites::webPid(sites::makeWebServer(id));
 }
 
 // Brings `sourceRoot` (a staging prefix or a stored version) into service.
@@ -224,7 +200,7 @@ bool activate(const std::string &id, const std::string &version, const std::stri
 }
 
 std::string sitesDirOf(const std::string &id) {
-  return prefixOf(id) + (id == "openresty" ? "/nginx" : "") + "/conf/wushang/sites";
+  return resolveWebServer(id).sitesDir;
 }
 
 std::string siteNameOf(const std::string &siteId) {
@@ -266,23 +242,32 @@ Response webVersions(Request &req) {
 
 Response webStatus(Request &req) {
   std::string id = resolveId(req);
+  auto ws = resolveWebServer(id);
   Json j = Json::object();
   j["id"] = id;
-  j["display"] = displayName(id);
-  j["installed"] = installed(id);
-  j["bin"] = binOf(id);
-  j["config_path"] = confFileOf(id);
-  j["unit"] = unitOf(id);
-  j["version"] = bannerVersion(id);
+  j["display"] = ws.display;
+  j["installed"] = ws.installed;
+  j["managed"] = ws.managed;
+  j["system_package"] = ws.systemPackage;
+  j["prefix"] = ws.prefix;
+  j["bin"] = ws.bin;
+  j["config_path"] = ws.confPath;
+  j["unit"] = ws.unit;
+  j["version"] = ws.version;
+  j["version_raw"] = ws.rawVersion;
   j["current"] = readMarker(id, "current");
   j["previous"] = readMarker(id, "previous");
   int64_t pid = masterPid(id);
   j["pid"] = pid;
   j["running"] = pid > 0;
-  auto en = util::execArgs({"systemctl", "is-enabled", unitOf(id)}, 5);
-  j["autostart"] = util::trim(en.out);
-  if (installed(id)) {
-    auto v = util::execArgs({binOf(id), "-V"}, 10);
+  std::string autostart = "unsupported";
+  if (isNativeSystemdUnit(ws.unit)) {
+    auto en = util::execArgs({"systemctl", "is-enabled", ws.unit}, 5);
+    autostart = util::trim(en.out);
+  }
+  j["autostart"] = autostart;
+  if (ws.installed) {
+    auto v = util::execArgs({ws.bin, "-V"}, 10);
     auto args = parseConfigureArgs(v.out);
     Json arr = Json::array();
     for (const auto &a : args) arr.push(a);
@@ -420,9 +405,10 @@ Response webAutostart(Request &req) {
   std::string id = body.at("id").str();
   check(validId(id), "id 只能是 openresty 或 nginx");
   bool enable = body.at("enable").asBool(true);
+  auto ws = resolveWebServer(id);
   check(systemdReady(), "当前环境未使用 systemd，无法设置开机自启");
-  check(util::exists("/etc/systemd/system/" + unitOf(id) + ".service"), "服务单元不存在，请先安装");
-  auto r = util::execArgs({"systemctl", enable ? "enable" : "disable", unitOf(id)}, 20);
+  check(isNativeSystemdUnit(ws.unit), "当前 Web 服务器未配置原生 systemd 服务单元，无法设置开机自启");
+  auto r = util::execArgs({"systemctl", enable ? "enable" : "disable", ws.unit}, 20);
   check(r.code == 0, "操作失败：" + r.out);
   auditLog("webserver.autostart", id, "ok", enable ? "enable" : "disable", &req);
   Json j = Json::object();
@@ -433,12 +419,13 @@ Response webAutostart(Request &req) {
 Response webConfigTest(Request &req) {
   auto body = req.json();
   std::string id = resolveId(req);
-  check(installed(id), "尚未安装该 Web 服务器");
+  auto ws = resolveWebServer(id);
+  check(ws.installed, "尚未安装该 Web 服务器");
   std::string out;
   if (body.isObject() && body.contains("content") && !body.at("content").str().empty()) {
-    std::string tmp = confDirOf(id) + "/.wushang-test.conf";
+    std::string tmp = ws.confDir + "/.wushang-test.conf";
     if (!util::writeFileAtomic(tmp, body.at("content").str(), 0644)) fail("无法写入临时配置");
-    auto r = util::execArgs({binOf(id), "-t", "-c", tmp}, 20);
+    auto r = util::execArgs({ws.bin, "-t", "-c", tmp}, 20);
     ::unlink(tmp.c_str());
     out = r.out;
     Json j = Json::object();
@@ -500,21 +487,22 @@ Response webConfigRestore(Request &req) {
   auto body = req.json();
   std::string id = body.at("id").str();
   check(validId(id), "id 只能是 openresty 或 nginx");
-  check(installed(id), "尚未安装该 Web 服务器");
+  auto ws = resolveWebServer(id);
+  check(ws.installed, "尚未安装该 Web 服务器");
   int64_t ts = bodyTs(body);
   std::string content;
   check(readHistory("main", id, ts, content), "历史版本不存在", 404);
   std::string previous;
-  util::readFile(confFileOf(id), previous, 4 << 20);
-  util::writeFileAtomic(confFileOf(id), content, 0644);
+  util::readFile(ws.confPath, previous, 4 << 20);
+  util::writeFileAtomic(ws.confPath, content, 0644);
   std::string out;
   if (!testConfig(id, out)) {
-    util::writeFileAtomic(confFileOf(id), previous, 0644);
+    util::writeFileAtomic(ws.confPath, previous, 0644);
     fail("配置测试失败，已恢复原配置：\n" + out);
   }
   std::string reloadOut;
   if (!restartService(id, reloadOut)) {
-    util::writeFileAtomic(confFileOf(id), previous, 0644);
+    util::writeFileAtomic(ws.confPath, previous, 0644);
     std::string ignore;
     restartService(id, ignore);
     fail("配置重载失败，已恢复原配置：\n" + reloadOut);
@@ -597,6 +585,9 @@ std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::st
                                             const std::vector<std::string> &addonsIn,
                                             const std::vector<std::string> &customModulesIn, const std::string &user) {
   check(validId(id), "id 只能是 openresty 或 nginx");
+  if (id == "nginx" && detectFlavorOfBin("/www/server/nginx/sbin/nginx") == "openresty") {
+    fail("检测到 /www/server/nginx 当前安装的是 OpenResty，无法在同一目录直接覆盖安装 Nginx");
+  }
   std::string version = util::trim(versionIn);
   if (version.empty()) {
     std::string err;

@@ -82,6 +82,15 @@ void registerCoreRoutes();
 void registerSiteRoutes();
 void registerFileRoutes();
 void registerSoftwareRoutes();
+// Managed Node.js helpers (exported for unit tests).
+struct ManagedNodeVersion {
+  std::string version;
+  std::string path;
+};
+std::string parseNodeVersion(const std::string &raw);
+std::vector<ManagedNodeVersion> scanManagedNodeVersions(const std::string &rootDir = "/www/server/nodejs");
+std::string currentManagedNodeVersion(const std::string &symlinkPath = "/usr/local/bin/node",
+                                      const std::string &rootDir = "/www/server/nodejs");
 // Remote app store helpers (exported for unit tests).
 constexpr const char *kDefaultAppStoreUrl = "https://wushang.dagongren.tech/app-store/apps.json";
 bool validStoreSourceUrl(const std::string &url);

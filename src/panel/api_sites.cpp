@@ -79,39 +79,10 @@ Response webAction(Request &req) {
     data["output"] = testWeb(ws);
     return Response::ok(data);
   }
-  util::ExecResult r;
-  std::string unit = ws.isOpenResty ? "openresty" : "wushang-nginx";
-  // Without systemd as init (containers) the binary is controlled directly.
-  bool hasUnit = util::isDir("/run/systemd/system") && util::exists("/etc/systemd/system/" + unit + ".service");
-  // Already running: starting a second master would fail to bind the listening
-  // ports, and stopping a server that is not running only yields a stray error.
-  if (action == "start" && webPid(ws) > 0) {
-    data["output"] = "Web 服务器已在运行";
-    data["running"] = true;
-    return Response::ok(data);
-  }
-  if (action == "stop" && webPid(ws) == 0) {
-    data["output"] = "Web 服务器未在运行";
-    data["running"] = false;
-    return Response::ok(data);
-  }
-  if (action == "start") {
-    r = hasUnit ? util::execArgs({"systemctl", "start", unit}, 30) : util::execArgs({ws.bin, "-c", ws.confPath}, 20);
-  } else if (action == "stop") {
-    r = hasUnit ? util::execArgs({"systemctl", "stop", unit}, 30) : util::execArgs({ws.bin, "-s", "quit", "-c", ws.confPath}, 20);
-  } else if (action == "reload") {
-    r = hasUnit ? util::execArgs({"systemctl", "reload", unit}, 30) : util::execArgs({ws.bin, "-s", "reload", "-c", ws.confPath}, 20);
-  } else if (action == "restart") {
-    r = hasUnit ? util::execArgs({"systemctl", "restart", unit}, 30) : util::execArgs({ws.bin, "-s", "reload", "-c", ws.confPath}, 20);
-    if (!hasUnit) {
-      if (webPid(ws)) util::execArgs({ws.bin, "-s", "quit", "-c", ws.confPath}, 10);
-      for (int i = 0; i < 30 && webPid(ws); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      r = util::execArgs({ws.bin, "-c", ws.confPath}, 20);
-    }
-  } else {
-    fail("未知操作");
-  }
-  data["output"] = r.out + (r.code == 0 ? "" : "\n(exit " + std::to_string(r.code) + ")");
+  check(action == "start" || action == "stop" || action == "reload" || action == "restart", "未知操作");
+  std::string out;
+  controlWebServer(ws, action, out);
+  data["output"] = out;
   data["running"] = webPid(ws) > 0;
   return Response::ok(data);
 }
@@ -1338,13 +1309,12 @@ void afterWebServerInstalled(const std::string &which) {
 
 void applyWebServerSwitch(const std::string &target) {
   if (target != "openresty" && target != "nginx") return;
+  auto targetWs = makeWebServer(target);
   // stop the other web server so the target can bind port 80/443
-  std::string otherUnit = target == "openresty" ? "wushang-nginx" : "openresty";
   auto otherWs = makeWebServer(target == "openresty" ? "nginx" : "openresty");
-  util::execArgs({"systemctl", "stop", otherUnit}, 20);
-  if (otherWs.installed && webPid(otherWs)) {
-    util::execArgs({otherWs.bin, "-s", "quit", "-c", otherWs.confPath}, 15);
-    for (int i = 0; i < 30 && webPid(otherWs); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (otherWs.installed && otherWs.bin != targetWs.bin) {
+    std::string ignore;
+    controlWebServer(otherWs, "stop", ignore);
     if (webPid(otherWs)) {
       util::execArgs({"pkill", "-f", otherWs.bin}, 10);
       for (int i = 0; i < 30 && webPid(otherWs); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));

@@ -18,6 +18,13 @@ struct PanelInfo {
   bool https = true;
 };
 
+// Picks a free random TCP port in [10000, 32000] (excluding browser-unsafe 10080).
+int pickRandomPanelPort(const std::string &bind = "0.0.0.0");
+// Returns the persisted panel port (1..65535), or 0 when unset or invalid.
+int configuredPanelPort();
+// Returns the effective panel port, allocating and persisting a random one on first start.
+int ensurePanelPort(const std::string &bind = "", int portOverride = 0);
+
 // Creates the administrator, the secure entry and the TLS material when missing.
 // `bind` and `port` override the stored settings when non-empty / non-zero.
 PanelInfo preparePanel(const std::string &bind = "", int port = 0);

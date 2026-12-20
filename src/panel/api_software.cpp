@@ -1,5 +1,6 @@
 #include "api.hpp"
 #include "audit.hpp"
+#include "sites/web.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
 #include <cctype>
@@ -34,32 +35,79 @@ bool systemdActive(const std::string &unit) {
   return util::trim(r.out) == "active";
 }
 
-std::string nginxVersionOf(const std::string &bin) {
-  if (!pathExecutable(bin)) return "";
-  auto r = util::execArgs({bin, "-v"}, 5);
-  std::string out = util::trim(r.out);
-  auto p = out.find(':');
-  return p == std::string::npos ? out : util::trim(out.substr(p + 1));
+std::string detectActiveNodeVersion(std::string *binPathOut = nullptr) {
+  if (binPathOut) binPathOut->clear();
+  for (const char *candidate : {"/usr/local/bin/node", "/usr/bin/node", "node"}) {
+    if (candidate[0] == '/' && !pathExecutable(candidate)) continue;
+    auto nv = util::execArgs({candidate, "-v"}, 5);
+    if (nv.code != 0) continue;
+    std::string ver = parseNodeVersion(nv.out);
+    if (!ver.empty()) {
+      if (binPathOut) *binPathOut = candidate;
+      return ver;
+    }
+  }
+  return "";
+}
+
+std::string nodeArchToken() {
+  std::string arch = currentHostArch();
+  if (arch == "arm64") return "arm64";
+  if (arch == "armv7") return "armv7l";
+  return "x64";
+}
+
+bool linkManagedNodeBinaries(const std::string &version, std::string *errOut = nullptr) {
+  std::string base = "/www/server/nodejs/v" + version;
+  if (!util::exists(base + "/bin/node")) {
+    if (errOut) *errOut = "该 Node.js 版本未安装";
+    return false;
+  }
+  for (const char *bin : {"node", "npm", "npx"}) {
+    std::string target = base + "/bin/" + bin;
+    std::string link = std::string("/usr/local/bin/") + bin;
+    if (!util::exists(target)) continue;
+    // create_symlink fails when the link already exists; build the new link
+    // under a temporary name and rename it over the old one atomically.
+    std::string tmp = link + ".wushang-new";
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    fs::create_symlink(target, tmp, ec);
+    if (ec) {
+      if (errOut) *errOut = "创建软链接失败：" + ec.message();
+      return false;
+    }
+    fs::rename(tmp, link, ec);
+    if (ec) {
+      fs::remove(tmp, ec);
+      if (errOut) *errOut = "更新软链接失败：" + ec.message();
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string stripLeadingV(std::string v) {
+  v = util::trim(v);
+  if (v.size() > 1 && (v[0] == 'v' || v[0] == 'V')) v = v.substr(1);
+  return v;
 }
 
 Json webServerStatusJson(const std::string &id) {
-  std::string prefix = "/www/server/" + id;
-  std::string bin = id == "openresty" ? prefix + "/nginx/sbin/nginx" : prefix + "/sbin/nginx";
-  std::string conf = id == "openresty" ? prefix + "/nginx/conf/nginx.conf" : prefix + "/conf/nginx.conf";
-  std::string pidFile = (id == "openresty" ? prefix + "/nginx/logs/nginx.pid" : prefix + "/logs/nginx.pid");
+  auto ws = sites::makeWebServer(id);
   Json j = Json::object();
   j["id"] = id;
-  j["name"] = id == "openresty" ? "OpenResty" : "Nginx";
-  j["installed"] = pathExecutable(bin);
-  j["path"] = prefix;
-  j["bin"] = bin;
-  j["conf"] = conf;
-  j["version"] = nginxVersionOf(bin);
-  std::string pid = util::trim(util::readSmall(pidFile, 32));
-  bool running = false;
-  if (!pid.empty()) running = util::isDir("/proc/" + pid);
-  j["running"] = running;
-  j["unit"] = id == "openresty" ? "openresty" : "wushang-nginx";
+  j["name"] = ws.display;
+  j["installed"] = ws.installed;
+  j["path"] = ws.prefix;
+  j["bin"] = ws.bin;
+  j["conf"] = ws.confPath;
+  j["version"] = ws.version;
+  j["version_raw"] = ws.rawVersion;
+  j["running"] = ws.installed && sites::webPid(ws) > 0;
+  j["unit"] = ws.unit;
+  j["managed"] = ws.managed;
+  j["system_package"] = ws.systemPackage;
   return j;
 }
 
@@ -151,36 +199,57 @@ Response softwareList(Request &req) {
   }
   out["webserver"] = wsSetting;
 
+  auto managedNodes = scanManagedNodeVersions();
+  std::string currentNode = currentManagedNodeVersion();
+  std::string activeNodeBin;
+  std::string activeNodeVer = detectActiveNodeVersion(&activeNodeBin);
   Json nodes = Json::array();
-  std::error_code ec;
-  if (fs::is_directory("/www/server/nodejs", ec)) {
-    for (auto &e : fs::directory_iterator("/www/server/nodejs", ec)) {
-      auto name = e.path().filename().string();
-      if (util::startsWith(name, "v")) {
-        Json n = Json::object();
-        n["version"] = name.substr(1);
-        n["path"] = e.path().string();
-        nodes.push(n);
-      }
-    }
+  for (const auto &m : managedNodes) {
+    Json n = Json::object();
+    n["version"] = m.version;
+    n["path"] = m.path;
+    n["current"] = (!currentNode.empty() && m.version == currentNode);
+    nodes.push(n);
   }
   Json nodeInfo = Json::object();
-  nodeInfo["installed"] = !nodes.arr().empty();
+  nodeInfo["installed"] = !managedNodes.empty() || !activeNodeVer.empty();
   nodeInfo["versions"] = nodes;
-  auto nv = util::execArgs({"node", "-v"}, 5);
-  nodeInfo["version"] = nv.code == 0 ? util::trim(nv.out) : "";
+  nodeInfo["version"] = !activeNodeVer.empty() ? activeNodeVer : (!managedNodes.empty() ? "v" + managedNodes[0].version : "");
+  nodeInfo["current"] = currentNode;
+  nodeInfo["bin"] = activeNodeBin;
+  nodeInfo["managed"] = !managedNodes.empty();
+  nodeInfo["system_package"] = managedNodes.empty() && !activeNodeVer.empty();
   out["nodejs"] = nodeInfo;
 
   Json redis = Json::object();
-  redis["installed"] = pathExecutable("/usr/bin/redis-server") || pathExecutable("/usr/local/bin/redis-server");
-  redis["running"] = systemdActive("redis-server");
-  redis["version"] = redis["installed"].asBool() ? util::trim(util::execArgs({"redis-server", "--version"}, 5).out) : "";
+  std::string redisBin;
+  for (const char *c : {"/usr/bin/redis-server", "/usr/local/bin/redis-server", "/usr/sbin/redis-server",
+                        "/www/server/redis/src/redis-server"}) {
+    if (pathExecutable(c)) {
+      redisBin = c;
+      break;
+    }
+  }
+  redis["installed"] = !redisBin.empty();
+  redis["running"] = systemdActive("redis-server") || systemdActive("redis");
+  redis["version"] = !redisBin.empty()
+                         ? webserver::parseRedisVersion(util::execArgs({redisBin, "--version"}, 5).out)
+                         : "";
   out["redis"] = redis;
 
   Json docker = Json::object();
-  docker["installed"] = pathExecutable("/usr/bin/docker") || pathExecutable("/usr/local/bin/docker");
+  std::string dockerBin;
+  for (const char *c : {"/usr/bin/docker", "/usr/local/bin/docker"}) {
+    if (pathExecutable(c)) {
+      dockerBin = c;
+      break;
+    }
+  }
+  docker["installed"] = !dockerBin.empty();
   docker["running"] = systemdActive("docker");
-  docker["version"] = docker["installed"].asBool() ? util::trim(util::execArgs({"docker", "--version"}, 5).out) : "";
+  docker["version"] = !dockerBin.empty()
+                          ? webserver::parseDockerVersion(util::execArgs({dockerBin, "--version"}, 5).out)
+                          : "";
   out["docker"] = docker;
 
   Json tools = Json::array();
@@ -225,12 +294,15 @@ Response softwareInstall(Request &req) {
     std::string version = body.contains("version") ? util::trim(body.at("version").str()) : "";
     task = startWebServerInstall(id, version, modules, addons, customModules, req.user);
   } else if (id == "nodejs") {
-    std::string version = validateVersion(body.at("version").str("22.12.0"));
+    std::string rawVer = body.contains("version") ? stripLeadingV(body.at("version").str()) : "";
+    if (rawVer.empty()) rawVer = "22.12.0";
+    std::string version = validateVersion(rawVer);
+    std::string arch = nodeArchToken();
     std::string cmd;
     cmd += "set -e\nexport DEBIAN_FRONTEND=noninteractive\n";
     cmd += "dpkg -s xz-utils >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq xz-utils)\n";
     cmd += "mkdir -p /www/server/src /www/server/nodejs\ncd /www/server/src\n";
-    cmd += "f=node-v" + version + "-linux-x64.tar.xz\n";
+    cmd += "f=node-v" + version + "-linux-" + arch + ".tar.xz\n";
     cmd += "if [ ! -f $f ]; then rm -f $f.part; (curl -fL --retry 3 --connect-timeout 20 -o $f.part https://nodejs.org/dist/v" + version +
            "/$f || curl -fL --retry 3 --connect-timeout 20 -o $f.part https://npmmirror.com/mirrors/node/v" + version + "/$f) && mv -f $f.part $f; fi\n";
     cmd += "rm -f $f.part\n";
@@ -264,10 +336,18 @@ Response softwareAction(Request &req) {
   std::string id = body.at("id").str();
   std::string action = body.at("action").str();
   check(action == "start" || action == "stop" || action == "restart" || action == "reload", "未知操作");
+  if (id == "openresty" || id == "nginx") {
+    auto ws = sites::makeWebServer(id);
+    check(ws.installed, "尚未安装 " + ws.display);
+    std::string out;
+    bool ok = sites::controlWebServer(ws, action, out);
+    Json j = Json::object();
+    j["output"] = out;
+    j["ok"] = ok;
+    return Response::ok(j);
+  }
   std::string unit;
-  if (id == "openresty") unit = "openresty";
-  else if (id == "nginx") unit = "wushang-nginx";
-  else if (id == "redis") unit = "redis-server";
+  if (id == "redis") unit = "redis-server";
   else if (id == "docker") unit = "docker";
   else fail("未知服务");
   if (id == "docker" && (action == "start" || action == "restart")) {
@@ -291,12 +371,18 @@ Response softwareUninstall(Request &req) {
   auto body = req.json();
   std::string id = body.at("id").str();
   if (id == "openresty" || id == "nginx") {
-    std::string unit = id == "openresty" ? "openresty" : "wushang-nginx";
-    std::string prefix = "/www/server/" + id;
-    util::execArgs({"systemctl", "disable", "--now", unit}, 20);
-    ::unlink(("/etc/systemd/system/" + unit + ".service").c_str());
-    util::execArgs({"systemctl", "daemon-reload"}, 20);
-    util::execArgs({"rm", "-rf", prefix}, 60);
+    auto ws = sites::makeWebServer(id);
+    check(ws.installed, "该 Web 服务器尚未安装");
+    check(!ws.systemPackage && (ws.prefix == "/www/server/openresty" || ws.prefix == "/www/server/nginx"),
+          "该 " + ws.display + " 为系统包或外部路径安装，请使用系统包管理器卸载");
+    std::string stopOut;
+    sites::controlWebServer(ws, "stop", stopOut);
+    if (webserver::isNativeSystemdUnit(ws.unit)) {
+      util::execArgs({"systemctl", "disable", "--now", ws.unit}, 20);
+      ::unlink(("/etc/systemd/system/" + ws.unit + ".service").c_str());
+      util::execArgs({"systemctl", "daemon-reload"}, 20);
+    }
+    util::execArgs({"rm", "-rf", ws.prefix}, 60);
     if (getSetting("webserver", "auto") == id) setSetting("webserver", "auto");
   } else if (id == "redis") {
     util::execArgs({"systemctl", "disable", "--now", "redis-server"}, 20);
@@ -308,13 +394,46 @@ Response softwareUninstall(Request &req) {
     util::exec("export DEBIAN_FRONTEND=noninteractive; apt-get remove -y -qq docker.io", 180);
     util::execArgs({"systemctl", "reset-failed", "docker.socket", "docker.service"}, 20);
   } else if (id == "nodejs") {
-    std::string version = validateVersion(body.at("version").str());
-    util::execArgs({"rm", "-rf", "/www/server/nodejs/v" + version}, 30);
-    std::error_code ec;
-    if (fs::is_directory("/www/server/nodejs", ec) && fs::is_empty("/www/server/nodejs", ec)) {
-      ::unlink("/usr/local/bin/node");
-      ::unlink("/usr/local/bin/npm");
-      ::unlink("/usr/local/bin/npx");
+    std::string rawVer = body.contains("version") ? stripLeadingV(body.at("version").str()) : "";
+    std::string version;
+    if (rawVer.empty()) {
+      auto managed = scanManagedNodeVersions();
+      check(!managed.empty(), "未找到面板管理的 Node.js 版本（若为系统安装请使用系统包管理器卸载）");
+      check(managed.size() == 1, "已安装多个 Node.js 版本，请指定要卸载的版本号");
+      version = managed[0].version;
+    } else {
+      version = validateVersion(rawVer);
+      std::error_code ec;
+      check(fs::is_directory("/www/server/nodejs/v" + version, ec), "该 Node.js 版本未安装", 404);
+    }
+    std::string removedDir = "/www/server/nodejs/v" + version;
+    std::string removedPrefix = removedDir + "/";
+    util::execArgs({"rm", "-rf", removedDir}, 30);
+    auto remaining = scanManagedNodeVersions();
+    const std::string managedPrefix = "/www/server/nodejs/v";
+    for (const char *bin : {"node", "npm", "npx"}) {
+      std::string link = std::string("/usr/local/bin/") + bin;
+      std::error_code ec;
+      auto target = fs::read_symlink(link, ec);
+      if (ec) continue;
+      std::string targetStr = target.string();
+      bool pointedToRemoved = util::startsWith(targetStr, removedPrefix);
+      bool brokenManaged = util::startsWith(targetStr, managedPrefix) && !util::exists(targetStr);
+      if (!pointedToRemoved && !brokenManaged) continue;
+      if (!remaining.empty()) {
+        std::string nextTarget = remaining[0].path + "/bin/" + bin;
+        if (util::exists(nextTarget)) {
+          std::string tmp = link + ".wushang-new";
+          fs::remove(tmp, ec);
+          fs::create_symlink(nextTarget, tmp, ec);
+          if (!ec) {
+            fs::rename(tmp, link, ec);
+            if (ec) fs::remove(tmp, ec);
+          }
+          continue;
+        }
+      }
+      ::unlink(link.c_str());
     }
   } else if (id == "tool") {
     std::string pkg = body.at("package").str();
@@ -454,30 +573,15 @@ Response nodeVersions(Request &req) {
   (void)req;
   Json data = Json::object();
   data["remote"] = nodeRemoteVersions();
-  std::string current;
-  std::error_code ec;
-  auto target = fs::read_symlink("/usr/local/bin/node", ec);
-  if (!ec) {
-    auto s = target.string();
-    auto p = s.find("/www/server/nodejs/v");
-    if (p != std::string::npos) {
-      current = s.substr(p + 20);
-      auto slash = current.find('/');
-      if (slash != std::string::npos) current = current.substr(0, slash);
-    }
-  }
+  std::string current = currentManagedNodeVersion();
   data["current"] = current;
   Json installed = Json::array();
-  if (fs::is_directory("/www/server/nodejs", ec)) {
-    for (auto &e : fs::directory_iterator("/www/server/nodejs", ec)) {
-      auto n = e.path().filename().string();
-      if (util::startsWith(n, "v")) {
-        Json j = Json::object();
-        j["version"] = n.substr(1);
-        j["current"] = n.substr(1) == current;
-        installed.push(j);
-      }
-    }
+  for (const auto &m : scanManagedNodeVersions()) {
+    Json j = Json::object();
+    j["version"] = m.version;
+    j["path"] = m.path;
+    j["current"] = (!current.empty() && m.version == current);
+    installed.push(j);
   }
   data["installed"] = installed;
   return Response::ok(data);
@@ -485,25 +589,10 @@ Response nodeVersions(Request &req) {
 
 Response nodeSetDefault(Request &req) {
   auto body = req.json();
-  std::string version = validateVersion(body.at("version").str());
-  std::string base = "/www/server/nodejs/v" + version;
-  check(util::exists(base + "/bin/node"), "该 Node.js 版本未安装", 404);
-  for (auto &bin : {"node", "npm", "npx"}) {
-    std::string target = base + "/bin/" + bin;
-    std::string link = std::string("/usr/local/bin/") + bin;
-    if (!util::exists(target)) continue;
-    // create_symlink fails when the link already exists; build the new link
-    // under a temporary name and rename it over the old one atomically.
-    std::string tmp = link + ".wushang-new";
-    std::error_code ec;
-    fs::remove(tmp, ec);
-    fs::create_symlink(target, tmp, ec);
-    if (ec) fail("创建软链接失败：" + ec.message());
-    fs::rename(tmp, link, ec);
-    if (ec) {
-      fs::remove(tmp, ec);
-      fail("更新软链接失败：" + ec.message());
-    }
+  std::string version = validateVersion(stripLeadingV(body.at("version").str()));
+  std::string err;
+  if (!linkManagedNodeBinaries(version, &err)) {
+    fail(err, err.find("未安装") != std::string::npos ? 404 : 400);
   }
   auto r = util::execArgs({"node", "-v"}, 5);
   Json j = Json::object();
@@ -1235,6 +1324,54 @@ Response softwareStoreAction(Request &req) {
 }
 
 } // namespace
+
+std::string parseNodeVersion(const std::string &raw) {
+  std::string s = util::trim(raw);
+  if (s.empty()) return "";
+  auto eol = s.find('\n');
+  if (eol != std::string::npos) s = util::trim(s.substr(0, eol));
+  if (s.size() > 1 && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
+  if (!webserver::validVersion(s)) return "";
+  return "v" + s;
+}
+
+std::vector<ManagedNodeVersion> scanManagedNodeVersions(const std::string &rootDir) {
+  std::vector<ManagedNodeVersion> out;
+  std::error_code ec;
+  if (!fs::is_directory(rootDir, ec)) return out;
+  for (const auto &e : fs::directory_iterator(rootDir, ec)) {
+    if (!e.is_directory(ec)) continue;
+    std::string name = e.path().filename().string();
+    if (!util::startsWith(name, "v") || name.size() < 2) continue;
+    std::string ver = name.substr(1);
+    if (!webserver::validVersion(ver)) continue;
+    std::string binPath = (e.path() / "bin" / "node").string();
+    if (!pathExecutable(binPath)) continue;
+    out.push_back({ver, e.path().string()});
+  }
+  std::sort(out.begin(), out.end(), [](const ManagedNodeVersion &a, const ManagedNodeVersion &b) {
+    return webserver::compareVersions(a.version, b.version) > 0;
+  });
+  return out;
+}
+
+std::string currentManagedNodeVersion(const std::string &symlinkPath, const std::string &rootDir) {
+  std::error_code ec;
+  auto target = fs::read_symlink(symlinkPath, ec);
+  if (ec) return "";
+  std::string s = target.string();
+  std::string prefix = rootDir;
+  if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+  prefix += "v";
+  auto p = s.find(prefix);
+  if (p == std::string::npos) return "";
+  std::string rest = s.substr(p + prefix.size());
+  auto slash = rest.find('/');
+  std::string ver = slash == std::string::npos ? rest : rest.substr(0, slash);
+  if (!webserver::validVersion(ver)) return "";
+  if (!pathExecutable(s)) return "";
+  return ver;
+}
 
 bool validStoreSourceUrl(const std::string &url) {
   if (url.empty() || url.size() > 512) return false;

@@ -10,13 +10,19 @@ struct WebServer {
   std::string display; // OpenResty | Nginx
   std::string prefix;
   std::string bin;
+  std::string confDir;
   std::string confPath;
   std::string sitesDir;
   std::string wafDir;
   std::string logDir;
   std::string pidFile;
+  std::string unit;
+  std::string version;
+  std::string rawVersion;
   bool installed = false;
   bool isOpenResty = false;
+  bool managed = true;
+  bool systemPackage = false;
 };
 
 // Directives the renderer may emit. Everything is probed from `nginx -V`
@@ -46,6 +52,7 @@ void ensureWebConfigs(const WebServer &ws);
 std::string testWeb(const WebServer &ws);
 bool testWebOk(const WebServer &ws, std::string &out);
 void reloadWeb(const WebServer &ws, bool allowStart = true);
+bool controlWebServer(const WebServer &ws, const std::string &action, std::string &output);
 std::string siteFile(const WebServer &ws, const std::string &name);
 std::string certPath(const std::string &site);
 std::string keyPath(const std::string &site);

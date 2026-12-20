@@ -425,10 +425,10 @@ Response securityScan(Request &req) {
     else add("fail2ban", "Fail2ban 未运行", "low", "未启用暴力破解防护", "在软件管理中安装 fail2ban 并启用");
   }
   {
-    std::string port = getSetting("panel_port", "8888");
+    std::string port = getSetting("panel_port");
     std::string bind = getSetting("panel_bind", "0.0.0.0");
     if (bind == "0.0.0.0" && port == "8888")
-      add("panel", "面板使用默认端口并监听所有地址", "low", bind + ":" + port, "建议在「设置」中修改面板端口或配置 HTTPS 证书");
+      add("panel", "面板使用常见默认端口 8888 并监听所有地址", "low", bind + ":" + port, "建议在「设置」中修改面板端口或配置 HTTPS 证书");
     else
       add("panel", "面板监听配置", "ok", bind + ":" + port, "");
   }

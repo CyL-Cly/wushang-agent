@@ -559,6 +559,23 @@ export const softwareApi = {
   setWebServer: (id: string) => post<{ webserver: string }>('/api/software/webserver', { id }),
 }
 
+export interface NodeRemoteVersion {
+  version: string
+  lts: string
+}
+
+export interface NodeInstalledVersion {
+  version: string
+  path?: string
+  current: boolean
+}
+
+export const nodeApi = {
+  versions: () =>
+    get<{ remote: NodeRemoteVersion[]; current: string; installed: NodeInstalledVersion[] }>('/api/node/versions'),
+  setDefault: (version: string) => post<{ version: string }>('/api/node/default', { version }),
+}
+
 export interface AppStoreSource extends Row {
   id: number
   name: string

@@ -86,6 +86,42 @@ std::vector<std::string> versionedPaths(const std::string &id);
 
 // "nginx version: openresty/1.27.1.2" -> "1.27.1.2"
 std::string parseVersionBanner(const std::string &out);
+// Returns "openresty", "nginx", or "" from the first line of `nginx -v`.
+std::string detectFlavorFromBanner(const std::string &banner);
+// Runs `<bin> -v` if executable and returns its flavor ("openresty" | "nginx" | "").
+std::string detectFlavorOfBin(const std::string &bin);
+// Extracts an active absolute `pid /path/to/nginx.pid;` directive from nginx.conf.
+std::string parsePidDirective(const std::string &confContent);
+// "Docker version 29.1.3, build ..." -> "29.1.3"
+std::string parseDockerVersion(const std::string &out);
+// "Redis server v=7.0.15 sha=..." -> "7.0.15"
+std::string parseRedisVersion(const std::string &out);
+// True only for native systemd units (ignores SysV /etc/init.d generated units).
+bool isNativeSystemdUnit(const std::string &unit);
+
+struct DetectedWebServer {
+  std::string id;            // openresty | nginx
+  std::string display;       // OpenResty | Nginx
+  bool installed = false;
+  bool isOpenResty = false;
+  bool managed = true;       // true for /www/server/* layouts managed by the panel
+  bool systemPackage = false;
+  std::string prefix;
+  std::string bin;
+  std::string confDir;
+  std::string confPath;
+  std::string logDir;
+  std::string pidFile;
+  std::string sitesDir;
+  std::string wafDir;
+  std::string unit;
+  std::string rawVersion;    // e.g. "openresty/1.31.1.1"
+  std::string version;       // e.g. "1.31.1.1"
+};
+// Detects the actual installed layout for "openresty" or "nginx" (including
+// Baota's OpenResty under /www/server/nginx and distro packages), falling back
+// to the canonical Wushang layout when uninstalled.
+DetectedWebServer resolveWebServer(const std::string &id);
 // Extracts the `configure arguments:` tokens from `nginx -V` output.
 std::vector<std::string> parseConfigureArgs(const std::string &vOut);
 // Catalogue ids that the given configure arguments enable.

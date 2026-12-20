@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 namespace fs = std::filesystem;
 
@@ -42,7 +44,90 @@ bool validIpLiteral(const std::string &ip) {
   return inet_pton(AF_INET, ip.c_str(), buf) == 1 || inet_pton(AF_INET6, ip.c_str(), buf) == 1;
 }
 
+bool canBindPortV4(const std::string &addr, int port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_port = htons(uint16_t(port));
+  bool ok = inet_pton(AF_INET, addr.c_str(), &sin.sin_addr) == 1 &&
+            ::bind(fd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) == 0;
+  ::close(fd);
+  return ok;
+}
+
+bool canBindPortV6(const std::string &addr, int port) {
+  int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+  sockaddr_in6 sin{};
+  sin.sin6_family = AF_INET6;
+  sin.sin6_port = htons(uint16_t(port));
+  bool ok = inet_pton(AF_INET6, addr.c_str(), &sin.sin6_addr) == 1 &&
+            ::bind(fd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) == 0;
+  ::close(fd);
+  return ok;
+}
+
+bool canBindPanelPort(const std::string &bind, int port) {
+  if (bind.empty() || bind == "0.0.0.0") return canBindPortV4("0.0.0.0", port);
+  if (bind == "::") return canBindPortV4("0.0.0.0", port) && canBindPortV6("::", port);
+  if (bind.find(':') != std::string::npos) return canBindPortV6(bind, port);
+  return canBindPortV4(bind, port);
+}
+
+int randomPortInRange(int minPort, int maxPort) {
+  const uint32_t span = uint32_t(maxPort - minPort + 1);
+  const uint32_t limit = (0xffffffffu / span) * span;
+  for (;;) {
+    std::string raw = crypto::randomBytes(4);
+    auto b = [&](size_t k) { return static_cast<uint32_t>(static_cast<unsigned char>(raw[k])); };
+    uint32_t v = b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24);
+    if (v >= limit) continue;
+    int port = minPort + int(v % span);
+    if (port == 10080) continue; // WHATWG browser-unsafe port
+    return port;
+  }
+}
+
 } // namespace
+
+int pickRandomPanelPort(const std::string &bind) {
+  constexpr int kMinPort = 10000;
+  constexpr int kMaxPort = 32000;
+  int last = kMinPort;
+  for (int i = 0; i < 64; ++i) {
+    int candidate = randomPortInRange(kMinPort, kMaxPort);
+    last = candidate;
+    if (canBindPanelPort(bind, candidate)) return candidate;
+  }
+  return last;
+}
+
+int configuredPanelPort() {
+  std::string raw = util::trim(getSetting("panel_port"));
+  if (raw.empty() || raw.find_first_not_of("0123456789") != std::string::npos) return 0;
+  try {
+    int port = std::stoi(raw);
+    return (port >= 1 && port <= 65535) ? port : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
+int ensurePanelPort(const std::string &bind, int portOverride) {
+  int stored = configuredPanelPort();
+  if (portOverride >= 1 && portOverride <= 65535) {
+    if (stored == 0) setSetting("panel_port", std::to_string(portOverride));
+    return portOverride;
+  }
+  if (stored != 0) return stored;
+  std::string target = bind.empty() ? getSetting("panel_bind", "0.0.0.0") : bind;
+  int picked = pickRandomPanelPort(target);
+  setSetting("panel_port", std::to_string(picked));
+  return picked;
+}
 
 std::string parsePublicIpBody(const std::string &body) {
   const std::string s = util::trim(body);
@@ -183,18 +268,14 @@ std::string panelUrl(const std::string &bind, int port, bool https, bool allowNe
 PanelInfo preparePanel(const std::string &bindOverride, int portOverride) {
   PanelInfo info;
   info.root = panelRoot();
-  info.username = "admin";
-  info.initialPassword = auth::ensureAdmin();
+  std::string createdUser;
+  info.initialPassword = auth::ensureAdmin(&createdUser);
+  info.username = createdUser.empty() ? auth::primaryAdminUsername() : createdUser;
   if (getSetting("installed_at").empty()) setSetting("installed_at", std::to_string(util::nowSec()));
   info.entry = auth::ensureEntry();
   info.https = getSetting("panel_https", "1") != "0";
-  int port = 8888;
-  try {
-    port = std::stoi(getSetting("panel_port", "8888"));
-  } catch (...) {
-  }
-  if (portOverride > 0) port = portOverride;
   std::string bind = bindOverride.empty() ? getSetting("panel_bind", "0.0.0.0") : bindOverride;
+  int port = ensurePanelPort(bind, portOverride);
   info.url = panelUrl(bind, port, info.https);
   return info;
 }

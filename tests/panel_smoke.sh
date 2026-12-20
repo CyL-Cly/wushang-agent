@@ -6,6 +6,8 @@ set -u
 BIN="${1:-./build/linux/wushang-agent}"
 PORT="${PANEL_SMOKE_PORT:-18999}"
 DIR="$(mktemp -d /tmp/wushang-smoke-XXXXXX)"
+RAND_DIR=""
+RAND_PID=""
 LOG="$DIR/panel.log"
 PASS=0
 FAIL=0
@@ -16,8 +18,10 @@ check() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1 (expected $3, got 
 
 cleanup() {
   [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null
+  [ -n "${RAND_PID:-}" ] && kill "$RAND_PID" 2>/dev/null
   sleep 1
   rm -rf "$DIR"
+  [ -n "${RAND_DIR:-}" ] && rm -rf "$RAND_DIR"
 }
 trap cleanup EXIT
 
@@ -31,9 +35,11 @@ done
 grep -q "面板已启动" "$LOG" || { cat "$LOG"; echo "面板未能启动"; exit 1; }
 
 ENTRY="$(grep -oE '[0-9a-f]{32}' "$LOG" | head -n1)"
+USERNAME="$(sed -n 's/.*用户名：//p' "$LOG" | head -n1)"
 PASSWORD="$(sed -n 's/.*初始密码：//p' "$LOG" | head -n1)"
 BASE="https://127.0.0.1:$PORT"
 [ -n "$ENTRY" ] && ok "生成 128 位安全入口" || bad "安全入口缺失"
+[ -n "$USERNAME" ] && [ "$USERNAME" != "admin" ] && ok "生成随机管理员用户名 ($USERNAME)" || bad "管理员用户名异常 ($USERNAME)"
 [ "${#PASSWORD}" -ge 20 ] && ok "初始密码长度 ${#PASSWORD}" || bad "初始密码过短 (${#PASSWORD})"
 
 code() { curl -sk -m 10 -o /dev/null -w '%{http_code}' "$@"; }
@@ -72,7 +78,7 @@ check "无斜杠入口跳转" "$(code "$BASE/$ENTRY")" "302"
 check "错误入口不能读取资源" "$(code "$BASE/bad/app.js")" "404"
 echo "== 登录 =="
 LOGIN="$(body -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
-  -d "{\"username\":\"admin\",\"password\":\"$PASSWORD\"}" "$BASE/$ENTRY/api/auth/login")"
+  -d "{\"username\":\"$USERNAME\",\"password\":\"$PASSWORD\"}" "$BASE/$ENTRY/api/auth/login")"
 TOKEN="$(printf '%s' "$LOGIN" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
 [ -n "$TOKEN" ] && ok "登录返回令牌" || bad "登录失败: $LOGIN"
 check "携带令牌访问 API" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/overview")" "200"
@@ -81,16 +87,16 @@ check "写操作缺少防跨站头" \
      "$BASE/$ENTRY/api/settings")" "403"
 check "错误密码登录" \
   "$(code -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
-     -d '{"username":"admin","password":"wrong-password"}' "$BASE/$ENTRY/api/auth/login")" "401"
+     -d "{\"username\":\"$USERNAME\",\"password\":\"wrong-password\"}" "$BASE/$ENTRY/api/auth/login")" "401"
 
 echo "== 登录限速 =="
 for _ in 1 2 3 4 5 6; do
   body -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
-    -d '{"username":"admin","password":"wrong-password"}' "$BASE/$ENTRY/api/auth/login" >/dev/null
+    -d "{\"username\":\"$USERNAME\",\"password\":\"wrong-password\"}" "$BASE/$ENTRY/api/auth/login" >/dev/null
 done
 check "连续失败后被限速" \
   "$(code -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
-     -d '{"username":"admin","password":"wrong-password"}' "$BASE/$ENTRY/api/auth/login")" "429"
+     -d "{\"username\":\"$USERNAME\",\"password\":\"wrong-password\"}" "$BASE/$ENTRY/api/auth/login")" "429"
 
 echo "== 审计 =="
 AUDIT="$(body -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/sessions/login-events")"
@@ -387,6 +393,7 @@ check "恢复网络后重新可访问" "$(code "$BASE/$ENTRY/")" "200"
 kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=""
 "$BIN" info --data-dir "$DIR" >"$DIR/info.txt" 2>&1
 grep -q "安全入口" "$DIR/info.txt" && ok "info 输出安全入口" || bad "info 输出异常: $(cat "$DIR/info.txt")"
+grep -q "用户名：$USERNAME" "$DIR/info.txt" && ok "info 输出随机管理员用户名" || bad "info 用户名异常: $(cat "$DIR/info.txt")"
 OLD_ENTRY="$ENTRY"
 "$BIN" reset-entry --data-dir "$DIR" >"$DIR/entry.txt" 2>&1
 NEW_ENTRY="$(grep -oE '[0-9a-f]{32}' "$DIR/entry.txt" | head -n1)"
@@ -395,6 +402,38 @@ NEW_ENTRY="$(grep -oE '[0-9a-f]{32}' "$DIR/entry.txt" | head -n1)"
 grep -q "诊断通过" "$DIR/doctor.txt" && ok "doctor 诊断通过" || { bad "doctor 失败"; cat "$DIR/doctor.txt"; }
 "$BIN" panel --data-dir "$DIR" >"$DIR/legacy.txt" 2>&1
 grep -q "已移除" "$DIR/legacy.txt" && ok "panel 子命令已移除" || bad "panel 子命令仍可用"
+
+echo "== 首次启动随机端口 =="
+RAND_DIR="$(mktemp -d /tmp/wushang-rand-XXXXXX)"
+"$BIN" --data-dir "$RAND_DIR" --bind 127.0.0.1 >"$RAND_DIR/panel.log" 2>&1 &
+RAND_PID=$!
+for _ in $(seq 1 40); do
+  grep -q "面板已启动" "$RAND_DIR/panel.log" && break
+  sleep 0.25
+done
+grep -q "面板已启动" "$RAND_DIR/panel.log" || { cat "$RAND_DIR/panel.log"; bad "随机端口实例未能启动"; }
+RAND_PORT="$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$RAND_DIR/panel.log" | head -n1)"
+RAND_USER="$(sed -n 's/.*用户名：//p' "$RAND_DIR/panel.log" | head -n1)"
+if [ -n "$RAND_PORT" ] && [ "$RAND_PORT" -ge 10000 ] && [ "$RAND_PORT" -le 32000 ] && [ "$RAND_PORT" != "8888" ] && [ "$RAND_PORT" != "10080" ]; then
+  ok "首次启动分配安全随机端口 ($RAND_PORT)"
+else
+  bad "随机端口异常 ($RAND_PORT)"
+fi
+[ -n "$RAND_USER" ] && [ "$RAND_USER" != "admin" ] && ok "随机端口实例生成随机用户名 ($RAND_USER)" || bad "随机端口实例用户名异常 ($RAND_USER)"
+"$BIN" health --data-dir "$RAND_DIR" && ok "随机端口 health 通过" || bad "随机端口 health 失败"
+"$BIN" info --data-dir "$RAND_DIR" >"$RAND_DIR/info.txt" 2>&1
+grep -q ":$RAND_PORT/" "$RAND_DIR/info.txt" && ok "info 与随机端口一致" || bad "info 端口不一致: $(cat "$RAND_DIR/info.txt")"
+grep -q "用户名：$RAND_USER" "$RAND_DIR/info.txt" && ok "info 与随机用户名一致" || bad "info 用户名不一致: $(cat "$RAND_DIR/info.txt")"
+kill "$RAND_PID" 2>/dev/null; wait "$RAND_PID" 2>/dev/null; RAND_PID=""
+"$BIN" --data-dir "$RAND_DIR" --bind 127.0.0.1 >"$RAND_DIR/panel2.log" 2>&1 &
+RAND_PID=$!
+for _ in $(seq 1 40); do
+  grep -q "面板已启动" "$RAND_DIR/panel2.log" && break
+  sleep 0.25
+done
+RAND_PORT2="$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\).*/\1/p' "$RAND_DIR/panel2.log" | head -n1)"
+check "重启沿用首次随机端口" "$RAND_PORT2" "$RAND_PORT"
+kill "$RAND_PID" 2>/dev/null; wait "$RAND_PID" 2>/dev/null; RAND_PID=""
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

@@ -18,9 +18,14 @@ bool isValidEntry(const std::string &entry);
 bool matchEntry(const std::string &path, std::string &stripped);
 
 // ------------------------- bootstrap -------------------------
+// Generates a random administrator username starting with a letter.
+std::string generateUsername(size_t len = 8);
+// Returns the primary administrator account name, or empty when no user exists.
+std::string primaryAdminUsername();
 // Creates the initial administrator when no user exists. Returns the generated
-// password (empty when an account already existed).
-std::string ensureAdmin();
+// password (empty when an account already existed). When `createdUsername` is
+// non-null it receives the created (or existing primary) username.
+std::string ensureAdmin(std::string *createdUsername = nullptr);
 // Generates a password that satisfies the current policy.
 std::string generatePassword(size_t len = 24);
 

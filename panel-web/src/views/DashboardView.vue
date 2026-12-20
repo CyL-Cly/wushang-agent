@@ -657,7 +657,7 @@ const quickActions = [
                 <div class="sw-info">
                   <div class="sw-name">
                     <span>{{ item.name }}</span>
-                    <span class="ws-status-dot" :class="item.info?.running ? 'ok' : 'off'" />
+                    <span v-if="item.info && 'running' in item.info" class="ws-status-dot" :class="item.info?.running ? 'ok' : 'off'" />
                   </div>
                   <div class="ws-muted sw-ver ws-mono">{{ item.info?.installed ? (item.info.version || '已安装') : '未安装' }}</div>
                 </div>

@@ -94,7 +94,7 @@ def find_release(repo, tag, token):
         raise
 
 
-def ensure_release(repo, tag, name, body, target, token, retries=3):
+def ensure_release(repo, tag, name, body, target, token, retries=3, prerelease=False):
     """查找或创建草稿 Release；多条流水线并发创建冲突时自动回查复用。"""
     release = find_release(repo, tag, token)
     if release is not None:
@@ -105,7 +105,7 @@ def ensure_release(repo, tag, name, body, target, token, retries=3):
         release = call("POST", f"{API}/{repo}/-/releases", token,
                        data={"tag_name": tag, "name": name, "body": body,
                              "target_commitish": target or f"refs/tags/{tag}",
-                             "draft": True, "prerelease": False, "make_latest": "false"})
+                             "draft": True, "prerelease": bool(prerelease), "make_latest": "false"})
         print(f"created draft release {tag} (id {release.get('id')})", flush=True)
         return release
     except ApiError as error:
@@ -236,6 +236,8 @@ def main():
     parser.add_argument("--expect", default="", help="逗号分隔的平台列表；全部齐全才发布为正式版")
     parser.add_argument("--draft", action="store_true",
                         help="始终保持草稿（上传 CI 日志等非发布内容时使用，避免抢占 latest）")
+    parser.add_argument("--prerelease", action="store_true",
+                        help="发布为预发布版（prerelease=true, make_latest=false，不抢占 latest）")
     parser.add_argument("--dry-run", action="store_true", help="只打印将要上传的文件，不调用写接口")
     args = parser.parse_args()
 
@@ -266,7 +268,8 @@ def main():
     custom_body = trimmed_body if trimmed_body and trimmed_body != default_body else None
     create_body = custom_body or default_body
 
-    release = ensure_release(args.repo, args.tag, name, create_body, args.target, args.token)
+    release = ensure_release(args.repo, args.tag, name, create_body, args.target, args.token,
+                             prerelease=args.prerelease)
     release_id = release.get("id")
     if not release_id:
         raise SystemExit(f"cannot resolve release id: {release}")
@@ -284,6 +287,18 @@ def main():
 
     release = find_release(args.repo, args.tag, args.token) or {}
     names = asset_names(release)
+    if args.prerelease:
+        patch_data = {"name": name, "draft": False, "prerelease": True, "make_latest": "false"}
+        existing_body = (release.get("body") or "").strip()
+        if custom_body:
+            patch_data["body"] = custom_body
+        elif not existing_body:
+            patch_data["body"] = default_body
+        call("PATCH", f"{API}/{args.repo}/-/releases/{release_id}", args.token, data=patch_data)
+        print(f"published {args.tag} as prerelease with {len(names)} assets", flush=True)
+        print(f"download base: {WEB}/{args.repo}/-/releases/download/{args.tag}/", flush=True)
+        return 0
+
     expected = [item.strip() for item in args.expect.split(",") if item.strip()]
     missing = missing_platforms(expected, names)
     if missing:

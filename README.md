@@ -115,8 +115,13 @@ private_targets = []
 ```
 
 ```sh
-# Linux 仅安装监控服务（root）
-sh install.sh monitor
+# Linux 安装（交互式询问是否启用服务器面板；也可用 --panel / --no-panel 或 WUSHANG_PANEL=0|1）
+sh install.sh
+
+# Linux 显式启用服务器面板 / 仅安装监控服务（root）
+sh install.sh --panel
+sh install.sh --no-panel   # 等价于 sh install.sh monitor
+WUSHANG_PANEL=0 sh install.sh
 
 # OpenWrt 安装监控服务（root）
 sh install.sh
@@ -169,13 +174,13 @@ Windows 默认使用配置目录下的 access-data，Linux 和 OpenWrt 默认使
 
 ## Linux 服务器面板
 
-Linux 版无参数运行或执行 `sh install.sh` 会启动独立的服务器管理面板。仅需监控时，请使用 `run` 或 `sh install.sh monitor`。已有监控服务自动升级后仍以 `run` 启动。
+Linux 版无参数运行或执行 `sh install.sh`（交互选择启用面板或传入 `--panel` / `WUSHANG_PANEL=1`）会启动独立的服务器管理面板。仅需监控时，请使用 `run` 或 `sh install.sh monitor`（等价于 `--no-panel` / `WUSHANG_PANEL=0`）。已有监控服务自动升级后仍以 `run` 启动。
 
 ```sh
 wushang-agent --bind 127.0.0.1 --port 8888
 ```
 
-- root 默认数据目录为 `/var/lib/wushang/panel`，普通用户为 `./wushang-panel-data`。用 `wushang-agent info` 查看入口和账号。初始密码写入 `<data-dir>/data/initial-password.txt`，首次登录后请修改密码并删除该文件。忘记密码可用 `wushang-agent reset-password` 重置。
+- root 默认数据目录为 `/var/lib/wushang/panel`，普通用户为 `./wushang-panel-data`。首次启动会自动生成随机监听端口（`10000–32000`，避开 `10080` 并探测空闲端口）、随机管理员用户名、随机初始密码和随机安全入口，并持久化到数据库（已有实例升级后保持原有端口和账号不变）。用 `wushang-agent info` 查看入口、端口和账号。初始用户名与密码写入 `<data-dir>/data/initial-password.txt`，首次登录后请修改密码并删除该文件。忘记密码可用 `wushang-agent reset-password` 重置。
 - 面板自身支持在「设置 → 面板设置」修改监听端口/地址、名称、会话超时，以及填入 PEM 证书与私钥启用面板 HTTPS（证书内容会保存到数据目录，而非引用服务器上的文件路径）。
 - 推荐以 systemd 常驻运行（示例）：
 

@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1837,6 +1838,63 @@ TEST(PanelWebServer, InstallScriptTargetsStaging) {
   EXPECT_NE(unit.find("ExecStart=/www/server/openresty/nginx/sbin/nginx"), std::string::npos);
 }
 
+TEST(PanelWebServer, FlavorPidAndRuntimeVersionParsing) {
+  using namespace panel::webserver;
+  EXPECT_EQ(detectFlavorFromBanner("nginx version: openresty/1.31.1.1"), "openresty");
+  EXPECT_EQ(detectFlavorFromBanner("nginx version: openresty/1.27.1.2\nbuilt by gcc"), "openresty");
+  EXPECT_EQ(detectFlavorFromBanner("nginx version: nginx/1.26.3"), "nginx");
+  EXPECT_EQ(detectFlavorFromBanner("nginx version: nginx/1.24.0 (Ubuntu)"), "nginx");
+  EXPECT_EQ(detectFlavorFromBanner("nginx version: openresty/1.31.1.1\nconfigure arguments: --prefix=/www/server/nginx"),
+            "openresty");
+  EXPECT_EQ(detectFlavorFromBanner(""), "");
+  EXPECT_EQ(detectFlavorFromBanner("unknown server/1.0"), "");
+
+  EXPECT_EQ(parsePidDirective("user www;\npid /www/server/nginx/logs/nginx.pid;\n"),
+            "/www/server/nginx/logs/nginx.pid");
+  EXPECT_EQ(parsePidDirective("#pid /run/wrong.pid;\n  pid\t/run/nginx.pid; # active\n"), "/run/nginx.pid");
+  EXPECT_EQ(parsePidDirective("#pid /run/only-comment.pid;\nworker_processes auto;\n"), "");
+  EXPECT_EQ(parsePidDirective("pid relative.pid;\n"), "");
+
+  EXPECT_EQ(parseDockerVersion("Docker version 29.1.3, build 29.1.3-0ubuntu4.1\n"), "29.1.3");
+  EXPECT_EQ(parseDockerVersion("Docker version 27.5.1\n"), "27.5.1");
+  EXPECT_EQ(parseRedisVersion("Redis server v=7.0.15 sha=00000000:0 malloc=jemalloc-5.2.1 bits=64 build=1234\n"),
+            "7.0.15");
+}
+
+TEST(PanelSoftware, NodeVersionScanningIgnoresVhostAndInvalidEntries) {
+  namespace fs = std::filesystem;
+  std::string root = "/tmp/wushang-test-nodejs-" + std::to_string(::getpid());
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  ASSERT_TRUE(util::mkdirp(root + "/vhost"));
+  ASSERT_TRUE(util::mkdirp(root + "/v20.18.0"));
+  ASSERT_TRUE(util::mkdirp(root + "/v22.12.0/bin"));
+  ASSERT_TRUE(util::mkdirp(root + "/v18.20.4/bin"));
+  ASSERT_TRUE(util::mkdirp(root + "/vbad/bin"));
+  ASSERT_TRUE(util::writeFileAtomic(root + "/v22.12.0/bin/node", "#!/bin/sh\necho v22.12.0\n", 0755));
+  ASSERT_TRUE(util::writeFileAtomic(root + "/v18.20.4/bin/node", "#!/bin/sh\necho v18.20.4\n", 0755));
+  ASSERT_TRUE(util::writeFileAtomic(root + "/vbad/bin/node", "#!/bin/sh\necho bad\n", 0755));
+  ASSERT_TRUE(util::writeFileAtomic(root + "/v22.0.0", "not a dir", 0644));
+
+  auto found = scanManagedNodeVersions(root);
+  ASSERT_EQ(found.size(), 2u);
+  EXPECT_EQ(found[0].version, "22.12.0");
+  EXPECT_EQ(found[1].version, "18.20.4");
+
+  std::string link = root + "/node-link";
+  fs::create_symlink(root + "/v22.12.0/bin/node", link, ec);
+  ASSERT_FALSE(ec);
+  EXPECT_EQ(currentManagedNodeVersion(link, root), "22.12.0");
+
+  fs::remove_all(root, ec);
+
+  EXPECT_EQ(parseNodeVersion("v22.12.0\n"), "v22.12.0");
+  EXPECT_EQ(parseNodeVersion("20.18.1"), "v20.18.1");
+  EXPECT_EQ(parseNodeVersion("V18.20.4\nextra"), "v18.20.4");
+  EXPECT_EQ(parseNodeVersion("not-a-version"), "");
+  EXPECT_EQ(parseNodeVersion(""), "");
+}
+
 // ------------------------- P7b: site model (src/panel/sites) -------------------------
 
 TEST(PanelSites, DomainNormalizationAndParsing) {
@@ -2691,4 +2749,99 @@ TEST(PanelPublicIp, ParsesPlainAndJsonBodies) {
   EXPECT_EQ(parsePublicIpBody("You are going to slow down for 1 hour."), "");
   EXPECT_EQ(parsePublicIpBody("<html><body>ip</body></html>"), "");
   EXPECT_EQ(parsePublicIpBody(""), "");
+}
+
+TEST(PanelBootstrap, RandomUsernameFormatAndUniqueness) {
+  std::set<std::string> seen;
+  for (int i = 0; i < 20; ++i) {
+    std::string u = auth::generateUsername(8);
+    EXPECT_EQ(u.size(), 8u);
+    EXPECT_NE(u, "admin");
+    EXPECT_GE(u[0], 'a');
+    EXPECT_LE(u[0], 'z');
+    for (char c : u) {
+      bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+      EXPECT_TRUE(ok) << u;
+    }
+    seen.insert(u);
+  }
+  EXPECT_GT(seen.size(), 15u);
+}
+
+TEST(PanelBootstrap, EnsureAdminGeneratesRandomUsernameAndIsIdempotent) {
+  ensureDb();
+  auto savedUsers = db().query("SELECT id,name,password,role,created,must_change,password_changed,disabled,last_login FROM users");
+  db().exec("DELETE FROM users");
+  auto restore = [&] {
+    db().exec("DELETE FROM users");
+    for (const auto &r : savedUsers) {
+      db().insert(
+          "INSERT INTO users(id,name,password,role,created,must_change,password_changed,disabled,last_login) "
+          "VALUES(?,?,?,?,?,?,?,?,?)",
+          {r.get("id"), r.get("name"), r.get("password"), r.get("role"), r.get("created"), r.get("must_change"),
+           r.get("password_changed"), r.get("disabled"), r.get("last_login")});
+    }
+  };
+  try {
+    std::string createdUser;
+    std::string pw = auth::ensureAdmin(&createdUser);
+    EXPECT_EQ(createdUser.size(), 8u);
+    EXPECT_NE(createdUser, "admin");
+    EXPECT_EQ(pw.size(), 24u);
+    EXPECT_EQ(auth::primaryAdminUsername(), createdUser);
+
+    std::string secondUser;
+    std::string secondPw = auth::ensureAdmin(&secondUser);
+    EXPECT_TRUE(secondPw.empty());
+    EXPECT_EQ(secondUser, createdUser);
+
+    auto rows = db().query("SELECT name,role,must_change FROM users WHERE name=?", {createdUser});
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].get("role"), "admin");
+    EXPECT_EQ(rows[0].getInt("must_change"), 1);
+  } catch (...) {
+    restore();
+    throw;
+  }
+  restore();
+}
+
+TEST(PanelBootstrap, RandomPortRangePersistenceAndOverride) {
+  ensureDb();
+  std::string savedPort = getSetting("panel_port");
+  auto restore = [&] { setSetting("panel_port", savedPort); };
+  try {
+    std::set<int> ports;
+    for (int i = 0; i < 16; ++i) {
+      int p = pickRandomPanelPort("127.0.0.1");
+      EXPECT_GE(p, 10000);
+      EXPECT_LE(p, 32000);
+      EXPECT_NE(p, 10080);
+      EXPECT_NE(p, 8888);
+      ports.insert(p);
+    }
+    EXPECT_GT(ports.size(), 10u);
+
+    setSetting("panel_port", "");
+    EXPECT_EQ(configuredPanelPort(), 0);
+
+    int first = ensurePanelPort("127.0.0.1");
+    EXPECT_GE(first, 10000);
+    EXPECT_LE(first, 32000);
+    EXPECT_EQ(configuredPanelPort(), first);
+    EXPECT_EQ(ensurePanelPort("127.0.0.1"), first);
+
+    // Passing --port override must not overwrite an already-persisted port.
+    EXPECT_EQ(ensurePanelPort("127.0.0.1", 19123), 19123);
+    EXPECT_EQ(configuredPanelPort(), first);
+
+    // Passing --port override on fresh install persists the override.
+    setSetting("panel_port", "");
+    EXPECT_EQ(ensurePanelPort("127.0.0.1", 19124), 19124);
+    EXPECT_EQ(configuredPanelPort(), 19124);
+  } catch (...) {
+    restore();
+    throw;
+  }
+  restore();
 }

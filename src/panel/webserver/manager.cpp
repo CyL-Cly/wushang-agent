@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <regex>
 #include <set>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -290,11 +291,233 @@ std::vector<std::string> versionedPaths(const std::string &id) {
 std::string parseVersionBanner(const std::string &out) {
   std::string s = util::trim(out);
   if (s.empty()) return "";
+  auto eol = s.find('\n');
+  if (eol != std::string::npos) s = util::trim(s.substr(0, eol));
   auto slash = s.rfind('/');
   if (slash != std::string::npos) return util::trim(s.substr(slash + 1));
   auto colon = s.find(':');
   if (colon != std::string::npos) return util::trim(s.substr(colon + 1));
   return s;
+}
+
+std::string detectFlavorFromBanner(const std::string &banner) {
+  std::string s = banner;
+  auto eol = s.find('\n');
+  if (eol != std::string::npos) s = s.substr(0, eol);
+  s = util::lower(util::trim(s));
+  if (s.empty()) return "";
+  if (s.find("openresty/") != std::string::npos || s.find("openresty ") != std::string::npos) return "openresty";
+  if (s.find("nginx/") != std::string::npos) return "nginx";
+  return "";
+}
+
+std::string detectFlavorOfBin(const std::string &bin) {
+  if (bin.empty() || ::access(bin.c_str(), X_OK) != 0) return "";
+  auto r = util::execArgs({bin, "-v"}, 5);
+  return detectFlavorFromBanner(r.out);
+}
+
+std::string parsePidDirective(const std::string &confContent) {
+  size_t lineStart = 0;
+  while (lineStart <= confContent.size()) {
+    auto eol = confContent.find('\n', lineStart);
+    if (eol == std::string::npos) eol = confContent.size();
+    std::string line = confContent.substr(lineStart, eol - lineStart);
+    auto hash = line.find('#');
+    if (hash != std::string::npos) line = line.substr(0, hash);
+    std::string trimmed = util::trim(line);
+    if (trimmed.size() > 5 && trimmed.rfind("pid", 0) == 0 && (trimmed[3] == ' ' || trimmed[3] == '\t') &&
+        trimmed.back() == ';') {
+      std::string val = util::trim(trimmed.substr(3, trimmed.size() - 4));
+      if (!val.empty() && val.front() == '/') return val;
+    }
+    if (eol == confContent.size()) break;
+    lineStart = eol + 1;
+  }
+  return "";
+}
+
+static std::string firstTrimmedLine(const std::string &out) {
+  auto eol = out.find('\n');
+  return util::trim(eol == std::string::npos ? out : out.substr(0, eol));
+}
+
+std::string parseDockerVersion(const std::string &out) {
+  std::string line = firstTrimmedLine(out);
+  const std::string key = "Docker version ";
+  auto pos = line.find(key);
+  if (pos != std::string::npos) {
+    size_t start = pos + key.size();
+    size_t end = line.find_first_of(", \t\r", start);
+    std::string ver = util::trim(line.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    if (!ver.empty()) return ver;
+  }
+  return line;
+}
+
+std::string parseRedisVersion(const std::string &out) {
+  std::string line = firstTrimmedLine(out);
+  const std::string key = "v=";
+  auto pos = line.find(key);
+  if (pos != std::string::npos) {
+    size_t start = pos + key.size();
+    size_t end = line.find_first_of(", \t\r", start);
+    std::string ver = util::trim(line.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    if (!ver.empty()) return ver;
+  }
+  return line;
+}
+
+bool isNativeSystemdUnit(const std::string &unit) {
+  if (unit.empty()) return false;
+  std::string name = util::endsWith(unit, ".service") ? unit : unit + ".service";
+  for (const char *dir : {"/etc/systemd/system/", "/lib/systemd/system/", "/usr/lib/systemd/system/"}) {
+    if (util::exists(std::string(dir) + name)) return true;
+  }
+  return false;
+}
+
+DetectedWebServer resolveWebServer(const std::string &id) {
+  const bool isOr = (id == "openresty");
+  auto makeBase = [&]() {
+    DetectedWebServer ws;
+    ws.id = id;
+    ws.display = displayName(id);
+    ws.isOpenResty = isOr;
+    ws.prefix = prefixOf(id);
+    ws.bin = binOf(id);
+    ws.confDir = confDirOf(id);
+    ws.confPath = ws.confDir + "/nginx.conf";
+    ws.logDir = logDirOf(id);
+    ws.pidFile = ws.logDir + "/nginx.pid";
+    ws.sitesDir = ws.confDir + "/wushang/sites";
+    ws.wafDir = ws.confDir + "/wushang/waf";
+    ws.unit = unitOf(id);
+    ws.managed = true;
+    ws.systemPackage = false;
+    return ws;
+  };
+
+  struct Probe {
+    bool executable = false;
+    std::string flavor;
+    std::string rawVersion;
+    std::string version;
+  };
+  auto probeBin = [](const std::string &bin) -> Probe {
+    Probe p;
+    if (bin.empty() || ::access(bin.c_str(), X_OK) != 0) return p;
+    p.executable = true;
+    auto r = util::execArgs({bin, "-v"}, 5);
+    std::string line = firstTrimmedLine(r.out);
+    p.flavor = detectFlavorFromBanner(line);
+    auto colon = line.find(':');
+    p.rawVersion = colon == std::string::npos ? line : util::trim(line.substr(colon + 1));
+    p.version = parseVersionBanner(line);
+    return p;
+  };
+
+  auto finalize = [&](DetectedWebServer ws, const Probe &p, const std::string &fallbackPid) {
+    ws.installed = true;
+    ws.confPath = ws.confDir + "/nginx.conf";
+    ws.sitesDir = ws.confDir + "/wushang/sites";
+    ws.wafDir = ws.confDir + "/wushang/waf";
+    ws.rawVersion = p.rawVersion;
+    ws.version = p.version;
+    std::string confContent = util::readSmall(ws.confPath, 1 << 20);
+    std::string parsedPid = parsePidDirective(confContent);
+    ws.pidFile = !parsedPid.empty() ? parsedPid : fallbackPid;
+    return ws;
+  };
+
+  if (isOr) {
+    // 1. Wushang standard /www/server/openresty
+    {
+      DetectedWebServer ws = makeBase();
+      Probe p = probeBin(ws.bin);
+      if (p.executable && p.flavor != "nginx") {
+        return finalize(ws, p, ws.logDir + "/nginx.pid");
+      }
+    }
+    // 2. Baota / legacy OpenResty installed inside /www/server/nginx
+    {
+      std::string btBin = "/www/server/nginx/sbin/nginx";
+      if (::access(btBin.c_str(), X_OK) != 0) btBin = "/www/server/nginx/nginx/sbin/nginx";
+      Probe p = probeBin(btBin);
+      if (p.executable && p.flavor == "openresty") {
+        DetectedWebServer ws = makeBase();
+        ws.prefix = "/www/server/nginx";
+        ws.bin = btBin;
+        ws.confDir = util::exists("/www/server/nginx/conf/nginx.conf") ? "/www/server/nginx/conf"
+                                                                       : "/www/server/nginx/nginx/conf";
+        ws.logDir = util::isDir("/www/server/nginx/logs") ? "/www/server/nginx/logs"
+                                                          : "/www/server/nginx/nginx/logs";
+        ws.unit = isNativeSystemdUnit("openresty") ? "openresty" : "";
+        ws.managed = true;
+        ws.systemPackage = false;
+        return finalize(ws, p, ws.logDir + "/nginx.pid");
+      }
+    }
+    // 3. Upstream /usr/local/openresty
+    {
+      std::string bin = "/usr/local/openresty/nginx/sbin/nginx";
+      Probe p = probeBin(bin);
+      if (p.executable && p.flavor == "openresty") {
+        DetectedWebServer ws = makeBase();
+        ws.prefix = "/usr/local/openresty";
+        ws.bin = bin;
+        ws.confDir = "/usr/local/openresty/nginx/conf";
+        ws.logDir = "/usr/local/openresty/nginx/logs";
+        ws.unit = "openresty";
+        ws.managed = false;
+        ws.systemPackage = true;
+        return finalize(ws, p, ws.logDir + "/nginx.pid");
+      }
+    }
+    // 4. Distro/package /usr/bin/openresty
+    {
+      std::string bin = "/usr/bin/openresty";
+      Probe p = probeBin(bin);
+      if (p.executable && p.flavor == "openresty") {
+        DetectedWebServer ws = makeBase();
+        ws.prefix = "/usr/local/openresty";
+        ws.bin = bin;
+        ws.confDir = util::isDir("/etc/openresty") ? "/etc/openresty" : "/usr/local/openresty/nginx/conf";
+        ws.logDir = "/var/log/openresty";
+        ws.unit = "openresty";
+        ws.managed = false;
+        ws.systemPackage = true;
+        return finalize(ws, p, ws.logDir + "/nginx.pid");
+      }
+    }
+    return makeBase();
+  }
+
+  // id == "nginx"
+  // 1. Wushang / local /www/server/nginx (must actually be plain Nginx)
+  {
+    DetectedWebServer ws = makeBase();
+    Probe p = probeBin(ws.bin);
+    if (p.executable && p.flavor == "nginx") {
+      return finalize(ws, p, ws.logDir + "/nginx.pid");
+    }
+  }
+  // 2. Distro /usr/sbin/nginx, then /usr/bin/nginx (must actually be plain Nginx)
+  for (const char *bin : {"/usr/sbin/nginx", "/usr/bin/nginx"}) {
+    Probe p = probeBin(bin);
+    if (p.executable && p.flavor == "nginx") {
+      DetectedWebServer ws = makeBase();
+      ws.prefix = "/etc/nginx";
+      ws.bin = bin;
+      ws.confDir = "/etc/nginx";
+      ws.logDir = "/var/log/nginx";
+      ws.unit = "nginx";
+      ws.managed = false;
+      ws.systemPackage = true;
+      return finalize(ws, p, "/run/nginx.pid");
+    }
+  }
+  return makeBase();
 }
 
 std::vector<std::string> parseConfigureArgs(const std::string &vOut) {

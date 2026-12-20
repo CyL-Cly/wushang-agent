@@ -45,8 +45,9 @@ int cmdHealth() {
   in_addr ip4{};
   if (inet_pton(AF_INET6, host.c_str(), &ip6) == 1) host = "[" + host + "]";
   else if (inet_pton(AF_INET, host.c_str(), &ip4) != 1) return 1;
-  const auto port = getSetting("panel_port", "8888");
-  if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) return 1;
+  const int portNum = configuredPanelPort();
+  if (portNum <= 0) return 1;
+  const std::string port = std::to_string(portNum);
   const bool https = getSetting("panel_https", "1") != "0";
   const auto url = (https ? "https://" : "http://") + host + ":" + port + "/" + entry + "/api/auth/status";
   CURL *c = curl_easy_init();
@@ -77,13 +78,10 @@ int cmdHealth() {
 int cmdInfo(const std::string &root) {
   const bool https = getSetting("panel_https", "1") != "0";
   (void)root;
-  int port = 8888;
-  try {
-    port = std::stoi(getSetting("panel_port", "8888"));
-  } catch (...) {
-  }
+  const int port = configuredPanelPort();
   const std::string bind = getSetting("panel_bind", "0.0.0.0");
-  std::cout << "面板地址：" << panelUrl(bind, port, https) << "\n";
+  if (port > 0) std::cout << "面板地址：" << panelUrl(bind, port, https) << "\n";
+  else std::cout << "面板地址：未配置端口\n";
   if (bind.empty() || bind == "0.0.0.0" || bind == "::") {
     const std::string ip = publicIp(false); // already resolved by panelUrl above
     if (ip.empty())
@@ -92,7 +90,8 @@ int cmdInfo(const std::string &root) {
       std::cout << "公网 IP：" << ip << "\n";
   }
   std::cout << "安全入口：" << auth::entry() << "\n";
-  std::cout << "用户名：admin\n";
+  std::string primary = auth::primaryAdminUsername();
+  if (!primary.empty()) std::cout << "用户名：" << primary << "\n";
   std::cout << "数据目录：" << panelRoot() << "\n";
   std::cout << "主密钥：" << crypto::masterKeyPath() << "\n";
   auto users = db().query("SELECT name,role FROM users ORDER BY id");
@@ -105,6 +104,12 @@ int cmdInfo(const std::string &root) {
 
 int cmdResetPassword(const std::string &root) {
   (void)root;
+  std::string target = auth::primaryAdminUsername();
+  if (target.empty()) {
+    std::cerr << "未找到可重置的管理员账号\n";
+    return 1;
+  }
+  std::cout << "正在重置管理员账号：" << target << "\n";
   std::string pw, again;
   if (!readLine("请输入新密码：", pw) || !readLine("请再次输入新密码：", again)) {
     std::cerr << "读取密码失败\n";
@@ -119,12 +124,12 @@ int cmdResetPassword(const std::string &root) {
     std::cerr << reason << "\n";
     return 1;
   }
-  db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE name='admin'",
-              {crypto::hashPassword(pw), std::to_string(util::nowSec())});
+  db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE name=?",
+              {crypto::hashPassword(pw), std::to_string(util::nowSec()), target});
   std::remove((dataDir() + "/initial-password.txt").c_str());
   auth::destroyAllSessions();
-  auditLogSystem("user.password", "admin", "ok", "命令行重置密码");
-  std::cout << "admin 密码已重置，所有会话已失效\n";
+  auditLogSystem("user.password", target, "ok", "命令行重置密码");
+  std::cout << target << " 密码已重置，所有会话已失效\n";
   return 0;
 }
 
@@ -132,14 +137,11 @@ int cmdResetEntry(const std::string &root) {
   (void)root;
   std::string entry = auth::resetEntry();
   auth::destroyAllSessions();
-  int port = 8888;
-  try {
-    port = std::stoi(getSetting("panel_port", "8888"));
-  } catch (...) {
-  }
+  const int port = configuredPanelPort();
   std::cout << "新的安全入口：" << entry << "\n";
-  std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, getSetting("panel_https", "1") != "0")
-            << "\n";
+  if (port > 0)
+    std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, getSetting("panel_https", "1") != "0")
+              << "\n";
   std::cout << "旧地址已失效，所有会话已失效\n";
   return 0;
 }
@@ -147,12 +149,12 @@ int cmdResetEntry(const std::string &root) {
 int cmdResetNetwork(const std::string &root) {
   (void)root;
   setSetting("panel_bind", "0.0.0.0");
-  setSetting("panel_port", "8888");
+  const int port = ensurePanelPort("0.0.0.0");
   setSetting("panel_ipv6", "1");
   for (const char *k : {"panel_domain", "panel_allowed_ips", "panel_trusted_proxies", "panel_ip_whitelist"})
     setSetting(k, "");
   auditLogSystem("panel.network.reset", "panel", "ok", "恢复默认网络访问配置");
-  std::cout << "已恢复默认监听 0.0.0.0:8888，并清除域名、授权 IP 与可信代理限制\n";
+  std::cout << "已恢复默认监听 0.0.0.0:" << port << "，并清除域名、授权 IP 与可信代理限制\n";
   std::cout << "如面板由 systemd 托管，请执行：systemctl restart wushang-agent\n";
   return 0;
 }
@@ -197,13 +199,9 @@ int cmdDoctor(const std::string &root) {
   check(auth::isValidEntry(auth::entry()), "安全入口", auth::entry());
   std::string terr;
   check(ensurePanelTls(terr), "HTTPS 证书", terr);
-  int port = 8888;
-  try {
-    port = std::stoi(getSetting("panel_port", "8888"));
-  } catch (...) {
-  }
-  check(port > 0 && port < 65536, "监听端口", std::to_string(port));
-  if (!util::exec("command -v ss", 5).out.empty()) {
+  const int port = configuredPanelPort();
+  check(port > 0 && port < 65536, "监听端口", port > 0 ? std::to_string(port) : "未配置");
+  if (port > 0 && port < 65536 && !util::exec("command -v ss", 5).out.empty()) {
     auto listeners = util::exec("ss -ltnp 2>/dev/null | grep ':" + std::to_string(port) + " '", 10);
     std::string who = util::trim(listeners.out);
     if (who.empty()) {

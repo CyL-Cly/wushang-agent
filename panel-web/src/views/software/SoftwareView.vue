@@ -24,12 +24,14 @@ import {
 } from 'naive-ui'
 import { RefreshCw, Download, Play, Square, RotateCw, Trash2, Settings2, Plus, Copy, Code2, ExternalLink, Search, ArrowUpRight } from 'lucide-vue-next'
 import {
+  nodeApi,
   settingsApi,
   softwareApi,
   softwareStoreApi,
   webserverApi,
   type AppStoreItem,
   type AppStoreSource,
+  type NodeRemoteVersion,
   type WebServerModuleCatalog,
 } from '../../api/modules'
 import { errorMessage } from '../../api/client'
@@ -90,6 +92,8 @@ const installer = reactive({
   wsLoading: false,
   wsCatalog: null as WebServerModuleCatalog | null,
   wsVersions: [] as string[],
+  nodeLoading: false,
+  nodeRemoteVersions: [] as NodeRemoteVersion[],
   modules: [] as string[],
   addons: [] as string[],
   customModulesText: '',
@@ -100,6 +104,68 @@ const installerAddons = computed(() =>
   (installer.wsCatalog?.addons || []).filter((a) => a.servers.includes(installer.id)),
 )
 const installerVersionOptions = computed(() => installer.wsVersions.map((v) => ({ label: v, value: v })))
+const nodeVersionOptions = computed(() =>
+  installer.nodeRemoteVersions.map((v) => ({
+    label: v.lts ? `v${v.version} (LTS ${v.lts})` : `v${v.version}`,
+    value: v.version,
+  })),
+)
+
+interface NodeVersionEntry {
+  version: string
+  current: boolean
+}
+
+function getNodeVersions(info: Row | undefined | null): NodeVersionEntry[] {
+  const raw = info?.versions
+  if (!Array.isArray(raw)) return []
+  const out: NodeVersionEntry[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const v = item.replace(/^v/i, '').trim()
+      if (v) out.push({ version: v, current: info?.current === v })
+    } else if (item && typeof item === 'object' && typeof item.version === 'string') {
+      const v = item.version.replace(/^v/i, '').trim()
+      if (v) out.push({ version: v, current: !!item.current || (!!info?.current && info.current === v) })
+    }
+  }
+  return out
+}
+
+const effectiveWebServerLabel = computed(() => {
+  const eff = data.value?.webserver
+  if (eff === 'openresty') return 'OpenResty'
+  if (eff === 'nginx') return 'Nginx'
+  return ''
+})
+
+async function loadNodeInstaller() {
+  installer.nodeLoading = true
+  installer.nodeRemoteVersions = []
+  try {
+    const res = await nodeApi.versions()
+    if (installer.id !== 'nodejs') return
+    installer.nodeRemoteVersions = res.remote || []
+    const lts = installer.nodeRemoteVersions.find((v) => !!v.lts)
+    installer.version = lts?.version || installer.nodeRemoteVersions[0]?.version || '22.12.0'
+  } catch (e) {
+    if (installer.id !== 'nodejs') return
+    installer.version = '22.12.0'
+    message.warning('读取 Node.js 版本列表失败，可手动输入版本号：' + errorMessage(e))
+  } finally {
+    if (installer.id === 'nodejs') installer.nodeLoading = false
+  }
+}
+
+async function setDefaultNode(version: string) {
+  try {
+    await nodeApi.setDefault(version)
+    message.success(`已切换默认 Node.js 版本为 v${version}`)
+    await load()
+  } catch (e) {
+    message.error('切换版本失败：' + errorMessage(e))
+  }
+}
 
 const storeLoading = ref(false)
 const storeSyncing = ref(false)
@@ -400,8 +466,11 @@ function openInstall(id: string) {
   installer.customModulesText = ''
   installer.wsCatalog = null
   installer.wsVersions = []
+  installer.nodeRemoteVersions = []
+  installer.nodeLoading = false
   installer.show = true
   if (id === 'openresty' || id === 'nginx') void loadWebInstaller(id)
+  if (id === 'nodejs') void loadNodeInstaller()
 }
 
 async function confirmInstall() {
@@ -440,9 +509,9 @@ async function act(id: string, action: string) {
   }
 }
 
-async function uninstall(id: string) {
+async function uninstall(id: string, version?: string) {
   try {
-    await softwareApi.uninstall({ id })
+    await softwareApi.uninstall(version ? { id, version } : { id })
     message.success('已卸载')
     await load()
   } catch (e) {
@@ -693,11 +762,37 @@ onMounted(refreshAll)
     </n-card>
 
     <n-alert v-show="showRuntimeSection" type="info" :show-icon="true" style="margin-bottom: 12px">
-      当前 Web 服务器：{{ webserver === 'auto' ? '自动选择' : webserver }}
+      当前 Web 服务器：{{
+        webserver === 'auto'
+          ? effectiveWebServerLabel
+            ? `自动选择（当前生效：${effectiveWebServerLabel}）`
+            : '自动选择'
+          : webserver === 'openresty'
+            ? 'OpenResty'
+            : webserver === 'nginx'
+              ? 'Nginx'
+              : webserver
+      }}
       <n-space style="margin-left: 12px" :size="6">
-        <n-button size="tiny" quaternary @click="switchWebServer('auto')">自动</n-button>
-        <n-button size="tiny" quaternary :disabled="!data?.openresty?.installed" @click="switchWebServer('openresty')">OpenResty</n-button>
-        <n-button size="tiny" quaternary :disabled="!data?.nginx?.installed" @click="switchWebServer('nginx')">Nginx</n-button>
+        <n-button size="tiny" :secondary="webserver === 'auto'" :quaternary="webserver !== 'auto'" @click="switchWebServer('auto')">自动</n-button>
+        <n-button
+          size="tiny"
+          :secondary="webserver === 'openresty'"
+          :quaternary="webserver !== 'openresty'"
+          :disabled="!data?.openresty?.installed"
+          @click="switchWebServer('openresty')"
+        >
+          OpenResty
+        </n-button>
+        <n-button
+          size="tiny"
+          :secondary="webserver === 'nginx'"
+          :quaternary="webserver !== 'nginx'"
+          :disabled="!data?.nginx?.installed"
+          @click="switchWebServer('nginx')"
+        >
+          Nginx
+        </n-button>
       </n-space>
     </n-alert>
 
@@ -720,9 +815,12 @@ onMounted(refreshAll)
           </div>
         </template>
         <template #header-extra>
-          <n-tag v-if="data?.[s.id]" size="tiny" :bordered="false" :type="data[s.id].installed ? 'success' : 'default'">
-            {{ data[s.id].installed ? '已安装' : '未安装' }}
-          </n-tag>
+          <n-space v-if="data?.[s.id]" :size="4" align="center">
+            <n-tag v-if="data[s.id].system_package" size="tiny" :bordered="false" type="info">系统安装</n-tag>
+            <n-tag size="tiny" :bordered="false" :type="data[s.id].installed ? 'success' : 'default'">
+              {{ data[s.id].installed ? '已安装' : '未安装' }}
+            </n-tag>
+          </n-space>
         </template>
         <template v-if="data?.[s.id]">
           <div class="svc-line">
@@ -735,9 +833,28 @@ onMounted(refreshAll)
               {{ data[s.id].running ? '运行中' : '未运行' }}
             </n-tag>
           </div>
-          <div v-if="data[s.id].versions?.length" class="svc-line">
+          <div v-if="s.id === 'nodejs' && getNodeVersions(data[s.id]).length" class="svc-line svc-line-versions">
             <span class="ws-muted">已装版本</span>
-            <span class="ws-mono">{{ data[s.id].versions.join('、') }}</span>
+            <div class="node-ver-tags">
+              <template v-for="nv in getNodeVersions(data[s.id])" :key="nv.version">
+                <n-tag
+                  size="small"
+                  :bordered="false"
+                  :type="nv.current ? 'success' : 'default'"
+                  :style="!nv.current && getNodeVersions(data[s.id]).length > 1 ? 'cursor: pointer' : ''"
+                  class="ws-mono node-ver-tag"
+                  @click="!nv.current && getNodeVersions(data[s.id]).length > 1 && setDefaultNode(nv.version)"
+                >
+                  <span>v{{ nv.version }}</span>
+                  <n-popconfirm v-if="getNodeVersions(data[s.id]).length > 1" @positive-click="uninstall('nodejs', nv.version)">
+                    <template #trigger>
+                      <button type="button" class="node-ver-del" title="卸载此版本" @click.stop>×</button>
+                    </template>
+                    卸载 Node.js v{{ nv.version }}？
+                  </n-popconfirm>
+                </n-tag>
+              </template>
+            </div>
           </div>
           <div class="svc-line">
             <span class="ws-muted">首页显示</span>
@@ -750,16 +867,34 @@ onMounted(refreshAll)
                 安装
               </n-button>
             </template>
+            <template v-else-if="s.id === 'nodejs'">
+              <n-button size="small" secondary @click="openInstall('nodejs')">
+                <template #icon><Download :size="14" /></template>
+                安装版本
+              </n-button>
+              <n-popconfirm
+                v-if="getNodeVersions(data[s.id]).length === 1"
+                @positive-click="uninstall('nodejs', getNodeVersions(data[s.id])[0].version)"
+              >
+                <template #trigger>
+                  <n-button size="small" quaternary type="error">
+                    <template #icon><Trash2 :size="13" /></template>
+                    卸载
+                  </n-button>
+                </template>
+                卸载 Node.js v{{ getNodeVersions(data[s.id])[0].version }}？
+              </n-popconfirm>
+            </template>
             <template v-else>
-              <n-button v-if="s.id !== 'nodejs'" size="small" secondary @click="act(s.id, 'start')">
+              <n-button size="small" secondary @click="act(s.id, 'start')">
                 <template #icon><Play :size="13" /></template>
                 启动
               </n-button>
-              <n-button v-if="s.id !== 'nodejs'" size="small" quaternary @click="act(s.id, 'stop')">
+              <n-button size="small" quaternary @click="act(s.id, 'stop')">
                 <template #icon><Square :size="13" /></template>
                 停止
               </n-button>
-              <n-button v-if="s.id !== 'nodejs'" size="small" quaternary @click="act(s.id, 'restart')">
+              <n-button size="small" quaternary @click="act(s.id, 'restart')">
                 <template #icon><RotateCw :size="13" /></template>
                 重启
               </n-button>
@@ -767,7 +902,7 @@ onMounted(refreshAll)
                 <template #icon><ArrowUpRight :size="13" /></template>
                 管理
               </n-button>
-              <n-popconfirm @positive-click="uninstall(s.id)">
+              <n-popconfirm v-if="!data[s.id].system_package" @positive-click="uninstall(s.id)">
                 <template #trigger>
                   <n-button size="small" quaternary type="error">
                     <template #icon><Trash2 :size="13" /></template>
@@ -794,7 +929,16 @@ onMounted(refreshAll)
     >
       <n-form label-placement="top">
         <n-form-item v-if="installer.id === 'nodejs'" label="版本号">
-          <n-input v-model:value="installer.version" placeholder="例如 22.12.0" />
+          <n-select
+            v-if="nodeVersionOptions.length"
+            v-model:value="installer.version"
+            :options="nodeVersionOptions"
+            :loading="installer.nodeLoading"
+            filterable
+            tag
+            placeholder="选择或输入版本号，例如 22.12.0"
+          />
+          <n-input v-else v-model:value="installer.version" :loading="installer.nodeLoading" placeholder="例如 22.12.0" />
         </n-form-item>
         <template v-if="isWebInstaller">
           <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
@@ -1030,10 +1174,50 @@ onMounted(refreshAll)
 }
 .svc-line {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
   font-size: 13px;
   padding: 4px 0;
+}
+.svc-line > .ws-muted {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.svc-line > .ws-mono {
+  text-align: right;
+  word-break: break-word;
+  min-width: 0;
+}
+.svc-line-versions {
+  align-items: flex-start;
+}
+.node-ver-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+.node-ver-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.node-ver-del {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  font-size: 13px;
+  margin-left: 2px;
+}
+.node-ver-del:hover {
+  opacity: 1;
+  color: #ef4444;
 }
 .oneliner-box {
   display: flex;

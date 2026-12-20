@@ -19,27 +19,25 @@ std::string firstLine(const std::string &s) {
 } // namespace
 
 WebServer makeWebServer(const std::string &id) {
+  auto d = webserver::resolveWebServer(id);
   WebServer ws;
-  ws.id = id;
-  if (id == "openresty") {
-    ws.display = "OpenResty";
-    ws.prefix = "/www/server/openresty";
-    ws.bin = ws.prefix + "/nginx/sbin/nginx";
-    ws.confPath = ws.prefix + "/nginx/conf/nginx.conf";
-    ws.logDir = ws.prefix + "/nginx/logs";
-    ws.pidFile = ws.logDir + "/nginx.pid";
-    ws.isOpenResty = true;
-  } else {
-    ws.display = "Nginx";
-    ws.prefix = "/www/server/nginx";
-    ws.bin = ws.prefix + "/sbin/nginx";
-    ws.confPath = ws.prefix + "/conf/nginx.conf";
-    ws.logDir = ws.prefix + "/logs";
-    ws.pidFile = ws.logDir + "/nginx.pid";
-  }
-  ws.sitesDir = ws.prefix + (ws.isOpenResty ? "/nginx" : "") + "/conf/wushang/sites";
-  ws.wafDir = ws.prefix + (ws.isOpenResty ? "/nginx" : "") + "/conf/wushang/waf";
-  ws.installed = access(ws.bin.c_str(), X_OK) == 0;
+  ws.id = d.id;
+  ws.display = d.display;
+  ws.prefix = d.prefix;
+  ws.bin = d.bin;
+  ws.confDir = d.confDir;
+  ws.confPath = d.confPath;
+  ws.sitesDir = d.sitesDir;
+  ws.wafDir = d.wafDir;
+  ws.logDir = d.logDir;
+  ws.pidFile = d.pidFile;
+  ws.unit = d.unit;
+  ws.version = d.version;
+  ws.rawVersion = d.rawVersion;
+  ws.installed = d.installed;
+  ws.isOpenResty = d.isOpenResty;
+  ws.managed = d.managed;
+  ws.systemPackage = d.systemPackage;
   return ws;
 }
 
@@ -86,7 +84,7 @@ WebCaps detectWebCaps(const WebServer &ws) {
 }
 
 std::string htpasswdDir(const WebServer &ws) {
-  return ws.prefix + (ws.isOpenResty ? "/nginx" : "") + "/conf/wushang/htpasswd";
+  return ws.confDir + "/wushang/htpasswd";
 }
 
 std::string htpasswdFile(const WebServer &ws, const std::string &site) {
@@ -94,6 +92,7 @@ std::string htpasswdFile(const WebServer &ws, const std::string &site) {
 }
 
 int64_t webPid(const WebServer &ws) {
+  if (!ws.installed) return 0;
   auto looksLikeWeb = [&](int64_t pid) -> bool {
     std::string dir = "/proc/" + std::to_string(pid);
     if (!util::isDir(dir)) return false;
@@ -130,8 +129,9 @@ int64_t webPid(const WebServer &ws) {
 
 std::string webVersion(const WebServer &ws) {
   if (!ws.installed) return "";
+  if (!ws.rawVersion.empty()) return ws.rawVersion;
   auto r = util::execArgs({ws.bin, "-v"}, 5);
-  std::string out = util::trim(r.out);
+  std::string out = util::trim(firstLine(r.out));
   auto p = out.find(':');
   return p == std::string::npos ? out : util::trim(out.substr(p + 1));
 }
@@ -211,6 +211,60 @@ bool testWebOk(const WebServer &ws, std::string &out) {
   return r.code == 0;
 }
 
+bool controlWebServer(const WebServer &ws, const std::string &action, std::string &output) {
+  output.clear();
+  if (!ws.installed) {
+    output = "尚未安装 " + ws.display;
+    return false;
+  }
+  bool hasUnit = util::isDir("/run/systemd/system") && webserver::isNativeSystemdUnit(ws.unit);
+  util::ExecResult r;
+  if (action == "start") {
+    if (webPid(ws) > 0) {
+      output = "Web 服务器已在运行";
+      return true;
+    }
+    r = hasUnit ? util::execArgs({"systemctl", "start", ws.unit}, 30) : util::execArgs({ws.bin, "-c", ws.confPath}, 20);
+  } else if (action == "stop") {
+    if (webPid(ws) == 0) {
+      output = "Web 服务器未在运行";
+      return true;
+    }
+    r = hasUnit ? util::execArgs({"systemctl", "stop", ws.unit}, 30)
+                : util::execArgs({ws.bin, "-s", "quit", "-c", ws.confPath}, 20);
+    if (!hasUnit && r.code == 0) {
+      for (int i = 0; i < 30 && webPid(ws) > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  } else if (action == "reload") {
+    if (webPid(ws) == 0) {
+      output = "Web 服务器未在运行";
+      return false;
+    }
+    r = hasUnit ? util::execArgs({"systemctl", "reload", ws.unit}, 30)
+                : util::execArgs({ws.bin, "-s", "reload", "-c", ws.confPath}, 20);
+  } else if (action == "restart") {
+    if (hasUnit) {
+      r = util::execArgs({"systemctl", "restart", ws.unit}, 30);
+    } else {
+      std::string testOut;
+      if (!testWebOk(ws, testOut)) {
+        output = "配置测试失败，已取消重启：\n" + testOut;
+        return false;
+      }
+      if (webPid(ws) > 0) {
+        util::execArgs({ws.bin, "-s", "quit", "-c", ws.confPath}, 15);
+        for (int i = 0; i < 30 && webPid(ws) > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      r = util::execArgs({ws.bin, "-c", ws.confPath}, 20);
+    }
+  } else {
+    output = "未知操作：" + action;
+    return false;
+  }
+  output = r.out + (r.code == 0 ? "" : "\n(exit " + std::to_string(r.code) + ")");
+  return r.code == 0;
+}
+
 void reloadWeb(const WebServer &ws, bool allowStart) {
   if (!ws.installed) return;
   std::string out;
@@ -221,11 +275,9 @@ void reloadWeb(const WebServer &ws, bool allowStart) {
     // give workers time to pick up the new config before the API returns
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
   } else if (allowStart) {
-    std::string unit = ws.isOpenResty ? "openresty" : "wushang-nginx";
+    bool hasUnit = util::isDir("/run/systemd/system") && webserver::isNativeSystemdUnit(ws.unit);
     util::ExecResult r;
-    bool hasUnit = util::isDir("/run/systemd/system") &&
-                   util::exists("/etc/systemd/system/" + unit + ".service");
-    if (hasUnit) r = util::execArgs({"systemctl", "start", unit}, 30);
+    if (hasUnit) r = util::execArgs({"systemctl", "start", ws.unit}, 30);
     else r = util::execArgs({ws.bin, "-c", ws.confPath}, 15);
     if (r.code != 0) fail("启动 Web 服务器失败：" + r.out);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));

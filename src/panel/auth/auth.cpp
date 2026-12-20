@@ -166,13 +166,31 @@ std::string generatePassword(size_t len) {
 
 // ------------------------- bootstrap -------------------------
 
-std::string ensureAdmin() {
+std::string generateUsername(size_t len) {
+  if (len < 4) len = 4;
+  static const std::string letters = "abcdefghijkmnpqrstuvwxyz";
+  static const std::string body = "abcdefghijkmnpqrstuvwxyz23456789";
+  return crypto::randomFromAlphabet(1, letters) + crypto::randomFromAlphabet(len - 1, body);
+}
+
+std::string primaryAdminUsername() {
+  auto rows = db().query("SELECT name FROM users WHERE role='admin' ORDER BY disabled ASC, id ASC LIMIT 1");
+  if (rows.empty()) rows = db().query("SELECT name FROM users ORDER BY id ASC LIMIT 1");
+  return rows.empty() ? "" : rows[0].get("name");
+}
+
+std::string ensureAdmin(std::string *createdUsername) {
   auto cnt = db().query("SELECT COUNT(*) AS c FROM users");
-  if (!cnt.empty() && cnt[0].getInt("c") > 0) return "";
+  if (!cnt.empty() && cnt[0].getInt("c") > 0) {
+    if (createdUsername) *createdUsername = primaryAdminUsername();
+    return "";
+  }
+  std::string user = generateUsername(8);
   std::string pw = generatePassword(24);
   db().insert("INSERT INTO users(name,password,role,created,must_change,password_changed) VALUES(?,?,?,?,?,?)",
-              {"admin", crypto::hashPassword(pw), "admin", std::to_string(util::nowSec()), "1", "0"});
-  auditLogSystem("user.create", "admin", "ok", "初始化管理员账号");
+              {user, crypto::hashPassword(pw), "admin", std::to_string(util::nowSec()), "1", "0"});
+  auditLogSystem("user.create", user, "ok", "初始化管理员账号");
+  if (createdUsername) *createdUsername = user;
   return pw;
 }
 
@@ -519,11 +537,12 @@ Response changePasswordHandler(Request &req) {
   std::string reason;
   if (!checkPasswordPolicy(newPw, reason)) fail(reason);
   if (oldPw == newPw) fail("新密码不能与原密码相同");
-  auto rows = db().query("SELECT id,password FROM users WHERE name=?", {req.user});
+  auto rows = db().query("SELECT id,password,must_change FROM users WHERE name=?", {req.user});
   if (rows.empty() || !crypto::verifyPassword(oldPw, rows[0].get("password"))) fail("原密码错误");
   db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE id=?",
               {crypto::hashPassword(newPw), std::to_string(util::nowSec()), rows[0].get("id")});
-  if (req.user == "admin") std::remove((dataDir() + "/initial-password.txt").c_str());
+  if (req.user == primaryAdminUsername() || rows[0].getInt("must_change") == 1)
+    std::remove((dataDir() + "/initial-password.txt").c_str());
   destroyOtherSessions(req.user, req.session_token);
   auditLog("user.password", req.user, "ok", "修改密码并撤销其他会话", &req);
   return Response::ok();
@@ -556,7 +575,7 @@ Response revokeSessionHandler(Request &req) {
 }
 
 Response revokeOthersHandler(Request &req) {
-  if (req.user == "admin") std::remove((dataDir() + "/initial-password.txt").c_str());
+  if (req.user == primaryAdminUsername()) std::remove((dataDir() + "/initial-password.txt").c_str());
   destroyOtherSessions(req.user, req.session_token);
   auditLog("session.revoke-others", req.user, "ok", "", &req);
   return Response::ok();

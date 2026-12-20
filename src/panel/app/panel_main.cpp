@@ -32,7 +32,7 @@ std::vector<std::string> g_argv;
 constexpr const char *kUsage =
     "用法：\n"
     "  wushang-agent                     启动面板（默认）\n"
-    "  wushang-agent --port 8888         指定监听端口\n"
+    "  wushang-agent --port PORT       指定监听端口（首次启动默认随机端口）\n"
     "  wushang-agent --bind 0.0.0.0      指定监听地址\n"
     "  wushang-agent --data-dir DIR      指定数据目录\n"
     "  wushang-agent health              检查面板 HTTP 服务\n"
@@ -294,7 +294,7 @@ int runPanel(int argc, char **argv) {
   if (std::getenv("WUSHANG_SYSTEM_SERVICE") == nullptr) printPanelInfo(info);
   if (!info.initialPassword.empty())
     util::writeFileAtomic(dataDir() + "/initial-password.txt",
-                          "用户名：admin\n初始密码：" + info.initialPassword + "\n登录后请立即修改密码并删除本文件。\n",
+                          "用户名：" + info.username + "\n初始密码：" + info.initialPassword + "\n登录后请立即修改密码并删除本文件。\n",
                           0600);
   if (!ensurePanelTls(err)) {
     std::cerr << "面板证书准备失败：" << err << "\n";
@@ -324,8 +324,7 @@ int runPanel(int argc, char **argv) {
 
   auto startServer = [&]() -> bool {
     std::string bind = opt.bind.empty() ? getSetting("panel_bind", "0.0.0.0") : opt.bind;
-    int port = opt.port ? opt.port : std::atoi(getSetting("panel_port", "8888").c_str());
-    if (port < 1 || port > 65535) port = 8888;
+    int port = (opt.port >= 1 && opt.port <= 65535) ? opt.port : ensurePanelPort(bind);
     bool tls = getSetting("panel_https", "1") != "0";
     std::string cert = panelCertFile(), key = panelKeyFile();
     if (tls && (!util::exists(cert) || !util::exists(key))) {
