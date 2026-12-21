@@ -1,6 +1,7 @@
 #include "issue.hpp"
 #include "api.hpp"
 #include "core/audit.hpp"
+#include "core/crypto.hpp"
 #include "dns/catalog.hpp"
 #include "dns/credentials.hpp"
 #include "store.hpp"
@@ -70,12 +71,13 @@ std::vector<std::string> siteHosts(const std::string &domainsJson) {
 }
 
 void upsertCertRow(const IssueOptions &opt, const std::string &status, const std::string &message) {
+  std::string ca = normalizeCa(opt.ca);
   db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
-              "auto_renew,created,staging) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
+              "auto_renew,created,staging,acme_ca) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
               "account_id=excluded.account_id,status=excluded.status,message=excluded.message,"
-              "cert_path=excluded.cert_path,key_path=excluded.key_path,staging=excluded.staging",
+              "cert_path=excluded.cert_path,key_path=excluded.key_path",
               {opt.domain, opt.accountId, "", status, message, currentCertPath(opt.domain), currentKeyPath(opt.domain),
-               "0", "0", "1", std::to_string(util::nowSec()), opt.staging ? "1" : "0"});
+               "0", "0", "1", std::to_string(util::nowSec()), opt.staging ? "1" : "0", ca});
   db().insert("INSERT INTO acme_orders(domain,account_id,kind,status,staging,attempts,last_error,next_retry,created,"
               "updated) VALUES(?,?,?,?,?,1,?,0,?,?)",
               {opt.domain, opt.accountId, status == "issuing" ? "issue" : "renew", status,
@@ -125,9 +127,9 @@ void finishCertRow(const IssueOptions &opt, const CertInfo &info, const std::str
     if (!san.empty()) san += ", ";
     san += s;
   }
-  db().insert("UPDATE dns_certs SET status='issued',message='',acme_ca=?,issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
+  db().insert("UPDATE dns_certs SET status='issued',message='',acme_ca=?,staging=?,issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
               "algorithm=?,next_renew=?,last_renew=?,last_renew_result='success',last_alert=0 WHERE domain=?",
-              {opt.ca, std::to_string(now), std::to_string(info.notAfter), san, info.issuer, info.fingerprint, info.algorithm,
+              {opt.ca, opt.staging ? "1" : "0", std::to_string(now), std::to_string(info.notAfter), san, info.issuer, info.fingerprint, info.algorithm,
                std::to_string(nextRenew), std::to_string(now), domain});
   // The numeric version column is unique per certificate; the directory name is
   // kept next to it.
@@ -146,11 +148,8 @@ std::string reloadCmd() {
   return "systemctl reload openresty >/dev/null 2>&1; systemctl reload wushang-nginx >/dev/null 2>&1; true";
 }
 
-std::string buildIssueScript(const dns::Provider &p, const Json &cred, const IssueOptions &opt,
-                             const std::string &outDir) {
-  std::string home = acmeHome(opt.staging);
-  std::string version = pinnedAcmeVersion();
-  std::string emailArg = " --email " + util::shellEscapeArg(opt.contactEmail());
+std::string buildAcmeBootstrapScript(const std::string &home, const std::string &version, const std::string &email) {
+  std::string emailArg = email.empty() ? "" : (" --email " + util::shellEscapeArg(email));
   std::string s;
   s += "set -e\n";
   s += "ACME_HOME=" + util::shellEscapeArg(home) + "\n";
@@ -182,10 +181,19 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   s += "\"$ACME_HOME/acme.sh\" --version 2>/dev/null | grep -q \"$PINNED\" || { echo \"acme.sh 版本与固定版本 $PINNED 不一致\"; exit 1; }\n";
   s += "ACME=\"$ACME_HOME/acme.sh\"\n";
   s += "export LE_WORKING_DIR=\"$ACME_HOME\"\n";
+  return s;
+}
+
+std::string buildIssueScript(const dns::Provider &p, const Json &cred, const IssueOptions &opt,
+                             const std::string &outDir) {
+  std::string ca = normalizeCa(opt.ca);
+  std::string home = acmeHome(opt.staging);
+  std::string version = pinnedAcmeVersion();
+  std::string s = buildAcmeBootstrapScript(home, version, opt.contactEmail());
   // acme.sh skips a domain with a cached certificate even if --server changes.
   // Keep account and domain state separate while sharing the pinned binary.
-  if (opt.ca == "zerossl") {
-    s += "export LE_CONFIG_HOME=" + util::shellEscapeArg(acmeConfigHome(false, opt.ca)) + "\n";
+  if (ca == "zerossl" || ca == "google") {
+    s += "export LE_CONFIG_HOME=" + util::shellEscapeArg(acmeConfigHome(false, ca)) + "\n";
     s += "mkdir -p -m 700 \"$LE_CONFIG_HOME\"\n";
   }
   for (auto &[k, v] : dns::envFor(p, cred)) s += "export " + k + "=" + util::shellEscapeArg(v) + "\n";
@@ -199,7 +207,7 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   // --force is only used when the operator explicitly asks for a re-issuance.
   if (opt.force) s += " --force";
   s += " --accountemail " + util::shellEscapeArg(opt.contactEmail());
-  s += " --server " + util::shellEscapeArg(opt.staging ? "letsencrypt_test" : opt.ca);
+  s += " --server " + util::shellEscapeArg(opt.staging ? "letsencrypt_test" : ca);
   s += " --home \"$ACME_HOME\"\n";
   s += "ISSUE_RC=$?\n";
   s += "set -e\n";
@@ -227,12 +235,155 @@ std::string servedFingerprint(const std::string &host, int port) {
 
 } // namespace
 
+std::string normalizeCa(const std::string &ca) {
+  std::string s = lowerStr(util::trim(ca));
+  if (s.empty()) return "letsencrypt";
+  if (s == "gts") return "google";
+  return s;
+}
+
+bool isValidCa(const std::string &ca) {
+  std::string s = normalizeCa(ca);
+  return s == "letsencrypt" || s == "zerossl" || s == "google";
+}
+
+std::string caDisplayName(const std::string &ca) {
+  std::string s = normalizeCa(ca);
+  if (s == "google") return "Google Trust Services";
+  if (s == "zerossl") return "ZeroSSL";
+  return "Let's Encrypt";
+}
+
+std::string defaultAcmeCa() {
+  std::string ca = normalizeCa(getSetting("dns_acme_ca", "letsencrypt"));
+  return isValidCa(ca) ? ca : "letsencrypt";
+}
+
+GoogleEabConfig loadGoogleEab() {
+  GoogleEabConfig cfg;
+  cfg.kid = util::trim(getSetting("dns_acme_google_eab_kid", ""));
+  std::string enc = getSetting("dns_acme_google_eab_hmac_enc", "");
+  if (!enc.empty()) {
+    std::string plain;
+    if (crypto::unseal(enc, plain, "acme:google_eab_hmac")) cfg.hmacKey = util::trim(plain);
+  }
+  return cfg;
+}
+
+bool saveGoogleEab(const std::string &kid, const std::string &hmacKey, std::string &err) {
+  std::string blob;
+  if (!crypto::seal(hmacKey, blob, "acme:google_eab_hmac")) {
+    err = "凭据加密失败：主密钥不可用";
+    return false;
+  }
+  setSetting("dns_acme_google_eab_kid", util::trim(kid));
+  setSetting("dns_acme_google_eab_hmac_enc", blob);
+  return true;
+}
+
+void clearGoogleEab() {
+  setSetting("dns_acme_google_eab_kid", "");
+  setSetting("dns_acme_google_eab_hmac_enc", "");
+}
+
+std::string googleCaDir(bool staging) {
+  return acmeConfigHome(staging, "google") + "/ca/" +
+         (staging ? "dv.acme-v02.test-api.pki.goog" : "dv.acme-v02.api.pki.goog") + "/directory";
+}
+
+bool googleAccountRegistered(bool staging) {
+  std::string dir = googleCaDir(staging);
+  if (!util::exists(dir + "/account.key")) return false;
+  std::string text;
+  if (!util::readFile(dir + "/ca.conf", text, 1u << 20)) return false;
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t end = text.find('\n', pos);
+    std::string line = util::trim(text.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+    if (util::startsWith(line, "ACCOUNT_URL=")) {
+      std::string val = util::trim(line.substr(12));
+      while (val.size() >= 2 && ((val.front() == '\'' && val.back() == '\'') || (val.front() == '"' && val.back() == '"')))
+        val = util::trim(val.substr(1, val.size() - 2));
+      return util::startsWith(val, staging ? "https://dv.acme-v02.test-api.pki.goog/"
+                                           : "https://dv.acme-v02.api.pki.goog/");
+    }
+    if (end == std::string::npos) break;
+    pos = end + 1;
+  }
+  return false;
+}
+
+// Bind a fresh account in a private directory. Never put EAB credentials on
+// the command line or replace the active account before Google accepts it.
+std::string googleRegistrationScript(const GoogleEabConfig &eab, const std::string &email) {
+  std::string s = buildAcmeBootstrapScript(acmeHome(false), pinnedAcmeVersion(), "");
+  s += "umask 077\n";
+  s += "GTS_HOME=" + util::shellEscapeArg(acmeConfigHome(false, "google")) + "\n";
+  s += "GTS_DIR=" + util::shellEscapeArg(googleCaDir(false)) + "\n";
+  s += R"SH(mkdir -p "$GTS_HOME"
+export LE_CONFIG_HOME
+LE_CONFIG_HOME=$(mktemp -d "$GTS_HOME/.register-XXXXXXXX")
+trap 'rm -rf -- "$LE_CONFIG_HOME"' EXIT
+NEW_CA="$LE_CONFIG_HOME/ca/dv.acme-v02.api.pki.goog/directory"
+mkdir -p "$NEW_CA" "$(dirname "$GTS_DIR")"
+)SH";
+  // acme.sh 3.1 reads these fields from ca.conf in _regAccount.
+  s += "printf '%s\\n' " + util::shellEscapeArg("CA_EAB_KEY_ID='" + eab.kid + "'") + " " +
+       util::shellEscapeArg("CA_EAB_HMAC_KEY='" + eab.hmacKey + "'") + " > \"$NEW_CA/ca.conf\"\n";
+  s += "\"$ACME\" --register-account --server google --home \"$ACME_HOME\"";
+  if (!email.empty()) s += " --accountemail " + util::shellEscapeArg(email);
+  s += R"SH(
+test -s "$NEW_CA/account.key"
+grep -Eq "^ACCOUNT_URL=['\"]?https://dv\.acme-v02\.api\.pki\.goog/" "$NEW_CA/ca.conf"
+sed -i '/^CA_EAB_HMAC_KEY=/d' "$NEW_CA/ca.conf"
+if [ -d "$GTS_DIR" ]; then mv "$GTS_DIR" "$LE_CONFIG_HOME/old"; fi
+if ! mv "$NEW_CA" "$GTS_DIR"; then
+  if [ -d "$LE_CONFIG_HOME/old" ]; then mv "$LE_CONFIG_HOME/old" "$GTS_DIR" || trap - EXIT; fi
+  exit 1
+fi
+)SH";
+  return s;
+}
+
+bool registerGoogleAccount(const GoogleEabConfig &provided, const std::string &email, std::string &err) {
+  static std::mutex registration;
+  std::lock_guard<std::mutex> lock(registration);
+  if (!provided.configured() && googleAccountRegistered()) return true;
+  GoogleEabConfig eab = provided.configured() ? provided : loadGoogleEab();
+  if (!eab.configured()) {
+    err = "请先在 CA 设置中配置 Google Trust Services EAB 凭据";
+    return false;
+  }
+  util::mkdirp(dataDir());
+  std::string scriptPath = dataDir() + "/register-gts-" + util::randomHex(12) + ".sh";
+  if (!util::writeFileAtomic(scriptPath, googleRegistrationScript(eab, email), 0700, &err)) return false;
+  auto res = util::exec("bash " + util::shellEscapeArg(scriptPath), 360);
+  ::unlink(scriptPath.c_str());
+  if (res.code != 0 || !googleAccountRegistered()) {
+    err = "Google Trust Services 注册失败，请检查网络、邮箱及 EAB 凭据是否有效（退出码 " +
+          std::to_string(res.code) + "）";
+    return false;
+  }
+  // A bound EAB secret cannot register another account. Retain only its ID.
+  setSetting("dns_acme_google_eab_hmac_enc", "");
+  setSetting("dns_acme_google_eab_kid", eab.kid);
+  return true;
+}
+
+std::string buildIssueScriptForTest(const dns::Provider &p, const Json &cred, const IssueOptions &opt,
+                                    const std::string &outDir) {
+  return buildIssueScript(p, cred, opt, outDir);
+}
+
 std::string acmeHome(bool staging) {
   return std::string(kServerDir) + (staging ? "/wushang/acme-staging" : "/wushang/acme");
 }
 std::string acmeBin(bool staging) { return acmeHome(staging) + "/acme.sh"; }
 std::string acmeConfigHome(bool staging, const std::string &ca) {
-  return acmeHome(staging) + (ca == "zerossl" ? "/zerossl" : "");
+  std::string norm = normalizeCa(ca);
+  if (norm == "zerossl") return acmeHome(staging) + "/zerossl";
+  if (norm == "google") return acmeHome(staging) + "/google";
+  return acmeHome(staging);
 }
 std::string pinnedAcmeVersion() { return getSetting("acme_version", "3.1.0"); }
 bool acmeInstalled(bool staging) { return util::exists(acmeBin(staging)); }
@@ -275,8 +426,10 @@ bool dueForRenewal(const std::string &domain, const CertInfo &info, int64_t now)
 }
 
 std::string issueOptionsError(const IssueOptions &opt) {
-  if (opt.ca != "letsencrypt" && opt.ca != "zerossl") return "不支持的 ACME 证书颁发机构";
-  if (opt.ca == "zerossl" && opt.staging) return "ZeroSSL 仅支持正式签发";
+  std::string ca = normalizeCa(opt.ca);
+  if (!isValidCa(ca)) return "不支持的 ACME 证书颁发机构";
+  if (ca == "zerossl" && opt.staging) return "ZeroSSL 仅支持正式签发";
+  if (ca == "google" && opt.staging) return "Google Trust Services 仅支持正式签发";
   return {};
 }
 
@@ -304,7 +457,7 @@ IssueOptions issueFromPayload(const Json &p) {
   IssueOptions opt;
   opt.domain = p.at("domain").str();
   opt.accountId = p.at("account_id").str();
-  opt.ca = p.at("ca").str("letsencrypt");
+  opt.ca = normalizeCa(p.at("ca").str("letsencrypt"));
   opt.email = p.at("email").str();
   opt.keyType = p.at("key_type").str("ec-256");
   opt.staging = p.at("staging").asBool();
@@ -315,6 +468,7 @@ IssueOptions issueFromPayload(const Json &p) {
 
 int issueDomain(Task &task, const IssueOptions &requested) {
   IssueOptions opt = requested;
+  opt.ca = normalizeCa(opt.ca);
   if (auto error = issueOptionsError(opt); !error.empty()) {
     task.append(error);
     return 1;
@@ -343,9 +497,14 @@ int issueDomain(Task &task, const IssueOptions &requested) {
     return 1;
   }
   std::string outDir = dataDir() + "/acme-out/" + opt.domain + "-" + std::to_string(util::nowSec());
-  util::mkdirp(outDir);
   std::string scriptPath = dataDir() + "/issue-" + opt.domain + ".sh";
   std::string err;
+  if (opt.ca == "google" && !registerGoogleAccount({}, opt.contactEmail(), err)) {
+    task.append(err);
+    failCertRow(opt.domain, err);
+    return 1;
+  }
+  util::mkdirp(outDir);
   bool limited = false;
   auto attempt = [&]() {
     task.append("[面板] ACME 签发服务：" + opt.ca + (opt.staging ? "（测试）" : ""));
@@ -612,6 +771,10 @@ bool deployToPanel(const std::string &domain, std::string &err) {
 
 int planAutoIssue(const std::string &accountId, const std::string &user, std::vector<std::string> *taskIds) {
   int created = 0;
+  std::string fallbackCa = defaultAcmeCa();
+  if (fallbackCa == "google" && !googleAccountRegistered(false) && !loadGoogleEab().configured())
+    fallbackCa = "letsencrypt";
+  std::string defaultEmail = getSetting("dns_acme_email", "");
   auto rows = db().query("SELECT z.domain,c.acme_ca,c.staging FROM dns_zones z LEFT JOIN dns_certs c ON c.domain=z.domain "
                          "WHERE z.account_id=? AND z.lost=0 AND z.authoritative=1 AND z.auto_issue=1 ORDER BY z.domain",
                          {accountId});
@@ -624,7 +787,9 @@ int planAutoIssue(const std::string &accountId, const std::string &user, std::ve
     IssueOptions opt;
     opt.domain = domain;
     opt.accountId = accountId;
-    opt.ca = r.get("acme_ca", "letsencrypt");
+    opt.email = defaultEmail;
+    std::string rowCa = util::trim(r.get("acme_ca"));
+    opt.ca = rowCa.empty() ? fallbackCa : normalizeCa(rowCa);
     opt.staging = r.getInt("staging") == 1;
     TaskOptions topt;
     topt.lockKey = "cert:" + domain; // one issuance per domain at a time
@@ -671,7 +836,8 @@ void cleanupStaleIssueScripts() {
   std::error_code ec;
   for (auto &e : fs::directory_iterator(dataDir(), ec)) {
     std::string name = e.path().filename().string();
-    if (util::startsWith(name, "issue-") && util::endsWith(name, ".sh")) fs::remove(e.path(), ec);
+    if ((util::startsWith(name, "issue-") || util::startsWith(name, "register-gts-")) && util::endsWith(name, ".sh"))
+      fs::remove(e.path(), ec);
   }
 }
 
@@ -707,7 +873,8 @@ void runRenewalPass(int64_t &lastScan) {
         IssueOptions opt;
         opt.domain = domain;
         opt.accountId = accountId;
-        opt.ca = row.get("acme_ca", "letsencrypt");
+        opt.email = getSetting("dns_acme_email", "");
+        opt.ca = normalizeCa(row.get("acme_ca", "letsencrypt"));
         opt.staging = row.getInt("staging") == 1;
         TaskOptions topt;
         topt.lockKey = "cert:" + domain;

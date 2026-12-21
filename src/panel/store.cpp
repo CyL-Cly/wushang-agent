@@ -268,6 +268,7 @@ CREATE TABLE IF NOT EXISTS dns_certs(id INTEGER PRIMARY KEY AUTOINCREMENT, domai
       {"openresty_version", "1.27.1.2"},    {"nginx_version", "1.26.3"},     {"mail_smtp", ""},
       {"mail_port", "465"},                 {"mail_user", ""},               {"mail_pass", ""},
       {"mail_to", ""},                      {"mail_tls", "1"},               {"installed_at", ""},
+      {"dns_acme_ca", "letsencrypt"},
   };
   for (auto &[k, v] : defaults) {
     db().insert("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", {k, v});
@@ -315,11 +316,21 @@ void setSetting(const std::string &key, const std::string &value) {
 }
 
 bool isSensitiveSetting(const std::string &key) {
-  static const std::set<std::string> exact = {"mail_pass", "panel_tls_key", "backup_secret", "webhook_secret",
-                                              "s3_secret_key", "oss_access_key_secret", "cos_secret_key",
-                                              "obs_secret_access_key", "r2_secret_access_key"};
+  static const std::set<std::string> exact = {"mail_pass",
+                                              "panel_tls_key",
+                                              "backup_secret",
+                                              "webhook_secret",
+                                              "s3_secret_key",
+                                              "oss_access_key_secret",
+                                              "cos_secret_key",
+                                              "obs_secret_access_key",
+                                              "r2_secret_access_key",
+                                              "dns_acme_google_eab_kid",
+                                              "dns_acme_google_eab_hmac_enc",
+                                              "dns_acme_google_eab_hmac"};
   if (exact.count(key)) return true;
-  static const char *suffixes[] = {"_pass", "_password", "_secret", "_token", "_private_key", "_api_key"};
+  static const char *suffixes[] = {"_pass", "_password", "_secret", "_token", "_private_key", "_api_key", "_eab_hmac",
+                                   "_hmac"};
   for (auto *s : suffixes)
     if (util::endsWith(key, s)) return true;
   return false;

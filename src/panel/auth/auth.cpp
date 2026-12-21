@@ -358,9 +358,17 @@ void destroyAllSessions() {
 // ------------------------- guards -------------------------
 
 bool readonlyDenied(const std::string &path) {
-  static const char *denied[] = {"/api/files",   "/api/backup", "/api/backups", "/api/terminal",
-                                 "/ws/terminal", "/api/dns/accounts", "/api/certificates/download",
-                                 "/api/keys",    "/api/recovery"};
+  static const char *denied[] = {"/api/files",
+                                 "/api/backup",
+                                 "/api/backups",
+                                 "/api/terminal",
+                                 "/ws/terminal",
+                                 "/api/dns/accounts",
+                                 "/api/dns/ca",
+                                 "/api/certificates/ca",
+                                 "/api/certificates/download",
+                                 "/api/keys",
+                                 "/api/recovery"};
   for (auto *p : denied)
     if (path == p || util::startsWith(path, std::string(p) + "/")) return true;
   return false;

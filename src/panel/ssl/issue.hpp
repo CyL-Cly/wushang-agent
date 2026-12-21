@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+namespace panel::dns {
+struct Provider;
+}
+
 namespace panel::ssl {
 
 struct IssueOptions {
@@ -20,6 +24,27 @@ struct IssueOptions {
 
   std::string contactEmail() const { return email.empty() ? "admin@" + domain : email; }
 };
+
+std::string normalizeCa(const std::string &ca);
+bool isValidCa(const std::string &ca);
+std::string caDisplayName(const std::string &ca);
+std::string defaultAcmeCa();
+
+struct GoogleEabConfig {
+  std::string kid;
+  std::string hmacKey;
+  bool configured() const { return !kid.empty() && !hmacKey.empty(); }
+};
+
+GoogleEabConfig loadGoogleEab();
+bool saveGoogleEab(const std::string &kid, const std::string &hmacKey, std::string &err);
+void clearGoogleEab();
+std::string googleCaDir(bool staging = false);
+bool googleAccountRegistered(bool staging = false);
+bool registerGoogleAccount(const GoogleEabConfig &provided, const std::string &email, std::string &err);
+std::string googleRegistrationScript(const GoogleEabConfig &eab, const std::string &email);
+std::string buildIssueScriptForTest(const dns::Provider &p, const Json &cred, const IssueOptions &opt,
+                                    const std::string &outDir);
 
 std::string issueOptionsError(const IssueOptions &opt);
 bool isAcmeRateLimit(const std::string &line);

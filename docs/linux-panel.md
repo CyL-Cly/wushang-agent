@@ -69,6 +69,10 @@
 
 未指定联系邮箱时，面板会按申请的主域名生成 `admin@域名`，批量申请时逐个生成。请确保相应邮箱能收信。首次向 ZeroSSL 申请时，[acme.sh 会使用邮箱注册账号](https://github.com/acmesh-official/acme.sh/wiki/ZeroSSL.com-CA)，之后复用该账号。
 
+使用 Google Trust Services 时，在目标 Google Cloud 项目启用 Public CA API，执行 `gcloud publicca external-account-keys create`。在「SSL 证书 → CA 设置」填入 `keyId` 和 `b64MacKey`，保存后确认显示「已注册」。[Google 要求在 7 天内使用 EAB 凭据](https://cloud.google.com/certificate-manager/docs/public-ca-tutorial)。如果关闭立即注册，面板会加密保存待用的 HMAC，首次签发时完成注册。
+
+注册成功后，签发和续期使用服务器上 `/www/server/wushang/acme/google` 中的 ACME 账号。迁移服务器时请安全备份这个目录并保留私钥权限。可在单次申请中选择 Google Trust Services，也可设为默认 CA。修改默认值不会替换已有证书的续期机构。Google Trust Services 和 ZeroSSL 目前仅支持正式环境。
+
 编译 Web 服务器时可选择 stream、http_v2、Brotli、VTS、缓存清理、静态资源合并和 RTMP 等模块。OpenResty 已内置 echo、headers-more 和 set-misc，只有 Nginx 提供这些选项。「添加模块」接受服务器上的源码目录绝对路径或可信的 `.tar.gz`、`.tgz`、`.zip` 地址，构建时会追加 `--add-module`。
 
 面板不提供 PHP、MySQL、FTP 或 WordPress 一键部署，邮件功能仅用于 SMTP 通知。

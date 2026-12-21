@@ -218,10 +218,31 @@ export interface Certificate extends Row {
   san: string
   issuer: string
   ca: string
+  acme_ca?: string
   fingerprint: string
   algorithm: string
   version?: string
   deployed_sites: number
+}
+
+export interface CaProviderInfo {
+  id: string
+  name: string
+  supports_staging: boolean
+  needs_eab: boolean
+  ready: boolean
+  registered: boolean
+  eab_configured: boolean
+}
+
+export interface CaSettings {
+  default_ca: string
+  email: string
+  google_registered: boolean
+  google_eab_configured: boolean
+  google_eab_kid: string
+  google_eab_hmac_set: boolean
+  cas: CaProviderInfo[]
 }
 
 export const certApi = {
@@ -242,6 +263,8 @@ export const certApi = {
   remove: (id: number | string) => del<Row>(`/api/dns/certs/${id}`),
   renewal: () => get<Row>('/api/dns/renewal'),
   installRenewal: (body: Row = {}) => post<Row>('/api/dns/renewal', body),
+  caSettings: () => get<CaSettings>('/api/certificates/ca'),
+  saveCaSettings: (body: Row) => post<CaSettings>('/api/certificates/ca', body),
 }
 
 // ------------------------- sites & web server -------------------------

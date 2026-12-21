@@ -62,7 +62,100 @@ const statusOptions = [
 const caOptions = [
   { label: "Let's Encrypt（正式签发限流时改用 ZeroSSL）", value: 'letsencrypt' },
   { label: 'ZeroSSL', value: 'zerossl' },
+  { label: 'Google Trust Services', value: 'google' },
 ]
+
+const defaultCaOptions = [
+  { label: "Let's Encrypt", value: 'letsencrypt' },
+  { label: 'ZeroSSL', value: 'zerossl' },
+  { label: 'Google Trust Services', value: 'google' },
+]
+
+function caLabel(ca?: string) {
+  if (ca === 'google') return 'Google Trust Services'
+  if (ca === 'zerossl') return 'ZeroSSL'
+  return "Let's Encrypt"
+}
+
+const googleReady = computed(() => Boolean(renewal.value?.google_registered || renewal.value?.google_eab_configured))
+const googleStatusText = computed(() => {
+  if (renewal.value?.google_registered) return '已注册'
+  if (renewal.value?.google_eab_configured) return '已配置待注册'
+  return '未配置'
+})
+
+const caModal = reactive({
+  show: false,
+  busy: false,
+  loading: false,
+  defaultCa: 'letsencrypt',
+  email: '',
+  googleRegistered: false,
+  googleEabConfigured: false,
+  googleEabKidMasked: '',
+  eabKid: '',
+  eabHmac: '',
+  registerGoogle: true,
+})
+
+async function openCaSettings() {
+  caModal.defaultCa = renewal.value?.default_ca || 'letsencrypt'
+  caModal.email = renewal.value?.email || ''
+  caModal.googleRegistered = Boolean(renewal.value?.google_registered)
+  caModal.googleEabConfigured = Boolean(renewal.value?.google_eab_configured)
+  caModal.googleEabKidMasked = renewal.value?.google_eab_kid || ''
+  caModal.eabKid = ''
+  caModal.eabHmac = ''
+  caModal.registerGoogle = true
+  caModal.show = true
+  caModal.loading = true
+  try {
+    const s = await certApi.caSettings()
+    caModal.defaultCa = s.default_ca || 'letsencrypt'
+    caModal.email = s.email || ''
+    caModal.googleRegistered = Boolean(s.google_registered)
+    caModal.googleEabConfigured = Boolean(s.google_eab_configured)
+    caModal.googleEabKidMasked = s.google_eab_kid || ''
+  } catch {
+    // 兼容旧版后端或测试桩，保留 renewal 中的状态
+  } finally {
+    caModal.loading = false
+  }
+}
+
+async function saveCaSettings() {
+  const kid = caModal.eabKid.trim()
+  const hmac = caModal.eabHmac.trim()
+  if ((kid && !hmac) || (!kid && hmac)) {
+    message.warning('请同时填写 EAB Key ID 和 EAB HMAC Key')
+    return
+  }
+  caModal.busy = true
+  try {
+    const body: Record<string, any> = {
+      default_ca: caModal.defaultCa,
+      email: caModal.email.trim(),
+      register_google: caModal.registerGoogle,
+    }
+    if (kid && hmac) {
+      body.google_eab_kid = kid
+      body.google_eab_hmac = hmac
+    }
+    const res = await certApi.saveCaSettings(body)
+    caModal.googleRegistered = Boolean(res.google_registered)
+    caModal.googleEabConfigured = Boolean(res.google_eab_configured)
+    caModal.googleEabKidMasked = res.google_eab_kid || ''
+    caModal.eabKid = ''
+    caModal.eabHmac = ''
+    message.success(kid && res.google_registered ? 'Google Trust Services 账号注册成功' : 'CA 设置已保存')
+    caModal.show = false
+    await loadMeta()
+  } catch (e) {
+    message.error('保存 CA 设置失败：' + errorMessage(e))
+  } finally {
+    caModal.busy = false
+  }
+}
 
 const issuer = reactive({
   show: false,
@@ -81,8 +174,8 @@ const issuer = reactive({
 function openIssue() {
   issuer.accountId = accounts.value[0]?.id ?? null
   issuer.domains = []
-  issuer.email = ''
-  issuer.ca = 'letsencrypt'
+  issuer.email = renewal.value?.email || ''
+  issuer.ca = renewal.value?.default_ca || 'letsencrypt'
   issuer.staging = false
   issuer.force = false
   issuer.result = ''
@@ -96,6 +189,10 @@ async function submitIssue() {
   }
   if (!issuer.domains.length) {
     message.warning('请选择或填写至少一个域名')
+    return
+  }
+  if (issuer.ca === 'google' && !googleReady.value) {
+    message.warning('请先在 CA 设置中配置 Google Trust Services')
     return
   }
   issuer.busy = true
@@ -458,7 +555,10 @@ onMounted(async () => {
     <n-card v-if="renewal" :bordered="true" size="small" style="margin-bottom: 12px">
       <div class="renew-bar">
         <span>acme.sh：{{ renewal.acme_installed ? `已安装（固定版本 ${renewal.acme_version}）` : `未安装（首次签发时自动安装 ${renewal.acme_version}）` }}</span>
+        <span>默认 CA：{{ caLabel(renewal.default_ca) }}</span>
+        <span>Google Trust Services：{{ googleStatusText }}</span>
         <span>兜底续期：{{ renewal.timer_installed ? 'systemd timer 已启用' : renewal.cron_installed ? 'cron 已启用' : '未启用（面板内置调度仍会每日检查）' }}</span>
+        <n-button size="tiny" secondary @click="openCaSettings">CA 设置</n-button>
         <n-button v-if="!renewal.timer_installed && !renewal.cron_installed" size="tiny" secondary @click="certApi.installRenewal().then(() => loadMeta())">
           安装兜底定时器
         </n-button>
@@ -507,6 +607,17 @@ onMounted(async () => {
             @update:value="issuer.staging = false"
           />
         </n-form-item>
+        <n-alert
+          v-if="issuer.ca === 'google' && !googleReady"
+          type="warning"
+          :show-icon="true"
+          style="margin-bottom: 12px"
+        >
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+            <span>尚未配置 Google Trust Services EAB 凭据，请先完成配置。</span>
+            <n-button size="tiny" secondary @click="openCaSettings">CA 设置</n-button>
+          </div>
+        </n-alert>
         <n-form-item label="ACME 联系邮箱（可选）">
           <n-input
             v-model:value="issuer.email"
@@ -538,6 +649,54 @@ onMounted(async () => {
         <n-space justify="end">
           <n-button quaternary @click="issuer.show = false">取消</n-button>
           <n-button type="primary" :loading="issuer.busy" @click="submitIssue">开始申请</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- CA 设置 -->
+    <n-modal v-model:show="caModal.show" preset="card" title="CA 设置（ACME）" style="width: min(580px, 94vw)">
+      <n-form label-placement="top">
+        <n-form-item label="默认证书颁发机构（CA）">
+          <n-select v-model:value="caModal.defaultCa" :options="defaultCaOptions" />
+        </n-form-item>
+        <n-form-item label="默认 ACME 联系邮箱（可选）">
+          <n-input v-model:value="caModal.email" placeholder="留空则按域名使用 admin@域名" />
+        </n-form-item>
+        <n-alert type="info" :show-icon="true" style="margin-bottom: 12px">
+          <div>
+            Google Trust Services 状态：
+            <strong>{{ caModal.googleRegistered ? '已注册' : caModal.googleEabConfigured ? '已保存 EAB（待注册）' : '未配置' }}</strong>
+            <span v-if="caModal.googleEabKidMasked" class="ws-mono">（KID：{{ caModal.googleEabKidMasked }}）</span>
+          </div>
+          <div style="font-size: 12px; margin-top: 4px">
+            获取方式：在 Google Cloud 执行
+            <code class="ws-mono">gcloud publicca external-account-keys create</code>
+            获取一次性凭据，7 天内完成注册。注册后使用本机账号私钥签发和续期。
+          </div>
+        </n-alert>
+        <n-alert v-if="caModal.googleRegistered && caModal.eabKid" type="warning">
+          保存新凭据会更换本机的 Google ACME 账号，原账号将不再用于续期。
+        </n-alert>
+        <n-form-item label="Google EAB Key ID">
+          <n-input v-model:value="caModal.eabKid" placeholder="填入 keyId（留空保持现有配置）" autocomplete="off" />
+        </n-form-item>
+        <n-form-item label="Google EAB HMAC Key">
+          <n-input
+            v-model:value="caModal.eabHmac"
+            type="password"
+            show-password-on="click"
+            placeholder="填入 b64MacKey（加密保存，留空保持现有配置）"
+            autocomplete="off"
+          />
+        </n-form-item>
+        <n-form-item v-if="!caModal.googleRegistered" label="保存时立即注册并验证 Google 账号">
+          <n-switch v-model:value="caModal.registerGoogle" />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button quaternary @click="caModal.show = false">取消</n-button>
+          <n-button type="primary" :loading="caModal.busy" :disabled="caModal.loading" @click="saveCaSettings">保存</n-button>
         </n-space>
       </template>
     </n-modal>

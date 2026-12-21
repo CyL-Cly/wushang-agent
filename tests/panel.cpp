@@ -6,6 +6,7 @@
 #include "bootstrap.hpp"
 #include "crypto.hpp"
 #include "dns/automation.hpp"
+#include "dns/catalog.hpp"
 #include "dns/credentials.hpp"
 #include "dns/provider.hpp"
 #include "dns/records.hpp"
@@ -983,6 +984,85 @@ TEST(PanelSsl, VersionedStoreInstallsActivatesAndPrunes) {
   EXPECT_TRUE(util::isDir(ssl::domainDir(domain) + "/" + v1));
   EXPECT_LE(ssl::listVersions(domain).size(), 3u);
   EXPECT_TRUE(ssl::readCertInfo(ssl::currentCertPath(domain)).valid);
+}
+
+TEST(PanelSsl, GoogleTrustServicesCaAndEabConfig) {
+  ensureDb();
+  useTempKey();
+  std::string keyErr;
+  ASSERT_TRUE(crypto::ensureMasterKey(keyErr)) << keyErr;
+
+  EXPECT_EQ(ssl::normalizeCa(""), "letsencrypt");
+  EXPECT_EQ(ssl::normalizeCa("GTS"), "google");
+  EXPECT_EQ(ssl::normalizeCa(" ZeroSSL "), "zerossl");
+  EXPECT_TRUE(ssl::isValidCa("letsencrypt"));
+  EXPECT_TRUE(ssl::isValidCa("zerossl"));
+  EXPECT_TRUE(ssl::isValidCa("google"));
+  EXPECT_FALSE(ssl::isValidCa("invalid-ca"));
+  EXPECT_EQ(ssl::caDisplayName("google"), "Google Trust Services");
+  EXPECT_EQ(ssl::caDisplayName("zerossl"), "ZeroSSL");
+  EXPECT_EQ(ssl::caDisplayName("letsencrypt"), "Let's Encrypt");
+
+  EXPECT_EQ(ssl::acmeConfigHome(false, "zerossl"), ssl::acmeHome(false) + "/zerossl");
+  EXPECT_EQ(ssl::acmeConfigHome(false, "google"), ssl::acmeHome(false) + "/google");
+  EXPECT_EQ(ssl::acmeConfigHome(false, "letsencrypt"), ssl::acmeHome(false));
+
+  ssl::IssueOptions opt;
+  opt.domain = "example.org";
+  opt.accountId = "1";
+  opt.ca = "google";
+  opt.staging = true;
+  EXPECT_FALSE(ssl::issueOptionsError(opt).empty());
+  opt.staging = false;
+  EXPECT_TRUE(ssl::issueOptionsError(opt).empty());
+  opt.ca = "zerossl";
+  opt.staging = true;
+  EXPECT_FALSE(ssl::issueOptionsError(opt).empty());
+  opt.ca = "unknown";
+  opt.staging = false;
+  EXPECT_FALSE(ssl::issueOptionsError(opt).empty());
+
+  EXPECT_TRUE(isSensitiveSetting("dns_acme_google_eab_hmac_enc"));
+  EXPECT_TRUE(isSensitiveSetting("dns_acme_google_eab_hmac"));
+
+  std::string saveErr;
+  ASSERT_TRUE(ssl::saveGoogleEab("test-kid-12345678", "test-hmac-secret-value-123456", saveErr)) << saveErr;
+  auto loaded = ssl::loadGoogleEab();
+  EXPECT_TRUE(loaded.configured());
+  EXPECT_EQ(loaded.kid, "test-kid-12345678");
+  EXPECT_EQ(loaded.hmacKey, "test-hmac-secret-value-123456");
+  EXPECT_EQ(allSettings().at("dns_acme_google_eab_hmac_enc").str(), "");
+
+  const dns::Provider *cf = dns::findProvider("cloudflare");
+  ASSERT_NE(cf, nullptr);
+  Json cred = Json::object();
+  cred["api_token"] = "cf-test-token";
+
+  opt.ca = "letsencrypt";
+  std::string leScript = ssl::buildIssueScriptForTest(*cf, cred, opt, "/tmp/out-le");
+  EXPECT_NE(leScript.find("--server 'letsencrypt'"), std::string::npos);
+  EXPECT_EQ(leScript.find("--eab-kid"), std::string::npos);
+
+  opt.ca = "zerossl";
+  std::string zsScript = ssl::buildIssueScriptForTest(*cf, cred, opt, "/tmp/out-zs");
+  EXPECT_NE(zsScript.find("--server 'zerossl'"), std::string::npos);
+  EXPECT_NE(zsScript.find("/zerossl"), std::string::npos);
+
+  opt.ca = "google";
+  std::string gtsScript = ssl::buildIssueScriptForTest(*cf, cred, opt, "/tmp/out-gts");
+  EXPECT_NE(gtsScript.find("--server 'google'"), std::string::npos);
+  EXPECT_NE(gtsScript.find("/google"), std::string::npos);
+  EXPECT_EQ(gtsScript.find(loaded.hmacKey), std::string::npos);
+  EXPECT_EQ(gtsScript.find("--register-account"), std::string::npos);
+  auto reg = ssl::googleRegistrationScript(loaded, opt.contactEmail());
+  EXPECT_NE(reg.find("--register-account --server google"), std::string::npos);
+  EXPECT_NE(reg.find("--accountemail 'admin@example.org'"), std::string::npos);
+  EXPECT_EQ(reg.find("--eab-hmac-key"), std::string::npos);
+  EXPECT_NE(reg.find("CA_EAB_HMAC_KEY="), std::string::npos);
+  EXPECT_TRUE(allSettings().at("dns_acme_google_eab_kid").str().empty());
+  ssl::clearGoogleEab();
+  EXPECT_FALSE(ssl::loadGoogleEab().configured());
+  EXPECT_TRUE(columnExists("dns_certs", "acme_ca"));
 }
 
 // ------------------------- DNS records -------------------------

@@ -854,7 +854,8 @@ Json certJson(const Db::Row &r) {
   o["status"] = r.get("status");
   o["message"] = r.get("message");
   o["staging"] = r.getInt("staging") == 1;
-  o["acme_ca"] = r.get("provider") == "manual" ? "" : r.get("acme_ca");
+  std::string caId = r.get("provider") == "manual" ? "" : ssl::normalizeCa(r.get("acme_ca"));
+  o["acme_ca"] = caId;
   o["auto_renew"] = r.getInt("auto_renew") == 1;
   o["last_renew"] = r.getInt("last_renew");
   o["last_renew_result"] = r.get("last_renew_result");
@@ -873,14 +874,16 @@ Json certJson(const Db::Row &r) {
       return s;
     }();
     o["issuer"] = info.issuer;
-    o["ca"] = ssl::caName(info.issuer);
+    std::string caNameStr = ssl::caName(info.issuer);
+    o["ca"] = caNameStr.empty() && !caId.empty() ? ssl::caDisplayName(caId) : caNameStr;
     o["fingerprint"] = info.fingerprint;
     o["algorithm"] = info.algorithm;
     o["version"] = ssl::activeVersion(domain);
   } else {
     o["san"] = r.get("san");
     o["issuer"] = r.get("issuer");
-    o["ca"] = ssl::caName(r.get("issuer"));
+    std::string caNameStr = ssl::caName(r.get("issuer"));
+    o["ca"] = caNameStr.empty() && !caId.empty() ? ssl::caDisplayName(caId) : caNameStr;
     o["fingerprint"] = r.get("fingerprint");
     o["algorithm"] = r.get("algorithm");
     if (exp > 0) o["not_after"] = util::formatLocal(exp);
@@ -957,6 +960,65 @@ std::shared_ptr<Task> startCertTask(const std::string &name, const ssl::IssueOpt
   return task;
 }
 
+std::string maskSecretId(const std::string &s) {
+  if (s.empty()) return "";
+  if (s.size() <= 8) return "****";
+  return s.substr(0, 4) + "****" + s.substr(s.size() - 4);
+}
+
+bool validEabToken(const std::string &s) {
+  if (s.size() < 8 || s.size() > 256) return false;
+  for (unsigned char c : s)
+    if (!(std::isalnum(c) || c == '_' || c == '-' || c == '=')) return false;
+  return true;
+}
+
+bool validAcmeEmail(const std::string &email, std::string &err) {
+  auto at = email.find('@');
+  if (at == std::string::npos || at == 0 || email.find('.', at) == std::string::npos || email.size() >= 128 ||
+      email.find_first_of(" \t\r\n") != std::string::npos) {
+    err = "邮箱格式无效";
+    return false;
+  }
+  if (util::contains(util::lower(email), "example.com")) {
+    err = "请填写真实邮箱或留空使用 admin@域名";
+    return false;
+  }
+  return true;
+}
+
+Json caStatusJson() {
+  ssl::GoogleEabConfig eab = ssl::loadGoogleEab();
+  bool gRegistered = ssl::googleAccountRegistered(false);
+  bool gConfigured = eab.configured();
+  Json cas = Json::array();
+  auto pushCa = [&](const char *id, const char *name, bool supportsStaging, bool needsEab, bool ready, bool registered,
+                    bool eabConfigured) {
+    Json o = Json::object();
+    o["id"] = id;
+    o["name"] = name;
+    o["supports_staging"] = supportsStaging;
+    o["needs_eab"] = needsEab;
+    o["ready"] = ready;
+    o["registered"] = registered;
+    o["eab_configured"] = eabConfigured;
+    cas.push(o);
+  };
+  pushCa("letsencrypt", "Let's Encrypt", true, false, true, true, false);
+  pushCa("zerossl", "ZeroSSL", false, false, true, false, false);
+  pushCa("google", "Google Trust Services", false, true, gRegistered || gConfigured, gRegistered, gConfigured);
+
+  Json d = Json::object();
+  d["default_ca"] = ssl::defaultAcmeCa();
+  d["email"] = getSetting("dns_acme_email", "");
+  d["google_registered"] = gRegistered;
+  d["google_eab_configured"] = gConfigured;
+  d["google_eab_kid"] = maskSecretId(eab.kid);
+  d["google_eab_hmac_set"] = !eab.hmacKey.empty();
+  d["cas"] = cas;
+  return d;
+}
+
 Response dnsCertsIssue(Request &req) {
   auto body = req.json();
   std::string accountId = idOf(body, "account_id");
@@ -966,22 +1028,21 @@ Response dnsCertsIssue(Request &req) {
   check(!domains.empty(), "请至少选择一个域名");
   std::string email = util::trim(body.at("email").str());
   if (!email.empty()) {
-    auto at = email.find('@');
-    check(at != std::string::npos && at > 0 && email.find('.', at) != std::string::npos && email.size() < 128 &&
-              email.find_first_of(" \t\r\n") == std::string::npos,
-          "邮箱格式无效");
-    check(!util::contains(util::lower(email), "example.com"),
-          "请填写真实邮箱或留空使用 admin@域名");
+    std::string emailErr;
+    if (!validAcmeEmail(email, emailErr)) fail(emailErr);
   }
   ssl::IssueOptions base;
   base.accountId = accountId;
-  base.email = email;
-  if (body.contains("ca")) base.ca = body.at("ca").str();
+  base.email = email.empty() ? getSetting("dns_acme_email", "") : email;
+  base.ca = body.contains("ca") ? ssl::normalizeCa(body.at("ca").str()) : ssl::defaultAcmeCa();
   base.keyType = body.at("key_type").str("ec-256");
   check(base.keyType == "ec-256" || base.keyType == "rsa2048" || base.keyType == "rsa4096", "不支持的密钥类型");
   base.staging = body.at("staging").asBool();
   auto error = ssl::issueOptionsError(base);
   check(error.empty(), error);
+  if (base.ca == "google")
+    check(ssl::googleAccountRegistered(false) || ssl::loadGoogleEab().configured(),
+          "未配置 Google Trust Services EAB 凭据，请先在 CA 设置中配置");
   // --force is never implied; it only happens when the operator asks for it.
   base.force = body.contains("force") && body.at("force").asBool();
   base.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
@@ -1021,18 +1082,33 @@ Response dnsCertsRenew(Request &req) {
   check(!ids.empty(), "请选择要续期的证书");
   std::string keyType = body.at("key_type").str("ec-256");
   check(keyType == "ec-256" || keyType == "rsa2048" || keyType == "rsa4096", "不支持的密钥类型");
+  bool hasCaOverride = body.contains("ca") && !util::trim(body.at("ca").str()).empty();
+  std::string caOverride = hasCaOverride ? ssl::normalizeCa(body.at("ca").str()) : "";
+  if (hasCaOverride) {
+    check(ssl::isValidCa(caOverride), "不支持的 ACME 证书颁发机构");
+    if (caOverride == "google")
+      check(ssl::googleAccountRegistered(false) || ssl::loadGoogleEab().configured(),
+            "未配置 Google Trust Services EAB 凭据，请先在 CA 设置中配置");
+  }
   Json tasks = Json::array();
   for (auto &id : ids) {
     auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
     if (rows.empty()) fail("证书不存在：" + id, 404);
     if (rows[0].get("provider") == "manual") fail("手动上传的证书无法自动续期：" + rows[0].get("domain"));
+    std::string prevCa = ssl::normalizeCa(rows[0].get("acme_ca", "letsencrypt"));
     ssl::IssueOptions opt;
     opt.domain = rows[0].get("domain");
     opt.accountId = rows[0].get("account_id");
     check(!opt.accountId.empty() && opt.accountId != "0", "证书 " + opt.domain + " 没有关联的 DNS 账号");
-    opt.ca = body.contains("ca") ? body.at("ca").str() : rows[0].get("acme_ca", "letsencrypt");
+    opt.ca = hasCaOverride ? caOverride : prevCa;
+    opt.email = getSetting("dns_acme_email", "");
     opt.keyType = keyType;
     opt.staging = body.contains("staging") ? body.at("staging").asBool() : rows[0].getInt("staging") == 1;
+    auto err = ssl::issueOptionsError(opt);
+    check(err.empty(), err);
+    if (opt.ca == "google")
+      check(ssl::googleAccountRegistered(false) || ssl::loadGoogleEab().configured(),
+            "未配置 Google Trust Services EAB 凭据，请先在 CA 设置中配置");
     opt.force = body.contains("force") && body.at("force").asBool();
     opt.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
     tasks.push(taskToJson(*startCertTask("续期证书 " + opt.domain, opt, req)));
@@ -1357,7 +1433,7 @@ std::string sslTimerContent() {
 
 Response dnsRenewalGet(Request &req) {
   (void)req;
-  Json d = Json::object();
+  Json d = caStatusJson();
   d["acme_installed"] = ssl::acmeInstalled(false);
   d["acme_path"] = ssl::acmeBin(false);
   d["acme_version"] = ssl::pinnedAcmeVersion();
@@ -1367,8 +1443,63 @@ Response dnsRenewalGet(Request &req) {
   d["timer_installed"] = util::exists(kSslTimer);
   auto rows = db().query("SELECT COUNT(*) AS n FROM dns_certs WHERE auto_renew=1");
   d["auto_certs"] = rows.empty() ? 0 : rows[0].getInt("n");
-  d["email"] = getSetting("dns_acme_email", "");
   return Response::ok(d);
+}
+
+Response dnsCaGet(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可查看 CA 配置", 403);
+  return Response::ok(caStatusJson());
+}
+
+Response dnsCaSave(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可修改 CA 配置", 403);
+  auto body = req.json();
+  std::string emailToUse = getSetting("dns_acme_email", "");
+  bool hasEmail = body.contains("email");
+  if (hasEmail) {
+    std::string email = util::trim(body.at("email").str());
+    if (!email.empty()) {
+      std::string emailErr;
+      if (!validAcmeEmail(email, emailErr)) fail(emailErr);
+    }
+    emailToUse = email;
+  }
+  const auto ca = body.contains("default_ca") ? ssl::normalizeCa(body.at("default_ca").str()) : ssl::defaultAcmeCa();
+  check(ssl::isValidCa(ca), "不支持的 ACME 证书颁发机构");
+
+  std::string rawKid = util::trim(body.at("google_eab_kid").str());
+  std::string rawHmac = util::trim(body.at("google_eab_hmac").str());
+  if (rawKid == "******") rawKid.clear();
+  if (rawHmac == "******") rawHmac.clear();
+  bool didRegister = false;
+  if (!rawKid.empty() || !rawHmac.empty()) {
+    check(!rawKid.empty() && !rawHmac.empty(), "请同时填写 EAB Key ID 和 EAB HMAC Key");
+    check(validEabToken(rawKid), "EAB Key ID 格式无效");
+    check(validEabToken(rawHmac), "EAB HMAC Key 格式无效");
+    bool registerNow = body.contains("register_google") ? body.at("register_google").asBool() : true;
+    std::string err;
+    if (registerNow) {
+      auto contact = emailToUse;
+      auto domain = getSetting("panel_domain", "");
+      if (contact.empty() && validDomain(domain)) contact = "admin@" + domain;
+      if (!ssl::registerGoogleAccount({rawKid, rawHmac}, contact, err)) fail(err);
+      didRegister = true;
+    } else {
+      check(!ssl::googleAccountRegistered(), "已有 Google 账号，更换凭据时请立即注册验证");
+      if (!ssl::saveGoogleEab(rawKid, rawHmac, err)) fail(err, 500);
+    }
+  }
+  if (body.contains("default_ca")) {
+    if (ca == "google")
+      check(ssl::googleAccountRegistered() || ssl::loadGoogleEab().configured(),
+            "请先配置并验证 Google Trust Services EAB 凭据");
+    setSetting("dns_acme_ca", ca);
+  }
+  if (hasEmail) setSetting("dns_acme_email", emailToUse);
+  auditLog("ssl.ca.update", "acme", "ok",
+           "默认 CA：" + ssl::caDisplayName(ssl::defaultAcmeCa()) + (didRegister ? "（已注册 Google 账号）" : ""),
+           &req);
+  return Response::ok(caStatusJson());
 }
 
 // The panel scheduler is authoritative; the systemd timer only asks it to run
@@ -1473,8 +1604,12 @@ void registerDnsRoutes() {
   r.add("DELETE", "/api/dns/certs/:id", dnsCertDel);
   r.add("GET", "/api/dns/renewal", dnsRenewalGet);
   r.add("POST", "/api/dns/renewal", dnsRenewalInstall);
+  r.add("GET", "/api/dns/ca", dnsCaGet);
+  r.add("POST", "/api/dns/ca", dnsCaSave);
   // Certificate centre aliases.
   r.add("GET", "/api/certificates", dnsCerts);
+  r.add("GET", "/api/certificates/ca", dnsCaGet);
+  r.add("POST", "/api/certificates/ca", dnsCaSave);
   r.add("POST", "/api/certificates/issue", dnsCertsIssue);
   r.add("POST", "/api/certificates/renew", dnsCertsRenew);
   r.add("POST", "/api/certificates/upload", dnsCertUpload);
