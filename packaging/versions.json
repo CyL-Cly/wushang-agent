@@ -1,5 +1,5 @@
 {
-  "windows-amd64": "2.2.7",
-  "linux-amd64": "2.3.1",
-  "openwrt-25.12-arm64": "2.2.7"
+  "windows-amd64": "2.2.8",
+  "linux-amd64": "2.3.2",
+  "openwrt-25.12-arm64": "2.2.8"
 }
