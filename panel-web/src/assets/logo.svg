@@ -1,29 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" aria-label="Wushang">
   <defs>
-    <linearGradient id="left" x2="0" y2="1">
-      <stop stop-color="#37bfff"/>
-      <stop offset="1" stop-color="#2356f2"/>
+    <linearGradient id="sky" x1=".14" y1="0" x2=".86" y2="1">
+      <stop stop-color="#20caff"/>
+      <stop offset=".56" stop-color="#197dff"/>
+      <stop offset="1" stop-color="#2842eb"/>
     </linearGradient>
-    <linearGradient id="rise" x1="0" y1=".75" x2=".82" y2=".22">
-      <stop stop-color="#132aa0"/>
-      <stop offset=".6" stop-color="#265cf8"/>
-      <stop offset="1" stop-color="#132fb5"/>
+    <linearGradient id="sea" x1="1" y1="0" x2=".12" y2=".82">
+      <stop stop-color="#23b5ff"/>
+      <stop offset=".54" stop-color="#285dff"/>
+      <stop offset="1" stop-color="#192ec7"/>
     </linearGradient>
-    <linearGradient id="fold" x1=".32" y1="0" x2=".72" y2=".9">
-      <stop stop-color="#428aff"/>
-      <stop offset=".56" stop-color="#2055fa"/>
-      <stop offset="1" stop-color="#102ca9"/>
-    </linearGradient>
-    <linearGradient id="right" x1="0" y1="1" x2=".52" y2="0">
-      <stop stop-color="#214cf4"/>
-      <stop offset="1" stop-color="#07c1fa"/>
+    <linearGradient id="mint" x1=".72" y1="0" x2=".26" y2="1">
+      <stop stop-color="#21edbc"/>
+      <stop offset="1" stop-color="#00bdad"/>
     </linearGradient>
   </defs>
-  <g transform="translate(0 3)">
-    <path fill="url(#rise)" d="M18 75 39 28 53 25 60 32 37 79 25 81Z"/>
-    <path fill="url(#left)" d="M2 18H13Q21 18 23 26L37 79Q34 85 27 85Q19 85 16.5 77Z"/>
-    <path fill="url(#fold)" d="M39 28Q42 21 49 21H55Q60 21 62 27L76 72 67 82 56 78Z"/>
-    <path fill="url(#right)" d="M56 78 73 40Q75 36 80 36H94L79 77Q76 85 68 85H66Q59 85 56 78Z"/>
-    <circle cx="88" cy="19" r="10" fill="#08cfa6"/>
-  </g>
+  <path fill="url(#sea)" d="M7 58Q4 46 4 28Q4 19 13 17Q30 13 44 5Q50 2 56 5Q70 13 87 17Q96 19 96 28L95 37C70 20 34 28 7 58Z"/>
+  <path fill="url(#sky)" d="M7 58Q4 46 4 28Q4 19 13 17Q30 13 44 5Q50 2 56 5Q70 13 87 17Q96 19 96 28L95 37C70 20 28 10 7 58Z"/>
+  <path fill="url(#sky)" d="M10 66C38 82 77 65 94 45Q88 79 55 95Q50 97 45 95Q20 83 10 66Z"/>
+  <path fill="url(#sea)" d="M10 66C38 82 86 80 94 45Q88 79 55 95Q50 97 45 95Q20 83 10 66Z"/>
+  <circle cx="50" cy="50" r="14" fill="url(#mint)"/>
 </svg>
