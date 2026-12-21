@@ -785,6 +785,32 @@ std::string sslTestRoot() {
 
 } // namespace
 
+TEST(PanelSsl, ZeroSslContactAndTaskRecovery) {
+  ssl::IssueOptions opt;
+  opt.ca = "zerossl";
+  opt.accountId = "42";
+  opt.domain = "first.example.org";
+  EXPECT_EQ(opt.contactEmail(), "admin@first.example.org");
+  opt.domain = "second.example.org";
+  auto restored = ssl::issueFromPayload(ssl::issuePayload(opt));
+  EXPECT_EQ(restored.email, "admin@second.example.org");
+  EXPECT_EQ(restored.ca, "zerossl");
+  EXPECT_FALSE(restored.force);
+  EXPECT_TRUE(ssl::issueOptionsError(restored).empty());
+  restored.staging = true;
+  EXPECT_FALSE(ssl::issueOptionsError(restored).empty());
+  opt.email = "ops@example.org";
+  EXPECT_EQ(ssl::issuePayload(opt).at("email").str(), opt.email);
+  EXPECT_EQ(ssl::issueFromPayload(Json::object()).ca, "letsencrypt");
+}
+
+TEST(PanelSsl, DetectsAcmeLimitsWithoutMatchingDnsErrors) {
+  EXPECT_TRUE(ssl::isAcmeRateLimit("urn:ietf:params:acme:error:rateLimited"));
+  EXPECT_TRUE(ssl::isAcmeRateLimit("too many certificates (5) already issued for this exact set of identifiers"));
+  EXPECT_FALSE(ssl::isAcmeRateLimit("DNS provider returned HTTP 429"));
+  EXPECT_FALSE(ssl::isAcmeRateLimit("urn:ietf:params:acme:error:unauthorized"));
+}
+
 TEST(PanelSsl, WildcardCoversExactlyOneLabel) {
   ssl::CertInfo info;
   info.valid = true;

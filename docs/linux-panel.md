@@ -65,6 +65,10 @@
 | 计划任务与后台任务 | 管理 `/etc/cron.d/wushang-panel` 中的任务，跟踪编译、签发、同步等任务进度与日志（任务完成后弹出 10 秒通知，可直达任务中心） |
 | 面板管理 | 设置管理员和只读账号、SMTP 通知，在线检查与升级标准安装的面板，执行备份与恢复（恢复后面板自动重启） |
 
+在「SSL 证书 → 申请证书」中可直接选择 ZeroSSL。使用 Let's Encrypt 正式签发时，如果 ACME 返回限流错误，面板会在同一次任务中改用 ZeroSSL 尝试一次，成功后沿用 ZeroSSL 续期。测试环境和普通 DNS 验证错误不会触发切换。已有有效证书时，若要立即更换颁发机构，需开启「强制重新签发」。
+
+未指定联系邮箱时，面板会按申请的主域名生成 `admin@域名`，批量申请时逐个生成。请确保相应邮箱能收信。首次向 ZeroSSL 申请时，[acme.sh 会使用邮箱注册账号](https://github.com/acmesh-official/acme.sh/wiki/ZeroSSL.com-CA)，之后复用该账号。
+
 编译 Web 服务器时可选择 stream、http_v2、Brotli、VTS、缓存清理、静态资源合并和 RTMP 等模块。OpenResty 已内置 echo、headers-more 和 set-misc，只有 Nginx 提供这些选项。「添加模块」接受服务器上的源码目录绝对路径或可信的 `.tar.gz`、`.tgz`、`.zip` 地址，构建时会追加 `--add-module`。
 
 面板不提供 PHP、MySQL、FTP 或 WordPress 一键部署，邮件功能仅用于 SMTP 通知。
