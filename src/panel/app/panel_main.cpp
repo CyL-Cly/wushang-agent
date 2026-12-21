@@ -10,17 +10,24 @@
 #include "setup.hpp"
 #include "store.hpp"
 #include "web_assets.hpp"
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <poll.h>
+#include <string_view>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <zlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -28,6 +35,15 @@ namespace panel {
 namespace {
 
 std::vector<std::string> g_argv;
+std::atomic<int> g_mainWakeFd{-1};
+
+void wakeMainFd() noexcept {
+  int fd = g_mainWakeFd.load(std::memory_order_relaxed);
+  if (fd >= 0) {
+    uint64_t one = 1;
+    (void)!::write(fd, &one, sizeof one);
+  }
+}
 
 constexpr const char *kUsage =
     "用法：\n"
@@ -57,39 +73,42 @@ Response genericNotFound() {
   return r;
 }
 
-bool gzipCompress(const std::string &in, std::string &out) {
+// Rare fallback: only called when an asset was pre-compressed at build time AND
+// the client does not send Accept-Encoding: gzip. Result is never cached on heap.
+bool gzipDecompress(const unsigned char *in, size_t inLen, size_t expectedOut, std::string &out) {
   z_stream zs{};
-  if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
-  zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
-  zs.avail_in = uInt(in.size());
-  out.resize(in.size() / 2 + 256);
+  if (inflateInit2(&zs, 15 + 16) != Z_OK) return false;
+  zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(in));
+  zs.avail_in = uInt(inLen);
+  out.resize(expectedOut > 0 ? expectedOut : inLen * 3 + 256);
   int rc = Z_OK;
   while (rc == Z_OK) {
-    if (zs.total_out >= out.size()) out.resize(out.size() * 2);
+    if (zs.total_out >= out.size()) out.resize(out.size() * 2 + 256);
     zs.next_out = reinterpret_cast<Bytef *>(&out[zs.total_out]);
     zs.avail_out = uInt(out.size() - zs.total_out);
-    rc = deflate(&zs, Z_FINISH);
+    rc = inflate(&zs, Z_NO_FLUSH);
   }
   size_t total = size_t(zs.total_out);
-  deflateEnd(&zs);
-  if (rc != Z_STREAM_END) return false;
+  inflateEnd(&zs);
+  if (rc != Z_STREAM_END) {
+    out.clear();
+    return false;
+  }
   out.resize(total);
   return true;
 }
 
-std::mutex g_gzMu;
-std::unordered_map<const unsigned char *, std::string> g_gzCache;
-
-// Returns the gzip-compressed body of an embedded text asset (cached after the
-// first request), or nullptr when compression is not worthwhile.
-const std::string *gzippedAsset(const panel::web::WebAsset &asset, const std::string &raw) {
-  std::lock_guard<std::mutex> lock(g_gzMu);
-  auto it = g_gzCache.find(asset.data);
-  if (it != g_gzCache.end()) return &it->second;
-  std::string packed;
-  if (!gzipCompress(raw, packed) || packed.size() >= raw.size()) return nullptr;
-  auto ins = g_gzCache.emplace(asset.data, std::move(packed));
-  return &ins.first->second;
+const panel::web::WebAsset *findAsset(const std::string &path) {
+  static std::once_flag once;
+  static std::unordered_map<std::string_view, const panel::web::WebAsset *> index;
+  std::call_once(once, [] {
+    index.reserve(size_t(panel::web::kAssetCount) * 2);
+    for (int i = 0; i < panel::web::kAssetCount; ++i) {
+      index.emplace(std::string_view(panel::web::kAssets[i].path), &panel::web::kAssets[i]);
+    }
+  });
+  auto it = index.find(std::string_view(path));
+  return it == index.end() ? nullptr : it->second;
 }
 
 constexpr const char *kStaticCsp =
@@ -101,13 +120,7 @@ Response serveStatic(const Request &req) {
   std::string path = req.path == "/" ? "/index.html" : req.path;
   if (path.find("..") != std::string::npos || path.find('\\') != std::string::npos || path.find('%') != std::string::npos)
     return genericNotFound();
-  const panel::web::WebAsset *asset = nullptr;
-  for (int i = 0; i < panel::web::kAssetCount; i++) {
-    if (path == panel::web::kAssets[i].path) {
-      asset = &panel::web::kAssets[i];
-      break;
-    }
-  }
+  const panel::web::WebAsset *asset = findAsset(path);
   if (!asset) {
     if (path == "/favicon.ico") {
       Response r;
@@ -121,7 +134,6 @@ Response serveStatic(const Request &req) {
   Response r;
   r.status = 200;
   r.content_type = asset->content_type;
-  r.body.assign(reinterpret_cast<const char *>(asset->data), size_t(asset->size));
   // Vite 产物文件名带内容哈希：/assets/* 可长期强缓存，入口页每次协商以便升级后立即生效。
   r.headers["Cache-Control"] = util::startsWith(path, "/assets/") ? "public, max-age=31536000, immutable" : "no-cache";
   r.headers["X-Content-Type-Options"] = "nosniff";
@@ -129,19 +141,53 @@ Response serveStatic(const Request &req) {
   r.headers["Referrer-Policy"] = "no-referrer";
   r.headers["Content-Security-Policy"] = kStaticCsp;
   r.headers["Vary"] = "Accept-Encoding";
-  std::string ae = util::lower(req.header("accept-encoding"));
-  if (asset->compressible && asset->size > 512 && ae.find("gzip") != std::string::npos) {
-    if (const std::string *gz = gzippedAsset(*asset, r.body)) {
-      r.body = *gz;
+  if (asset->precompressed) {
+    std::string ae = util::lower(req.header("accept-encoding"));
+    if (ae.find("gzip") != std::string::npos) {
+      r.static_data = reinterpret_cast<const char *>(asset->data);
+      r.static_size = size_t(asset->size);
       r.headers["Content-Encoding"] = "gzip";
+    } else if (!gzipDecompress(asset->data, size_t(asset->size), size_t(asset->raw_size), r.body)) {
+      return Response::error("静态资源解压失败", 500);
     }
+  } else {
+    r.static_data = reinterpret_cast<const char *>(asset->data);
+    r.static_size = size_t(asset->size);
   }
   return r;
 }
 
+bool checkUploadStream(Request &req, Response &rejectResp, std::string &tmpDir) {
+  if (req.method != "POST") return false;
+  std::string stripped;
+  if (!auth::matchEntry(req.path, stripped) || stripped != "/api/files/upload") return false;
+  if (maintenanceMode().load()) {
+    rejectResp = Response::error("面板正在恢复备份，请稍后重试", 503);
+    return false;
+  }
+  Response netResp;
+  if (!auth::networkGuard(req, netResp)) {
+    rejectResp = std::move(netResp);
+    return false;
+  }
+  if (util::lower(req.header("x-wushang")) != "1") {
+    rejectResp = Response::error("缺少防跨站请求头", 403);
+    return false;
+  }
+  auto s = auth::sessionFromRequest(req);
+  if (!s.ok) {
+    rejectResp = Response::error("未登录或会话已过期", 401);
+    return false;
+  }
+  if (s.role != "admin") {
+    rejectResp = Response::error("只读账号无权访问该资源", 403);
+    return false;
+  }
+  tmpDir = dataDir() + "/upload-tmp";
+  return true;
+}
+
 Response dispatchHttp(Request &req) {
-  // Checked before anything reads a setting: while a backup is being restored
-  // the database connection is closed and must not be touched.
   if (maintenanceMode().load()) return Response::error("面板正在恢复备份，请稍后重试", 503);
   Response netResp;
   if (!auth::networkGuard(req, netResp)) return netResp;
@@ -214,8 +260,6 @@ void handleWs(Conn &conn, const Request &req) {
   rejectWs(conn, 404, "Not Found");
 }
 
-// Monitoring agent compatibility: keep the legacy uplink alive when this host was
-// already paired with a monitoring server.
 void startLegacyMonitorAgent() {
   std::string cfg = "/etc/wushang/config.toml";
   std::error_code ec;
@@ -224,7 +268,7 @@ void startLegacyMonitorAgent() {
     auto servers = agent::setup::configure(cfg);
     if (servers.empty()) return;
     for (const auto &s : servers)
-      if (s.credential.size() != 64) return; // not paired yet
+      if (s.credential.size() != 64) return;
     std::thread([servers]() { agent::run(servers); }).detach();
   } catch (const std::exception &e) {
     std::cerr << "监控 Agent 未启动：" << e.what() << "\n";
@@ -251,9 +295,28 @@ Options parseOptions(int argc, char **argv) {
   return o;
 }
 
+void cleanupStaleUploads() {
+  std::error_code ec;
+  std::string dir = dataDir() + "/upload-tmp";
+  if (!fs::is_directory(dir, ec)) return;
+  for (auto &e : fs::directory_iterator(dir, ec)) {
+    fs::remove(e.path(), ec);
+  }
+}
+
 } // namespace
 
+void notifyStopFromSignal() noexcept {
+  wakeMainFd();
+}
+
 int runPanel(int argc, char **argv) {
+#ifdef __GLIBC__
+  mallopt(M_ARENA_MAX, 2);
+  mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+  mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
+
   Options opt = parseOptions(argc, argv);
   if (opt.help) {
     std::cout << kUsage;
@@ -290,6 +353,7 @@ int runPanel(int argc, char **argv) {
     std::cerr << "面板启动失败：" << err << "\n";
     return 1;
   }
+  cleanupStaleUploads();
   PanelInfo info = preparePanel(opt.bind, opt.port);
   if (std::getenv("WUSHANG_SYSTEM_SERVICE") == nullptr) printPanelInfo(info);
   if (!info.initialPassword.empty())
@@ -300,6 +364,10 @@ int runPanel(int argc, char **argv) {
     std::cerr << "面板证书准备失败：" << err << "\n";
     return 1;
   }
+
+  int wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  g_mainWakeFd.store(wakeFd, std::memory_order_relaxed);
+  setMainWakeFn([] { wakeMainFd(); });
 
   // Website directories and generated assets must be readable by the web worker.
   umask(0022);
@@ -321,6 +389,7 @@ int runPanel(int argc, char **argv) {
   HttpServer server;
   server.setHandler(dispatchHttp);
   server.setWsHandler(handleWs);
+  server.setStreamCheck(checkUploadStream);
 
   auto startServer = [&]() -> bool {
     std::string bind = opt.bind.empty() ? getSetting("panel_bind", "0.0.0.0") : opt.bind;
@@ -333,7 +402,6 @@ int runPanel(int argc, char **argv) {
     }
     std::string serr;
     if (!server.start(bind, port, tls ? cert : "", tls ? key : "", serr)) {
-      // Retry on the dual-stack wildcard when IPv6 was requested but unavailable.
       if (bind == "::") {
         if (server.start("0.0.0.0", port, tls ? cert : "", tls ? key : "", serr)) {
           std::cerr << "IPv6 不可用，已回退到 0.0.0.0\n";
@@ -349,20 +417,38 @@ int runPanel(int argc, char **argv) {
       std::cout << "面板已启动\n" << std::flush;
     return true;
   };
-  if (!startServer()) return 1;
+  if (!startServer()) {
+    stopMonitorThread();
+    setMainWakeFn({});
+    if (wakeFd >= 0) {
+      g_mainWakeFd.store(-1, std::memory_order_relaxed);
+      ::close(wakeFd);
+    }
+    return 1;
+  }
 
-  // Only now, with the panel actually listening: re-queue resumable work, mark
-  // everything else that was in flight as interrupted, release certificates
-  // whose issuance was cut short and start the background schedulers. A
-  // process that fails to bind must not spawn work it will abandon.
   recoverTasks();
   resetInterruptedCerts();
   startDnsSchedulers();
 
-  while (!agent::stopping) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  while (!agent::stopping.load()) {
+    if (wakeFd >= 0) {
+      struct pollfd p{wakeFd, POLLIN, 0};
+      ::poll(&p, 1, -1);
+      uint64_t val = 0;
+      while (::read(wakeFd, &val, sizeof val) > 0) {}
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
     if (restartRequested().exchange(false)) {
+      stopDnsSchedulers();
+      stopMonitorThread();
       server.stop();
+      setMainWakeFn({});
+      if (wakeFd >= 0) {
+        g_mainWakeFd.store(-1, std::memory_order_relaxed);
+        ::close(wakeFd);
+      }
       std::vector<char *> args;
       for (auto &s : g_argv) args.push_back(const_cast<char *>(s.c_str()));
       args.push_back(nullptr);
@@ -374,14 +460,21 @@ int runPanel(int argc, char **argv) {
       server.stop();
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
       if (!startServer()) {
-        for (int i = 0; i < 10 && !agent::stopping; ++i) {
+        for (int i = 0; i < 10 && !agent::stopping.load(); ++i) {
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
           if (startServer()) break;
         }
       }
     }
   }
+  stopDnsSchedulers();
+  stopMonitorThread();
   server.stop();
+  setMainWakeFn({});
+  if (wakeFd >= 0) {
+    g_mainWakeFd.store(-1, std::memory_order_relaxed);
+    ::close(wakeFd);
+  }
   return 0;
 }
 

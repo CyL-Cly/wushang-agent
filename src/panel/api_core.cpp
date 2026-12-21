@@ -4,6 +4,7 @@
 #include "bootstrap.hpp"
 #include "crypto.hpp"
 #include "monitor.hpp"
+#include "ssl/cert.hpp"
 #include "update.hpp"
 #include <algorithm>
 #include <atomic>
@@ -84,6 +85,7 @@ Response deleteUser(Request &req) {
   }
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   db().insert("DELETE FROM users WHERE id=?", {std::to_string(id)});
+  auth::invalidateSessionCache();
   auditLog("user.delete", rows[0].get("name"), "ok", "", &req);
   return Response::ok();
 }
@@ -98,6 +100,7 @@ Response updateUser(Request &req) {
     if (rows[0].get("name") == req.user && disabled) fail("不能禁用当前登录的账号");
     db().insert("UPDATE users SET disabled=? WHERE id=?", {disabled ? "1" : "0", id});
     if (disabled) db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
+    auth::invalidateSessionCache();
     auditLog("user.update", rows[0].get("name"), "ok", disabled ? "禁用账号" : "启用账号", &req);
   }
   if (body.contains("role")) {
@@ -107,6 +110,7 @@ Response updateUser(Request &req) {
       if (!admins.empty() && admins[0].getInt("c") <= 1) fail("至少保留一个管理员账号");
     }
     db().insert("UPDATE users SET role=? WHERE id=?", {role, id});
+    auth::invalidateSessionCache();
     auditLog("user.update", rows[0].get("name"), "ok", "role=" + role, &req);
   }
   return Response::ok();
@@ -122,6 +126,7 @@ Response resetUserPassword(Request &req) {
   db().insert("UPDATE users SET password=?,must_change=0,password_changed=? WHERE id=?",
               {hashPassword(pw), std::to_string(util::nowSec()), req.param("id")});
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
+  auth::invalidateSessionCache();
   auditLog("user.password", rows[0].get("name"), "ok", "管理员重置密码", &req);
   return Response::ok();
 }
@@ -191,7 +196,7 @@ Response settingsSet(Request &req) {
       setSetting("panel_cert_file", "");
       setSetting("panel_key_file", "");
     }
-    rebindRequested() = true;
+    requestRebind();
   }
   Json data = Json::object();
   data["rebind"] = rebind;
@@ -216,37 +221,52 @@ Response historyHandler(Request &req) {
     minutes = std::stoi(req.queryParam("minutes", "60"));
   } catch (...) {
   }
-  return Response::ok(historyJson(minutes));
+  int maxPoints = 360;
+  if (req.queryParam("raw") == "1") {
+    maxPoints = 0;
+  } else {
+    const std::string mp = req.queryParam("max_points");
+    if (!mp.empty()) {
+      try {
+        maxPoints = std::clamp(std::stoi(mp), 60, 2000);
+      } catch (...) {
+      }
+    }
+  }
+  return Response::ok(historyJson(minutes, maxPoints));
+}
+
+Response monitorPresenceHandler(Request &req) {
+  if (req.header("x-wushang") != "1") fail("缺少安全请求头", 403);
+  auto sess = auth::sessionFromRequest(req);
+  if (!sess.ok) fail("未登录或会话已过期", 401);
+  // Deliberately do NOT call auth::touchSession(): visibility beacons must not
+  // keep an otherwise idle session alive forever.
+  auto body = req.json();
+  std::string tabId = util::trim(body.at("tab_id").str());
+  if (tabId.empty() || tabId.size() > 64) fail("tab_id 无效");
+  for (unsigned char c : tabId) {
+    if (!(std::isalnum(c) || c == '-' || c == '_' || c == '.')) fail("tab_id 无效");
+  }
+  bool visible = body.at("visible").asBool(false);
+  updatePanelPresence(tabId, visible);
+  Json data = Json::object();
+  data["ok"] = true;
+  return Response::ok(data);
 }
 
 Response processesHandler(Request &req) {
-  Json all = processListJson();
-  std::string q = util::lower(req.queryParam("q"));
+  std::string q = req.queryParam("q");
   std::string sortKey = req.queryParam("sort", "cpu");
   size_t limit = 100;
   try {
     limit = std::clamp<size_t>(std::stoull(req.queryParam("limit", "100")), 1, 500);
   } catch (...) {
   }
-  Json arr = Json::array();
-  for (auto &p : all.arr()) {
-    if (!q.empty()) {
-      std::string hay = util::lower(p.at("name").str() + " " + p.at("cmd").str() + " " + p.at("user").str() + " " +
-                                    std::to_string(p.at("pid").asInt()));
-      if (hay.find(q) == std::string::npos) continue;
-    }
-    arr.push(p);
-  }
-  auto &items = arr.arr();
-  std::sort(items.begin(), items.end(), [&](const Json &a, const Json &b) {
-    if (sortKey == "pid") return a.at("pid").asInt() < b.at("pid").asInt();
-    if (sortKey == "mem") return a.at("mem").asDouble() > b.at("mem").asDouble();
-    if (sortKey == "name") return a.at("name").str() < b.at("name").str();
-    return a.at("cpu").asDouble() > b.at("cpu").asDouble();
-  });
-  if (items.size() > limit) items.resize(limit);
+  size_t total = 0;
+  Json arr = processListQueryJson(q, sortKey, limit, &total);
   Json data = Json::object();
-  data["total"] = all.size();
+  data["total"] = int64_t(total);
   data["items"] = arr;
   return Response::ok(data);
 }
@@ -363,13 +383,13 @@ Response backupRestore(Request &req) {
     if (!db().open(dataDir() + "/panel.db", reopenErr)) {
       // Nothing usable is left: restart into a clean process instead of serving
       // requests against a closed connection.
-      restartRequested() = true;
+      requestRestart();
       fail("恢复失败：" + ec.message() + "；数据库重开失败：" + reopenErr);
     }
     maintenanceMode() = false;
     fail("恢复失败：" + ec.message());
   }
-  restartRequested() = true;
+  requestRestart();
   Json j = Json::object();
   j["restart"] = true;
   return Response::ok(j);
@@ -501,20 +521,19 @@ Response domainsList(Request &req) {
       o["ssl"] = r.getInt("ssl") == 1;
       if (o["ssl"].asBool()) {
         std::string cert = certsDir() + "/" + r.get("name") + "/fullchain.pem";
-        auto cr = util::execArgs({"openssl", "x509", "-in", cert, "-noout", "-enddate", "-subject"}, 10);
-        if (cr.code == 0) {
-          for (auto &line : util::splitLines(cr.out)) {
-            if (util::startsWith(line, "notAfter=")) {
-              o["not_after"] = line.substr(9);
-              std::string epoch = util::trim(util::exec("date -d " + util::shellQuote(line.substr(9)) + " +%s", 5).out);
-              try {
-                if (!epoch.empty()) o["days_left"] = (std::stoll(epoch) - util::nowSec()) / 86400;
-              } catch (...) {
-              }
-            } else if (util::startsWith(line, "subject=")) {
-              o["subject"] = line.substr(8);
+        auto ci = ssl::readCertInfo(cert);
+        if (ci.valid) {
+          if (ci.notAfter > 0) {
+            struct tm tmv {};
+            time_t t = static_cast<time_t>(ci.notAfter);
+            gmtime_r(&t, &tmv);
+            char buf[64];
+            if (strftime(buf, sizeof(buf), "%b %e %H:%M:%S %Y GMT", &tmv) > 0) {
+              o["not_after"] = std::string(buf);
             }
+            o["days_left"] = (ci.notAfter - util::nowSec()) / 86400;
           }
+          if (!ci.subject.empty()) o["subject"] = ci.subject;
         }
       }
       arr.push(o);
@@ -790,13 +809,6 @@ Response panelUpdateApply(Request &req) {
   auto binSpace = fs::space("/usr/local/bin", ec);
   if (ec || binSpace.available < needBytes) fail("程序目录 /usr/local/bin 可用磁盘空间不足");
 
-  std::string binData;
-  try {
-    binData = agent::update::download(release, 180);
-  } catch (const std::exception &e) {
-    fail(std::string("下载更新包失败：") + e.what(), 502);
-  }
-
   // Clean up any stale staged binaries left over from interrupted attempts.
   ec.clear();
   for (auto &entry : fs::directory_iterator(dataDir(), ec)) {
@@ -809,9 +821,15 @@ Response panelUpdateApply(Request &req) {
   }
 
   const std::string staged = dataDir() + "/wushang-agent.upgrade-" + util::randomHex(4);
-  std::string werr;
-  if (!util::writeFileAtomic(staged, binData, 0755, &werr)) {
-    fail("写入更新文件失败：" + werr);
+  try {
+    agent::update::downloadToFile(release, staged, 180);
+  } catch (const std::exception &e) {
+    ::unlink(staged.c_str());
+    fail(std::string("下载更新包失败：") + e.what(), 502);
+  }
+  if (::chmod(staged.c_str(), 0755) != 0) {
+    ::unlink(staged.c_str());
+    fail("设置更新文件权限失败");
   }
 
   auto verRes = util::execArgs({staged, "version"}, 10);
@@ -873,6 +891,7 @@ void registerCoreRoutes() {
   r.add("POST", "/api/settings", settingsSet);
   r.add("GET", "/api/overview", overviewHandler);
   r.add("GET", "/api/monitor/history", historyHandler);
+  r.add("POST", "/api/monitor/presence", monitorPresenceHandler, false);
   r.add("GET", "/api/monitor/processes", processesHandler);
   r.add("POST", "/api/monitor/kill", killHandler);
   r.add("GET", "/api/monitor/network", networkHandler);

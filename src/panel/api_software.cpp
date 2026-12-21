@@ -9,12 +9,14 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
@@ -33,6 +35,55 @@ bool pathExecutable(const std::string &path) { return access(path.c_str(), X_OK)
 bool systemdActive(const std::string &unit) {
   auto r = util::execArgs({"systemctl", "is-active", unit}, 5);
   return util::trim(r.out) == "active";
+}
+
+struct SoftwareCache {
+  std::mutex mu;
+  Json data;
+  int64_t atMs = 0;
+};
+
+SoftwareCache &softwareCache() {
+  static SoftwareCache c;
+  return c;
+}
+
+std::unordered_map<std::string, bool> systemdActiveBatch(const std::vector<std::string> &units) {
+  std::unordered_map<std::string, bool> out;
+  if (units.empty()) return out;
+  std::vector<std::string> args = {"systemctl", "is-active"};
+  for (const auto &u : units) args.push_back(u);
+  auto r = util::execArgs(args, 5);
+  auto lines = util::splitLines(r.out);
+  for (size_t i = 0; i < units.size() && i < lines.size(); ++i) {
+    out[units[i]] = (util::trim(lines[i]) == "active");
+  }
+  return out;
+}
+
+struct DpkgPkgInfo {
+  bool installed = false;
+  std::string version;
+};
+
+std::unordered_map<std::string, DpkgPkgInfo> dpkgQueryBatch(const std::vector<std::string> &pkgs) {
+  std::unordered_map<std::string, DpkgPkgInfo> out;
+  if (pkgs.empty()) return out;
+  std::vector<std::string> args = {"dpkg-query", "-W", "-f=${Package}\t${db:Status-Abbrev}\t${Version}\n"};
+  for (const auto &p : pkgs) args.push_back(p);
+  auto r = util::execArgs(args, 10);
+  // dpkg-query exits non-zero when any requested package is not installed, but still emits rows for the rest.
+  for (const auto &line : util::splitLines(r.out)) {
+    auto parts = util::split(line, '\t', true);
+    if (parts.size() < 2) continue;
+    const std::string status = parts[1];
+    const bool inst = status.size() >= 2 && status[0] == 'i' && status[1] == 'i';
+    DpkgPkgInfo info;
+    info.installed = inst;
+    if (inst && parts.size() >= 3) info.version = util::trim(parts[2]);
+    out[util::trim(parts[0])] = std::move(info);
+  }
+  return out;
 }
 
 std::string detectActiveNodeVersion(std::string *binPathOut = nullptr) {
@@ -187,6 +238,14 @@ bool managedService(const std::string &unit) {
 
 Response softwareList(Request &req) {
   (void)req;
+  const int64_t nowMs = util::nowMs();
+  {
+    auto &c = softwareCache();
+    std::lock_guard lk(c.mu);
+    if (!c.data.isNull() && nowMs - c.atMs >= 0 && nowMs - c.atMs < 8000) {
+      return Response::ok(c.data);
+    }
+  }
   Json out = Json::object();
   out["openresty"] = webServerStatusJson("openresty");
   out["nginx"] = webServerStatusJson("nginx");
@@ -221,6 +280,8 @@ Response softwareList(Request &req) {
   nodeInfo["system_package"] = managedNodes.empty() && !activeNodeVer.empty();
   out["nodejs"] = nodeInfo;
 
+  auto svcActive = systemdActiveBatch({"redis-server", "redis", "docker"});
+
   Json redis = Json::object();
   std::string redisBin;
   for (const char *c : {"/usr/bin/redis-server", "/usr/local/bin/redis-server", "/usr/sbin/redis-server",
@@ -231,7 +292,7 @@ Response softwareList(Request &req) {
     }
   }
   redis["installed"] = !redisBin.empty();
-  redis["running"] = systemdActive("redis-server") || systemdActive("redis");
+  redis["running"] = svcActive["redis-server"] || svcActive["redis"];
   redis["version"] = !redisBin.empty()
                          ? webserver::parseRedisVersion(util::execArgs({redisBin, "--version"}, 5).out)
                          : "";
@@ -246,23 +307,36 @@ Response softwareList(Request &req) {
     }
   }
   docker["installed"] = !dockerBin.empty();
-  docker["running"] = systemdActive("docker");
+  docker["running"] = svcActive["docker"];
   docker["version"] = !dockerBin.empty()
                           ? webserver::parseDockerVersion(util::execArgs({dockerBin, "--version"}, 5).out)
                           : "";
   out["docker"] = docker;
 
+  std::vector<std::string> toolPkgs;
+  toolPkgs.reserve(sizeof(toolList) / sizeof(toolList[0]));
+  for (auto &t : toolList) toolPkgs.emplace_back(t.pkg);
+  auto pkgInfos = dpkgQueryBatch(toolPkgs);
+
   Json tools = Json::array();
   for (auto &t : toolList) {
+    auto it = pkgInfos.find(t.pkg);
+    const bool inst = it != pkgInfos.end() && it->second.installed;
     Json j = Json::object();
     j["id"] = t.pkg;
     j["name"] = t.name;
     j["description"] = t.desc;
-    j["installed"] = dpkgInstalled(t.pkg);
-    j["version"] = j["installed"].asBool() ? dpkgVersion(t.pkg) : "";
+    j["installed"] = inst;
+    j["version"] = inst ? it->second.version : "";
     tools.push(j);
   }
   out["tools"] = tools;
+  {
+    auto &c = softwareCache();
+    std::lock_guard lk(c.mu);
+    c.data = out;
+    c.atMs = util::nowMs();
+  }
   return Response::ok(out);
 }
 
@@ -328,6 +402,7 @@ Response softwareInstall(Request &req) {
     fail("未知的软件：" + id);
   }
   check(task != nullptr, "该软件已有安装任务正在执行，请等待其完成");
+  invalidateSoftwareCache();
   return Response::ok(taskToJson(*task));
 }
 
@@ -341,6 +416,7 @@ Response softwareAction(Request &req) {
     check(ws.installed, "尚未安装 " + ws.display);
     std::string out;
     bool ok = sites::controlWebServer(ws, action, out);
+    invalidateSoftwareCache();
     Json j = Json::object();
     j["output"] = out;
     j["ok"] = ok;
@@ -361,6 +437,7 @@ Response softwareAction(Request &req) {
     }
   }
   auto r = util::execArgs({"systemctl", action, unit}, 30);
+  invalidateSoftwareCache();
   Json j = Json::object();
   j["output"] = r.out;
   j["ok"] = r.code == 0;
@@ -442,6 +519,7 @@ Response softwareUninstall(Request &req) {
   } else {
     fail("未知软件");
   }
+  invalidateSoftwareCache();
   Json j = Json::object();
   j["removed"] = true;
   return Response::ok(j);
@@ -456,6 +534,7 @@ Response softwareSetWebServer(Request &req) {
   }
   setSetting("webserver", id);
   if (id != "auto") applyWebServerSwitch(id);
+  invalidateSoftwareCache();
   Json j = Json::object();
   j["webserver"] = id;
   return Response::ok(j);
@@ -595,6 +674,7 @@ Response nodeSetDefault(Request &req) {
     fail(err, err.find("未安装") != std::string::npos ? 404 : 400);
   }
   auto r = util::execArgs({"node", "-v"}, 5);
+  invalidateSoftwareCache();
   Json j = Json::object();
   j["version"] = util::trim(r.out);
   return Response::ok(j);
@@ -1495,6 +1575,13 @@ bool parseAppStoreCatalog(const std::string &body, Json &appsOut, std::string &s
   }
   err.clear();
   return true;
+}
+
+void invalidateSoftwareCache() {
+  auto &c = softwareCache();
+  std::lock_guard lk(c.mu);
+  c.data = Json();
+  c.atMs = 0;
 }
 
 void registerSoftwareRoutes() {

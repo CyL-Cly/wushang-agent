@@ -79,6 +79,7 @@ void setKindConcurrencyLimit(const std::string &kind, int limit);
 // Call once after the database is open: re-queues resumable work and marks the
 // rest as interrupted.
 void recoverTasks();
+void pruneFinishedTasks(int64_t now = 0);
 
 std::shared_ptr<Task> findTask(const std::string &id);
 std::vector<Json> listTasks();

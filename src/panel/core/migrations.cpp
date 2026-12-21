@@ -334,6 +334,13 @@ CREATE TABLE IF NOT EXISTS app_store_installed(
   installed_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0);
 )SQL"},
+
+    {14, "perf-indexes",
+     R"SQL(
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires);
+CREATE INDEX IF NOT EXISTS idx_dns_certs_status ON dns_certs(status);
+)SQL"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }

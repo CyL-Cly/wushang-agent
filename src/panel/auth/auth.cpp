@@ -2,12 +2,15 @@
 #include "api.hpp"
 #include "audit.hpp"
 #include "crypto.hpp"
+#include "monitor.hpp"
 #include "store.hpp"
 #include "util.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 
 namespace panel::auth {
 
@@ -15,6 +18,27 @@ namespace {
 
 constexpr const char *kCookie = "ws_panel";
 constexpr const char *kEntrySetting = "panel_entry";
+constexpr size_t kMaxCachedSessions = 256;
+constexpr int64_t kTouchDbIntervalSec = 60;
+
+struct CachedSession {
+  std::string user;
+  std::string role;
+  int64_t expires = 0;
+  int64_t lastSeen = 0;
+  int64_t lastDbTouch = 0;
+};
+
+std::mutex g_sessCacheMu;
+std::unordered_map<std::string, CachedSession> g_sessCache;
+std::once_flag g_sessHookOnce;
+
+void ensureSessionHooks() {
+  std::call_once(g_sessHookOnce, [] {
+    setDbResetHook([] { invalidateSessionCache(); });
+    setAuthTableChangedHook([] { invalidateSessionCache(); });
+  });
+}
 
 std::string cookieValue(const Request &req, const std::string &name) {
   for (auto &part : util::split(req.header("cookie"), ';')) {
@@ -52,7 +76,7 @@ std::string clearedCookie() {
 }
 
 bool readonlyAllowedPost(const std::string &path) {
-  return path == "/api/auth/password" || path == "/api/auth/logout";
+  return path == "/api/auth/password" || path == "/api/auth/logout" || path == "/api/monitor/presence";
 }
 
 } // namespace
@@ -211,19 +235,62 @@ std::string createSession(const std::string &user, const Request &req) {
   return token;
 }
 
+void invalidateSessionCache() {
+  std::lock_guard lk(g_sessCacheMu);
+  g_sessCache.clear();
+}
+
+void pruneExpiredSessions(int64_t now) {
+  if (now == 0) now = util::nowSec();
+  try {
+    db().insert("DELETE FROM auth_sessions WHERE expires < ?", {std::to_string(now)});
+  } catch (...) {
+  }
+  std::lock_guard lk(g_sessCacheMu);
+  for (auto it = g_sessCache.begin(); it != g_sessCache.end();) {
+    if (it->second.expires < now) it = g_sessCache.erase(it);
+    else ++it;
+  }
+}
+
 Session sessionFromRequest(const Request &req) {
+  ensureSessionHooks();
   Session s;
   std::string token = cookieValue(req, kCookie);
   if (token.empty()) token = bearerToken(req);
   if (token.empty()) return s;
   std::string hash = tokenHash(token);
+  int64_t now = util::nowSec();
+  int64_t idleLimit = sessionIdle();
+  bool staleCached = false;
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    auto it = g_sessCache.find(hash);
+    if (it != g_sessCache.end()) {
+      if (it->second.expires < now || now - it->second.lastSeen > idleLimit) {
+        g_sessCache.erase(it);
+        staleCached = true;
+      } else {
+        s.ok = true;
+        s.user = it->second.user;
+        s.role = it->second.role;
+        s.token = token;
+        s.expires = it->second.expires;
+        return s;
+      }
+    }
+  }
+  if (staleCached) {
+    db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
+    return s;
+  }
   auto rows = db().query("SELECT s.user, s.expires, s.last_seen, u.role, u.disabled FROM auth_sessions s "
                          "JOIN users u ON u.name=s.user WHERE s.token_hash=?",
                          {hash});
   if (rows.empty()) return s;
-  int64_t now = util::nowSec();
-  if (rows[0].getInt("disabled") == 1 || rows[0].getInt("expires") < now ||
-      now - rows[0].getInt("last_seen") > sessionIdle()) {
+  int64_t expires = rows[0].getInt("expires");
+  int64_t lastSeen = rows[0].getInt("last_seen");
+  if (rows[0].getInt("disabled") == 1 || expires < now || now - lastSeen > idleLimit) {
     db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
     return s;
   }
@@ -231,25 +298,62 @@ Session sessionFromRequest(const Request &req) {
   s.user = rows[0].get("user");
   s.role = rows[0].get("role", "admin");
   s.token = token;
-  s.expires = rows[0].getInt("expires");
+  s.expires = expires;
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    if (g_sessCache.size() >= kMaxCachedSessions) g_sessCache.erase(g_sessCache.begin());
+    g_sessCache[hash] = CachedSession{s.user, s.role, s.expires, lastSeen, lastSeen};
+  }
   return s;
 }
 
 void touchSession(const std::string &token) {
   std::string hash = tokenHash(token);
-  db().insert("UPDATE auth_sessions SET last_seen=? WHERE token_hash=? AND last_seen < ?",
-              {std::to_string(util::nowSec()), hash, std::to_string(util::nowSec() - 30)});
+  int64_t now = util::nowSec();
+  bool needDb = true;
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    auto it = g_sessCache.find(hash);
+    if (it != g_sessCache.end()) {
+      it->second.lastSeen = now;
+      if (now - it->second.lastDbTouch < kTouchDbIntervalSec) {
+        needDb = false;
+      } else {
+        it->second.lastDbTouch = now;
+      }
+    }
+  }
+  if (needDb) {
+    db().insert("UPDATE auth_sessions SET last_seen=? WHERE token_hash=? AND last_seen < ?",
+                {std::to_string(now), hash, std::to_string(now - kTouchDbIntervalSec)});
+  }
 }
 
 void destroySession(const std::string &token) {
-  db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {tokenHash(token)});
+  std::string hash = tokenHash(token);
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    g_sessCache.erase(hash);
+  }
+  db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
 }
 
 void destroyOtherSessions(const std::string &user, const std::string &keepToken) {
-  db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, tokenHash(keepToken)});
+  std::string keepHash = tokenHash(keepToken);
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    for (auto it = g_sessCache.begin(); it != g_sessCache.end();) {
+      if (it->second.user == user && it->first != keepHash) it = g_sessCache.erase(it);
+      else ++it;
+    }
+  }
+  db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, keepHash});
 }
 
-void destroyAllSessions() { db().exec("DELETE FROM auth_sessions"); }
+void destroyAllSessions() {
+  invalidateSessionCache();
+  db().exec("DELETE FROM auth_sessions");
+}
 
 // ------------------------- guards -------------------------
 
@@ -439,6 +543,10 @@ bool guard(Request &req, Response &resp) {
   req.role = s.role;
   req.session_token = s.token;
   touchSession(s.token);
+  if (req.header("x-panel-visible") == "1") {
+    std::string tabId = req.header("x-panel-tab");
+    if (!tabId.empty()) touchPanelTab(tabId);
+  }
   return true;
 }
 

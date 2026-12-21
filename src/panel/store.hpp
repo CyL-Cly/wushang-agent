@@ -49,6 +49,8 @@ public:
   void close();
   void exec(const std::string &sql);
   std::vector<Row> query(const std::string &sql, const std::vector<std::string> &params = {});
+  void queryEach(const std::string &sql, const std::vector<std::string> &params,
+                 const std::function<void(sqlite3_stmt *)> &onRow);
   int64_t insert(const std::string &sql, const std::vector<std::string> &params = {});
   int changes();
   int64_t lastInsertId();
@@ -86,6 +88,9 @@ private:
 
 Db &db();
 void initSchema();
+void invalidateSettingsCache();
+void setDbResetHook(std::function<void()> hook);
+void setAuthTableChangedHook(std::function<void()> hook);
 std::string getSetting(const std::string &key, const std::string &def = "");
 void setSetting(const std::string &key, const std::string &value);
 bool isSensitiveSetting(const std::string &key);

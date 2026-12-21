@@ -45,8 +45,18 @@ int main(int argc, char **argv) {
   umask(0077);
   signal(SIGPIPE, SIG_IGN);
 #endif
-  std::signal(SIGINT, [](int) { stopping = true; });
-  std::signal(SIGTERM, [](int) { stopping = true; });
+  std::signal(SIGINT, [](int) {
+    stopping = true;
+#if defined(WUSHANG_PANEL)
+    ::panel::notifyStopFromSignal();
+#endif
+  });
+  std::signal(SIGTERM, [](int) {
+    stopping = true;
+#if defined(WUSHANG_PANEL)
+    ::panel::notifyStopFromSignal();
+#endif
+  });
   curl_global_init(CURL_GLOBAL_DEFAULT);
   try {
     string mode = argc > 1 ? argv[1] : "";

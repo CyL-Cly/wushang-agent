@@ -130,6 +130,8 @@ template <class F> ProbeHandle detachProbe(const std::shared_ptr<ProbeBudget> &b
   return task;
 }
 bool allowAddress(const void *, int);
+size_t activeDashboardSubscriptions();
+void setDashboardSubscriptionHook(std::function<void()> fn);
 using Send = std::function<void(const Frame &)>;
 class Collector {
   std::map<string, Rows> cache;
@@ -139,10 +141,18 @@ class Collector {
   std::deque<string> seen;
   std::chrono::seconds interval{3};
   int gpus = -1;
+  bool subscribedActive = false;
   Clock::time_point base{}, info{};
   void publish(const string &, Rows, const Send &, string error = {});
+  void setSubscribedActive(bool next);
 
 public:
+  Collector() = default;
+  ~Collector();
+  Collector(const Collector &) = delete;
+  Collector &operator=(const Collector &) = delete;
+  Collector(Collector &&other) noexcept;
+  Collector &operator=(Collector &&other) noexcept;
   void subscribe(const Subscription &);
   void tick(const Send &);
   Clock::time_point idleDeadline() const { return wanted.empty() ? base : Clock::time_point{}; }

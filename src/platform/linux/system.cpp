@@ -1,7 +1,12 @@
 #include "agent.hpp"
 #include <arpa/inet.h>
+#include <cerrno>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
 #include <memory>
@@ -14,19 +19,63 @@
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <unordered_map>
 namespace agent {
 using namespace std;
 namespace {
+ssize_t readSmallBuf(const char *path, char *buf, size_t cap) {
+  if (cap < 2) return -1;
+  int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t total = 0;
+  while (total + 1 < cap) {
+    ssize_t n = ::read(fd, buf + total, cap - 1 - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return -1;
+    }
+    if (n == 0) break;
+    total += size_t(n);
+  }
+  ::close(fd);
+  buf[total] = '\0';
+  return ssize_t(total);
+}
 string line(const string &path) {
-  ifstream f(path);
-  string s;
-  getline(f, s);
-  return s;
+  char buf[512];
+  ssize_t n = readSmallBuf(path.c_str(), buf, sizeof buf);
+  if (n <= 0) return {};
+  char *nl = static_cast<char *>(memchr(buf, '\n', size_t(n)));
+  return nl ? string(buf, size_t(nl - buf)) : string(buf, size_t(n));
 }
 string linkTarget(const string &path) {
   char b[4096];
   auto n = readlink(path.c_str(), b, sizeof b);
   return n > 0 && size_t(n) < sizeof b ? string(b, n) : string{};
+}
+const char *rfindChar(const char *s, size_t n, char ch) {
+  while (n > 0) {
+    --n;
+    if (s[n] == ch) return s + n;
+  }
+  return nullptr;
+}
+bool numericCstr(const char *s) {
+  if (!s || !*s) return false;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p)
+    if (*p < '0' || *p > '9') return false;
+  return true;
+}
+int countEntriesFast(const char *path) {
+  DIR *dir = opendir(path);
+  if (!dir) return -1;
+  int count = 0;
+  while (auto *d = readdir(dir)) {
+    if (d->d_name[0] != '.') ++count;
+  }
+  closedir(dir);
+  return count;
 }
 // Skip disappearing processes and inaccessible descriptors rather than aborting a sample.
 template <typename F> bool each(const string &path, F visit) {
@@ -37,6 +86,74 @@ template <typename F> bool each(const string &path, F visit) {
   while (auto *d = readdir(dir.get()))
     if (d->d_name[0] != '.')
       visit(string(d->d_name));
+  return true;
+}
+struct ProcId {
+  uint64_t pid = 0;
+  uint64_t born = 0;
+  bool operator==(const ProcId &o) const { return pid == o.pid && born == o.born; }
+};
+struct ProcIdHash {
+  size_t operator()(const ProcId &k) const noexcept {
+    return std::hash<uint64_t>{}(k.pid) ^ (std::hash<uint64_t>{}(k.born) * 0x9e3779b97f4a7c15ULL + 0x9e3779b9ULL);
+  }
+};
+struct ProcStaticCache {
+  string exe;
+  string user;
+  uid_t uid = uid_t(-1);
+};
+string lookupUserCached(uid_t uid) {
+  static thread_local unordered_map<uid_t, string> cache;
+  static thread_local time_t passwdMtime = 0;
+  static thread_local Clock::time_point lastCheck{};
+  auto now = Clock::now();
+  if (now - lastCheck > 300s || cache.empty()) {
+    lastCheck = now;
+    struct stat pst{};
+    if (::stat("/etc/passwd", &pst) == 0 && pst.st_mtime != passwdMtime) {
+      passwdMtime = pst.st_mtime;
+      cache.clear();
+    } else if (cache.size() > 1024) {
+      cache.clear();
+    }
+  }
+  auto it = cache.find(uid);
+  if (it != cache.end()) return it->second;
+  passwd record{}, *pw = nullptr;
+  char buf[4096];
+  string name;
+  if (getpwuid_r(uid, &record, buf, sizeof buf, &pw) == 0 && pw && pw->pw_name)
+    name = pw->pw_name;
+  else
+    name = to_string(uid);
+  if (cache.size() < 1024) cache.emplace(uid, name);
+  return name;
+}
+bool readProcIo(const char *pidStr, uint64_t &readBytes, bool &hasRead, uint64_t &writeBytes, bool &hasWrite) {
+  hasRead = hasWrite = false;
+  readBytes = writeBytes = 0;
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%s/io", pidStr);
+  char buf[1024];
+  ssize_t n = readSmallBuf(path, buf, sizeof buf);
+  if (n <= 0) return false;
+  const char *p = buf;
+  const char *end = buf + n;
+  while (p < end) {
+    const char *nl = static_cast<const char *>(memchr(p, '\n', size_t(end - p)));
+    const char *lineEnd = nl ? nl : end;
+    size_t len = size_t(lineEnd - p);
+    if (len > 11 && memcmp(p, "read_bytes:", 11) == 0) {
+      readBytes = strtoull(p + 11, nullptr, 10);
+      hasRead = true;
+    } else if (len > 12 && memcmp(p, "write_bytes:", 12) == 0) {
+      writeBytes = strtoull(p + 12, nullptr, 10);
+      hasWrite = true;
+    }
+    if (hasRead && hasWrite) break;
+    p = nl ? nl + 1 : end;
+  }
   return true;
 }
 bool numeric(const string &s) { return !s.empty() && s.find_first_not_of("0123456789") == string::npos; }
@@ -360,32 +477,73 @@ void sensors(Sample &a) {
 }
 struct Process {
   string name, key, path, status;
-  uint64_t born = 0, ppid = 0, threads = 0, time = 0, rss = 0;
+  uint64_t pidNum = 0, born = 0, ppid = 0, threads = 0, time = 0, rss = 0;
   uid_t uid = uid_t(-1);
 };
-Process inspect(const string &pid) {
+Process inspectFast(const char *pidStr, uint64_t pidNum, bool needExe, const ProcStaticCache *cached = nullptr) {
   Process p;
-  auto path = "/proc/" + pid;
-  auto statline = line(path + "/stat");
-  auto i = statline.find('('), j = statline.rfind(')');
-  if (i == string::npos || j == string::npos || j <= i)
-    return {};
-  auto v = split(statline.substr(j + 1));
-  if (v.size() < 22)
-    return {};
-  p.name = statline.substr(i + 1, j - i - 1);
-  p.born = num(v[19]);
-  p.key = pid + ":" + v[19];
-  p.status = v[0];
-  p.time = num(v[11]) + num(v[12]);
-  p.ppid = num(v[1]);
-  p.threads = num(v[17]);
-  p.rss = num(v[21]) * sysconf(_SC_PAGESIZE);
-  p.path = linkTarget(path + "/exe");
-  struct stat st{};
-  if (!stat(path.c_str(), &st))
-    p.uid = st.st_uid;
+  char pathBuf[64];
+  snprintf(pathBuf, sizeof pathBuf, "/proc/%s/stat", pidStr);
+  char statBuf[1024];
+  ssize_t n = readSmallBuf(pathBuf, statBuf, sizeof statBuf);
+  if (n <= 0) return {};
+  const char *lp = static_cast<const char *>(memchr(statBuf, '(', size_t(n)));
+  const char *rp = lp ? rfindChar(statBuf, size_t(n), ')') : nullptr;
+  if (!lp || !rp || rp <= lp) return {};
+  p.name.assign(lp + 1, size_t(rp - lp - 1));
+  const char *cur = rp + 1;
+  const char *end = statBuf + n;
+  auto nextTok = [&](const char *&ts, const char *&te) -> bool {
+    while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+    if (cur >= end) return false;
+    ts = cur;
+    while (cur < end && *cur != ' ' && *cur != '\t' && *cur != '\n') ++cur;
+    te = cur;
+    return true;
+  };
+  const char *ts = nullptr, *te = nullptr;
+  uint64_t utime = 0, stime = 0;
+  int idx = 0;
+  while (idx <= 21 && nextTok(ts, te)) {
+    if (idx == 0) p.status.assign(ts, size_t(te - ts));
+    else if (idx == 1) p.ppid = strtoull(ts, nullptr, 10);
+    else if (idx == 11) utime = strtoull(ts, nullptr, 10);
+    else if (idx == 12) stime = strtoull(ts, nullptr, 10);
+    else if (idx == 17) p.threads = strtoull(ts, nullptr, 10);
+    else if (idx == 19) {
+      p.born = strtoull(ts, nullptr, 10);
+      p.key.reserve(32);
+      p.key.append(pidStr);
+      p.key.push_back(':');
+      p.key.append(ts, size_t(te - ts));
+    } else if (idx == 21) {
+      static const long pageSize = sysconf(_SC_PAGESIZE);
+      p.rss = strtoull(ts, nullptr, 10) * uint64_t(pageSize > 0 ? pageSize : 4096);
+    }
+    ++idx;
+  }
+  if (idx < 22 || p.key.empty()) return {};
+  p.pidNum = pidNum;
+  p.time = utime + stime;
+  if (cached && !cached->exe.empty() && !needExe) {
+    p.path = cached->exe;
+  } else {
+    snprintf(pathBuf, sizeof pathBuf, "/proc/%s/exe", pidStr);
+    char linkBuf[4096];
+    ssize_t ln = ::readlink(pathBuf, linkBuf, sizeof linkBuf);
+    if (ln > 0 && size_t(ln) < sizeof linkBuf) p.path.assign(linkBuf, size_t(ln));
+  }
+  if (cached && cached->uid != uid_t(-1)) {
+    p.uid = cached->uid;
+  } else {
+    snprintf(pathBuf, sizeof pathBuf, "/proc/%s", pidStr);
+    struct stat st{};
+    if (!::stat(pathBuf, &st)) p.uid = st.st_uid;
+  }
   return p;
+}
+Process inspect(const string &pid) {
+  return inspectFast(pid.c_str(), num(pid), true, nullptr);
 }
 bool permitted(const Process &p, int pid) {
   return config.management && pid > 1 && pid != getpid() && p.born && p.status != "Z" &&
@@ -433,10 +591,13 @@ Sample systemSample(bool details) {
   ram["available"] = h.mem_total() - s.mem_used();
   ram["cached"] = m["Cached"] * 1024;
   ram["swap"] = s.swap_used();
-  each("/proc", [&](const string &n) {
-    if (numeric(n))
-      s.set_process_count(s.process_count() + 1);
-  });
+  if (DIR *pd = opendir("/proc")) {
+    uint64_t pcount = 0;
+    while (auto *ent = readdir(pd))
+      if (ent->d_name[0] >= '1' && ent->d_name[0] <= '9' && numericCstr(ent->d_name)) ++pcount;
+    closedir(pd);
+    s.set_process_count(pcount);
+  }
   for (auto file : {"/proc/net/sockstat", "/proc/net/sockstat6"}) {
     ifstream in(file);
     for (string l; getline(in, l);) {
@@ -454,47 +615,136 @@ Sample systemSample(bool details) {
   return a;
 }
 Rows processes() {
-  static thread_local Rate delta;
-  delta.begin();
+  struct ProcPrevCounters {
+    uint64_t cpu = 0, read = 0, write = 0;
+    bool hasRead = false, hasWrite = false;
+  };
+  static thread_local unordered_map<ProcId, ProcPrevCounters, ProcIdHash> prevCounters;
+  static thread_local unordered_map<ProcId, ProcStaticCache, ProcIdHash> staticCache;
+  static thread_local Clock::time_point lastTime{};
+  auto now = Clock::now();
+  double elapsed = lastTime == Clock::time_point{} ? 0.0 : chrono::duration<double>(now - lastTime).count();
+  lastTime = now;
+  unordered_map<ProcId, ProcPrevCounters, ProcIdHash> nextCounters;
+  unordered_map<ProcId, ProcStaticCache, ProcIdHash> nextStatic;
+  nextCounters.reserve(prevCounters.size() + 32);
+  nextStatic.reserve(staticCache.size() + 32);
+
   Rows rows;
-  const auto hz = sysconf(_SC_CLK_TCK);
+  static const long hz = sysconf(_SC_CLK_TCK);
+  static const unsigned ncpu = max(1u, thread::hardware_concurrency());
+  const double cpuScale = (hz > 0) ? (100.0 / double(hz) / double(ncpu)) : 0.0;
   auto boot = epoch() - num(line("/proc/uptime"));
-  each("/proc", [&](const string &pid) {
-    if (!numeric(pid))
-      return;
-    auto p = inspect(pid);
-    if (p.key.empty())
-      return;
+
+  DIR *dir = opendir("/proc");
+  if (!dir) {
+    prevCounters.clear();
+    staticCache.clear();
+    return rows;
+  }
+  while (auto *ent = readdir(dir)) {
+    const char *pidStr = ent->d_name;
+    if (pidStr[0] < '1' || pidStr[0] > '9' || !numericCstr(pidStr)) continue;
+    uint64_t pidNum = strtoull(pidStr, nullptr, 10);
+    char pathBuf[64];
+    snprintf(pathBuf, sizeof pathBuf, "/proc/%s/stat", pidStr);
+    char statBuf[1024];
+    ssize_t n = readSmallBuf(pathBuf, statBuf, sizeof statBuf);
+    if (n <= 0) continue;
+    const char *lp = static_cast<const char *>(memchr(statBuf, '(', size_t(n)));
+    const char *rp = lp ? rfindChar(statBuf, size_t(n), ')') : nullptr;
+    if (!lp || !rp || rp <= lp) continue;
+    Process p;
+    p.pidNum = pidNum;
+    p.name.assign(lp + 1, size_t(rp - lp - 1));
+    const char *cur = rp + 1;
+    const char *end = statBuf + n;
+    const char *ts = nullptr, *te = nullptr;
+    uint64_t utime = 0, stime = 0;
+    int idx = 0;
+    while (idx <= 21) {
+      while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+      if (cur >= end) break;
+      ts = cur;
+      while (cur < end && *cur != ' ' && *cur != '\t' && *cur != '\n') ++cur;
+      te = cur;
+      if (idx == 0) p.status.assign(ts, size_t(te - ts));
+      else if (idx == 1) p.ppid = strtoull(ts, nullptr, 10);
+      else if (idx == 11) utime = strtoull(ts, nullptr, 10);
+      else if (idx == 12) stime = strtoull(ts, nullptr, 10);
+      else if (idx == 17) p.threads = strtoull(ts, nullptr, 10);
+      else if (idx == 19) {
+        p.born = strtoull(ts, nullptr, 10);
+        p.key.reserve(32);
+        p.key.append(pidStr);
+        p.key.push_back(':');
+        p.key.append(ts, size_t(te - ts));
+      } else if (idx == 21) {
+        static const long pageSize = sysconf(_SC_PAGESIZE);
+        p.rss = strtoull(ts, nullptr, 10) * uint64_t(pageSize > 0 ? pageSize : 4096);
+      }
+      ++idx;
+    }
+    if (idx < 22 || p.key.empty()) continue;
+    p.time = utime + stime;
+
+    ProcId id{pidNum, p.born};
+    ProcStaticCache sc;
+    auto sit = staticCache.find(id);
+    if (sit != staticCache.end()) sc = sit->second;
+    if (sc.exe.empty()) {
+      snprintf(pathBuf, sizeof pathBuf, "/proc/%s/exe", pidStr);
+      char linkBuf[4096];
+      ssize_t ln = ::readlink(pathBuf, linkBuf, sizeof linkBuf);
+      if (ln > 0 && size_t(ln) < sizeof linkBuf) sc.exe.assign(linkBuf, size_t(ln));
+    }
+    if (sc.uid == uid_t(-1)) {
+      snprintf(pathBuf, sizeof pathBuf, "/proc/%s", pidStr);
+      struct stat st{};
+      if (!::stat(pathBuf, &st)) sc.uid = st.st_uid;
+    }
+    if (sc.user.empty() && sc.uid != uid_t(-1)) {
+      sc.user = lookupUserCached(sc.uid);
+    }
+    p.path = sc.exe;
+    p.uid = sc.uid;
+
     auto &r = add(rows, p.key, p.name);
     auto &l = labels(r);
     auto &m = metrics(r);
     l["status"] = p.status;
     l["path"] = p.path;
-    if (p.uid != uid_t(-1)) {
-      passwd record{}, *pw = nullptr;
-      char buf[4096];
-      getpwuid_r(p.uid, &record, buf, sizeof(buf), &pw);
-      l["user"] = pw ? pw->pw_name : to_string(p.uid);
+    if (!sc.user.empty()) l["user"] = sc.user;
+    m["pid"] = double(pidNum);
+    m["ppid"] = double(p.ppid);
+    m["threads"] = double(p.threads);
+    m["started"] = double(hz > 0 ? boot + p.born / uint64_t(hz) : boot);
+    m["memory"] = double(p.rss);
+
+    ProcPrevCounters curC;
+    curC.cpu = p.time;
+    readProcIo(pidStr, curC.read, curC.hasRead, curC.write, curC.hasWrite);
+    auto pit = prevCounters.find(id);
+    if (pit != prevCounters.end() && elapsed > 0.0) {
+      if (curC.cpu >= pit->second.cpu && cpuScale > 0.0)
+        m["cpu"] = min(100.0, double(curC.cpu - pit->second.cpu) * cpuScale / elapsed);
+      if (curC.hasRead && pit->second.hasRead && curC.read >= pit->second.read)
+        m["read"] = double(curC.read - pit->second.read) / elapsed;
+      if (curC.hasWrite && pit->second.hasWrite && curC.write >= pit->second.write)
+        m["write"] = double(curC.write - pit->second.write) / elapsed;
     }
-    m["pid"] = num(pid);
-    m["ppid"] = p.ppid;
-    m["threads"] = p.threads;
-    m["started"] = boot + p.born / hz;
-    m["memory"] = p.rss;
-    if (delta.rate(r, "cpu", p.time, 100. / hz / max(1u, thread::hardware_concurrency())))
-      m["cpu"] = min(100., m["cpu"]);
-    auto path = "/proc/" + pid;
-    auto io = counters(path + "/io");
-    if (io.contains("read_bytes"))
-      delta.rate(r, "read", io["read_bytes"]);
-    if (io.contains("write_bytes"))
-      delta.rate(r, "write", io["write_bytes"]);
-    int count = 0;
-    if (each(path + "/fd", [&](const auto &) { count++; }))
-      m["handles"] = count;
-    if (permitted(p, num(pid)))
-      r.add_allowed(TERMINATE);
-  });
+    nextCounters.emplace(id, curC);
+    if (!sc.exe.empty() || !sc.user.empty() || sc.uid != uid_t(-1))
+      nextStatic.emplace(id, std::move(sc));
+
+    snprintf(pathBuf, sizeof pathBuf, "/proc/%s/fd", pidStr);
+    int fdCount = countEntriesFast(pathBuf);
+    if (fdCount >= 0) m["handles"] = fdCount;
+    if (permitted(p, int(pidNum))) r.add_allowed(TERMINATE);
+  }
+  closedir(dir);
+  prevCounters = std::move(nextCounters);
+  staticCache = std::move(nextStatic);
   return rows;
 }
 string terminate(const Row &r) {
@@ -521,50 +771,91 @@ string terminate(const Row &r) {
 #endif
 }
 Rows connections() {
-  map<string, std::pair<string, string>> owners;
-  each("/proc", [&](const string &pid) {
-    if (!numeric(pid))
-      return;
-    auto root = "/proc/" + pid + "/";
-    auto name = line(root + "comm");
-    each(root + "fd", [&](const string &fd) {
-      auto dest = linkTarget(root + "fd/" + fd);
-      if (dest.starts_with("socket:[") && dest.ends_with(']'))
-        owners[dest.substr(8, dest.size() - 9)] = {pid, name};
-    });
-  });
+  unordered_map<uint64_t, std::pair<uint64_t, string>> owners;
+  if (DIR *dir = opendir("/proc")) {
+    while (auto *ent = readdir(dir)) {
+      const char *pidStr = ent->d_name;
+      if (pidStr[0] < '1' || pidStr[0] > '9' || !numericCstr(pidStr)) continue;
+      char fdDirPath[64];
+      snprintf(fdDirPath, sizeof fdDirPath, "/proc/%s/fd", pidStr);
+      DIR *fdDir = opendir(fdDirPath);
+      if (!fdDir) continue;
+      uint64_t pidNum = strtoull(pidStr, nullptr, 10);
+      string name;
+      bool nameLoaded = false;
+      while (auto *fdEnt = readdir(fdDir)) {
+        if (fdEnt->d_name[0] == '.') continue;
+        char linkPath[128], dest[128];
+        snprintf(linkPath, sizeof linkPath, "/proc/%s/fd/%s", pidStr, fdEnt->d_name);
+        ssize_t n = ::readlink(linkPath, dest, sizeof dest - 1);
+        if (n > 9 && memcmp(dest, "socket:[", 8) == 0 && dest[n - 1] == ']') {
+          dest[n - 1] = '\0';
+          if (!nameLoaded) {
+            char commPath[64];
+            snprintf(commPath, sizeof commPath, "/proc/%s/comm", pidStr);
+            name = line(commPath);
+            nameLoaded = true;
+          }
+          uint64_t inode = strtoull(dest + 8, nullptr, 10);
+          owners.emplace(inode, std::pair<uint64_t, string>{pidNum, name});
+        }
+      }
+      closedir(fdDir);
+    }
+    closedir(dir);
+  }
   Rows rows;
+  static const char *states[] = {"",          "ESTABLISHED", "SYN_SENT",    "SYN_RECEIVED", "FIN_WAIT1",
+                                 "FIN_WAIT2", "TIME_WAIT",   "CLOSED",      "CLOSE_WAIT",   "LAST_ACK",
+                                 "LISTEN",    "CLOSING",     "SYN_RECEIVED"};
   for (bool ipv6 : {false, true})
     for (bool tcp : {true, false}) {
       string protocol = tcp ? "tcp" : "udp";
       ifstream in("/proc/net/" + protocol + (ipv6 ? "6" : ""));
       string l;
       getline(in, l);
+      const size_t expectLen = ipv6 ? 37 : 13;
       while (getline(in, l)) {
-        auto v = split(l);
-        if (v.size() < 10 || v[1].size() != (ipv6 ? 37 : 13) || v[2].size() != v[1].size())
+        const char *cur = l.c_str();
+        const char *end = cur + l.size();
+        const char *tokS[10]{}, *tokE[10]{};
+        int tc = 0;
+        while (tc < 10) {
+          while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+          if (cur >= end) break;
+          tokS[tc] = cur;
+          while (cur < end && *cur != ' ' && *cur != '\t') ++cur;
+          tokE[tc] = cur;
+          ++tc;
+        }
+        if (tc < 10 || size_t(tokE[1] - tokS[1]) != expectLen || size_t(tokE[2] - tokS[2]) != expectLen)
           continue;
-        auto [pid, name] = owners[v[9]];
-        auto &r = add(rows, protocol + ":" + v[1] + ":" + v[2] + ":" + v[9], name);
+        string localEp(tokS[1], size_t(tokE[1] - tokS[1]));
+        string remoteEp(tokS[2], size_t(tokE[2] - tokS[2]));
+        string inodeStr(tokS[9], size_t(tokE[9] - tokS[9]));
+        uint64_t inode = strtoull(tokS[9], nullptr, 10);
+        uint64_t ownerPid = 0;
+        string ownerName;
+        auto oit = owners.find(inode);
+        if (oit != owners.end()) {
+          ownerPid = oit->second.first;
+          ownerName = oit->second.second;
+        }
+        auto &r = add(rows, protocol + ":" + localEp + ":" + remoteEp + ":" + inodeStr, ownerName);
         auto &m = metrics(r);
         auto &tags = labels(r);
-        if (!pid.empty())
-          m["pid"] = num(pid);
+        if (ownerPid) m["pid"] = double(ownerPid);
         tags["protocol"] = tcp ? "TCP" : "UDP";
         tags["family"] = ipv6 ? "IPv6" : "IPv4";
-        tags["local"] = ip(v[1], ipv6);
-        m["port"] = num(v[1].substr(v[1].size() - 4), 16);
-        auto remotePort = num(v[2].substr(v[2].size() - 4), 16);
+        tags["local"] = ip(localEp, ipv6);
+        m["port"] = double(strtoull(localEp.c_str() + localEp.size() - 4, nullptr, 16));
+        auto remotePort = strtoull(remoteEp.c_str() + remoteEp.size() - 4, nullptr, 16);
         if (remotePort) {
-          tags["remote"] = ip(v[2], ipv6);
-          m["remotePort"] = remotePort;
+          tags["remote"] = ip(remoteEp, ipv6);
+          m["remotePort"] = double(remotePort);
         }
-        static const char *states[] = {"",          "ESTABLISHED", "SYN_SENT",    "SYN_RECEIVED", "FIN_WAIT1",
-                                       "FIN_WAIT2", "TIME_WAIT",   "CLOSED",      "CLOSE_WAIT",   "LAST_ACK",
-                                       "LISTEN",    "CLOSING",     "SYN_RECEIVED"};
-        auto state = num(v[3], 16);
-        if (tcp && state < size(states))
-          tags["status"] = states[state];
+        auto state = strtoull(tokS[3], nullptr, 16);
+        if (tcp && state < size(states)) tags["status"] = states[state];
       }
     }
   return rows;

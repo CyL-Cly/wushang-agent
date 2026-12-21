@@ -357,6 +357,7 @@ Response webSwitch(Request &req) {
   check(fs::is_directory(versionDirOf(id, version), ec), "该版本未安装：" + version);
   std::string err;
   if (!activate(id, version, versionDirOf(id, version), false, err)) fail(err);
+  invalidateSoftwareCache();
   auditLog("webserver.switch", id, "ok", version, &req);
   Json j = Json::object();
   j["current"] = version;
@@ -374,6 +375,7 @@ Response webRollback(Request &req) {
   check(fs::is_directory(versionDirOf(id, previous), ec), "回滚目标版本缺失：" + previous);
   std::string err;
   if (!activate(id, previous, versionDirOf(id, previous), false, err)) fail(err);
+  invalidateSoftwareCache();
   auditLog("webserver.rollback", id, "ok", previous, &req);
   Json j = Json::object();
   j["current"] = previous;
@@ -394,6 +396,7 @@ Response webVersionRemove(Request &req) {
   fs::remove_all(versionDirOf(id, version), ec);
   check(!ec, "删除失败：" + ec.message());
   if (readMarker(id, "previous") == version) writeMarker(id, "previous", "");
+  invalidateSoftwareCache();
   auditLog("webserver.version.remove", id, "ok", version, &req);
   Json j = Json::object();
   j["removed"] = version;
@@ -620,6 +623,7 @@ std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::st
     }
     std::error_code ec;
     fs::remove_all(staging, ec);
+    invalidateSoftwareCache();
     t.append("[面板] " + display + " " + version + " 已启用");
     return 0;
   }, opt);

@@ -1,5 +1,60 @@
 #include "agent.hpp"
 namespace agent {
+namespace {
+std::atomic<size_t> g_activeSubs{0};
+std::mutex g_subHookMu;
+std::function<void()> g_subHook;
+} // namespace
+
+size_t activeDashboardSubscriptions() { return g_activeSubs.load(); }
+
+void setDashboardSubscriptionHook(std::function<void()> fn) {
+  std::lock_guard lock(g_subHookMu);
+  g_subHook = std::move(fn);
+}
+
+void Collector::setSubscribedActive(bool next) {
+  if (next == subscribedActive) return;
+  subscribedActive = next;
+  if (next)
+    g_activeSubs.fetch_add(1);
+  else
+    g_activeSubs.fetch_sub(1);
+  std::function<void()> hook;
+  {
+    std::lock_guard lock(g_subHookMu);
+    hook = g_subHook;
+  }
+  if (hook) hook();
+}
+
+Collector::~Collector() { setSubscribedActive(false); }
+
+Collector::Collector(Collector &&other) noexcept
+    : cache(std::move(other.cache)), due(std::move(other.due)), revisions(std::move(other.revisions)),
+      wanted(std::move(other.wanted)), seen(std::move(other.seen)), interval(other.interval), gpus(other.gpus),
+      subscribedActive(other.subscribedActive), base(other.base), info(other.info) {
+  other.subscribedActive = false;
+}
+
+Collector &Collector::operator=(Collector &&other) noexcept {
+  if (this != &other) {
+    setSubscribedActive(false);
+    cache = std::move(other.cache);
+    due = std::move(other.due);
+    revisions = std::move(other.revisions);
+    wanted = std::move(other.wanted);
+    seen = std::move(other.seen);
+    interval = other.interval;
+    gpus = other.gpus;
+    subscribedActive = other.subscribedActive;
+    base = other.base;
+    info = other.info;
+    other.subscribedActive = false;
+  }
+  return *this;
+}
+
 template <class M> bool equalMap(const M &a, const M &b) {
   if (a.size() != b.size())
     return false;
@@ -20,6 +75,7 @@ void Collector::subscribe(const Subscription &q) {
     if (topics.contains(t))
       wanted.insert(t);
   interval = std::chrono::seconds(std::clamp(q.seconds(), 1u, 10u));
+  setSubscribedActive(!wanted.empty());
 }
 void Collector::publish(const string &topic, Rows rows, const Send &send, string error) {
   bool delta = cache.contains(topic) && error.empty();

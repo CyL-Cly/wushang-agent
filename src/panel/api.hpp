@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace panel {
@@ -44,18 +45,28 @@ public:
   bool dispatch(Request &req, Response &resp, bool &matched);
 
 private:
+  struct Segment {
+    bool isParam = false;
+    std::string text;
+  };
   struct Route {
     std::string method, pattern;
+    std::vector<Segment> segments;
     HttpServer::Handler handler;
     bool auth;
   };
-  std::vector<Route> routes_;
+  std::unordered_map<std::string, std::vector<Route>> staticRoutes_;
+  std::vector<Route> dynamicRoutes_;
   Guard guard_;
 };
 Router &router();
 void applyWebServerSwitch(const std::string &target);
 std::atomic_bool &rebindRequested();
 std::atomic_bool &restartRequested();
+void setMainWakeFn(std::function<void()> fn);
+void notifyMainLoop();
+void requestRebind();
+void requestRestart();
 // Set while the database file is being replaced (backup restore): new requests
 // are refused and the connection is closed, so nothing can write through a
 // handle that still points at the old file.
@@ -83,6 +94,7 @@ bool isStandardPanelServiceUnit(const std::string &unitContent);
 void registerSiteRoutes();
 void registerFileRoutes();
 void registerSoftwareRoutes();
+void invalidateSoftwareCache();
 // Managed Node.js helpers (exported for unit tests).
 struct ManagedNodeVersion {
   std::string version;
@@ -108,6 +120,7 @@ void registerDnsRoutes();
 // Starts the DNS sync and certificate renewal schedulers; call only after the
 // panel is listening.
 void startDnsSchedulers();
+void stopDnsSchedulers();
 // Call after task recovery: releases certificates whose issuance was
 // interrupted by a restart or a crash.
 void resetInterruptedCerts();

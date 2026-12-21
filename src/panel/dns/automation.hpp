@@ -97,6 +97,10 @@ bool checkRecordControlConflict(int64_t zoneId, const std::string &name, const s
 // the local cache or the provider. Returns "" when the record does not exist.
 std::string findRecordId(int64_t zoneId, const std::string &name, const std::string &type, std::string &err);
 
+// Earliest unix second when a DDNS or failover rule is due, 0 when due now, or -1 when none are enabled.
+int64_t nextAutomationDueSec(int64_t now = 0);
+void notifyAutomationScheduler();
+void setAutomationNotifyHook(std::function<void()> fn);
 void startAutomationScheduler();
 
 } // namespace panel::dns

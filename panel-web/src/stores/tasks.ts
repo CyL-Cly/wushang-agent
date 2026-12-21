@@ -16,6 +16,10 @@ interface TaskState {
 
 // 递增的请求序号：强制刷新时若旧轮询尚未返回，丢弃旧结果，避免覆盖刚创建的任务。
 let refreshSeq = 0
+let pollingActive = false
+let fastIntervalMs = 4000
+const IDLE_INTERVAL_MS = 15000
+let visibilityListener: (() => void) | null = null
 
 // Only these states are really still in progress. Everything else
 // (success / failed / cancelled / interrupted, see src/panel/tasks/tasks.cpp
@@ -144,25 +148,51 @@ export const useTaskStore = defineStore('tasks', {
       }
       this.focusSeq += 1
       this.drawerOpen = true
+      this.scheduleNextPoll()
       void this.refresh(true, true)
     },
     closeTaskCenter() {
       this.drawerOpen = false
       this.focusTaskId = ''
+      this.scheduleNextPoll()
+    },
+    scheduleNextPoll() {
+      if (this.timer !== null) {
+        window.clearTimeout(this.timer)
+        this.timer = null
+      }
+      if (!pollingActive) return
+      const fast = this.activeCount > 0 || this.drawerOpen
+      const delay = fast ? fastIntervalMs : IDLE_INTERVAL_MS
+      this.timer = window.setTimeout(async () => {
+        this.timer = null
+        if (!pollingActive) return
+        if (!document.hidden) await this.refresh(true)
+        this.scheduleNextPoll()
+      }, delay)
     },
     startPolling(intervalMs = 4000) {
-      if (this.timer !== null) return
-      void this.refresh(true)
-      this.timer = window.setInterval(() => {
-        if (document.hidden) return
-        void this.refresh(true)
-      }, intervalMs)
+      fastIntervalMs = intervalMs
+      if (pollingActive) return
+      pollingActive = true
+      void this.refresh(true).finally(() => this.scheduleNextPoll())
+      visibilityListener = () => {
+        if (!document.hidden && pollingActive) {
+          void this.refresh(true).finally(() => this.scheduleNextPoll())
+        }
+      }
+      document.addEventListener('visibilitychange', visibilityListener)
     },
     stopPolling() {
+      pollingActive = false
       ++refreshSeq
       if (this.timer !== null) {
-        window.clearInterval(this.timer)
+        window.clearTimeout(this.timer)
         this.timer = null
+      }
+      if (visibilityListener) {
+        document.removeEventListener('visibilitychange', visibilityListener)
+        visibilityListener = null
       }
       this.$reset()
     },

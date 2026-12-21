@@ -23,6 +23,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+#include "agent.hpp"
+#include <condition_variable>
+#include <functional>
+
 namespace panel::dns {
 
 namespace {
@@ -833,18 +837,84 @@ std::string findRecordId(int64_t zoneId, const std::string &name, const std::str
   return "";
 }
 
+namespace {
+std::mutex g_autoHookMu;
+std::function<void()> g_autoHook;
+std::mutex g_autoLocalMu;
+std::condition_variable g_autoLocalCv;
+bool g_autoLocalWake = false;
+} // namespace
+
+int64_t nextAutomationDueSec(int64_t now) {
+  (void)now;
+  int64_t earliest = -1;
+  auto consider = [&](int64_t due) {
+    if (earliest < 0 || due < earliest) earliest = due;
+  };
+  try {
+    db().queryEach(
+        "SELECT MIN(CASE WHEN last_run=0 THEN 0 ELSE last_run + interval END) AS due FROM ddns_rules WHERE enabled=1",
+        {}, [&](sqlite3_stmt *stmt) {
+          if (sqlite3_column_type(stmt, 0) != SQLITE_NULL) consider(sqlite3_column_int64(stmt, 0));
+        });
+  } catch (...) {
+  }
+  try {
+    db().queryEach(
+        "SELECT MIN(CASE WHEN last_check=0 THEN 0 ELSE last_check + interval END) AS due FROM failover_rules WHERE enabled=1",
+        {}, [&](sqlite3_stmt *stmt) {
+          if (sqlite3_column_type(stmt, 0) != SQLITE_NULL) consider(sqlite3_column_int64(stmt, 0));
+        });
+  } catch (...) {
+  }
+  return earliest;
+}
+
+void setAutomationNotifyHook(std::function<void()> fn) {
+  std::lock_guard lk(g_autoHookMu);
+  g_autoHook = std::move(fn);
+}
+
+void notifyAutomationScheduler() {
+  std::function<void()> h;
+  {
+    std::lock_guard lk(g_autoHookMu);
+    h = g_autoHook;
+  }
+  if (h) h();
+  {
+    std::lock_guard lk(g_autoLocalMu);
+    g_autoLocalWake = true;
+  }
+  g_autoLocalCv.notify_all();
+}
+
 void startAutomationScheduler() {
   static std::atomic_bool started{false};
   if (started.exchange(true)) return;
   std::thread([]() {
-    std::this_thread::sleep_for(std::chrono::seconds(15));
-    while (true) {
+    {
+      std::unique_lock lk(g_autoLocalMu);
+      g_autoLocalCv.wait_for(lk, std::chrono::seconds(15), [] { return agent::stopping.load() || g_autoLocalWake; });
+      g_autoLocalWake = false;
+    }
+    while (!agent::stopping.load()) {
+      int64_t now = util::nowSec();
       try {
-        runDueDdns(0);
-        runDueFailover(0);
+        runDueDdns(now);
+        runDueFailover(now);
       } catch (...) {
       }
-      std::this_thread::sleep_for(std::chrono::seconds(5));
+      int64_t due = nextAutomationDueSec(util::nowSec());
+      std::unique_lock lk(g_autoLocalMu);
+      g_autoLocalWake = false;
+      if (due < 0) {
+        g_autoLocalCv.wait(lk, [] { return agent::stopping.load() || g_autoLocalWake; });
+      } else {
+        int64_t waitSec = std::max<int64_t>(1, due - util::nowSec());
+        g_autoLocalCv.wait_for(lk, std::chrono::seconds(waitSec),
+                               [] { return agent::stopping.load() || g_autoLocalWake; });
+      }
     }
   }).detach();
 }

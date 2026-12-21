@@ -43,6 +43,8 @@ void touchSession(const std::string &tokenHash);
 void destroySession(const std::string &token);
 void destroyOtherSessions(const std::string &user, const std::string &keepToken);
 void destroyAllSessions();
+void invalidateSessionCache();
+void pruneExpiredSessions(int64_t now = 0);
 int64_t sessionTimeout();
 int64_t sessionIdle();
 

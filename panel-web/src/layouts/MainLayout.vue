@@ -59,7 +59,7 @@ import { useAuthStore } from '../stores/auth'
 import { ACCENT_PRESETS, useThemeStore, type AccentKey, type ThemeMode } from '../stores/theme'
 import { useTaskStore } from '../stores/tasks'
 import { api } from '../api'
-import { apiUrl, errorMessage } from '../api/client'
+import { apiUrl, errorMessage, reportPresence } from '../api/client'
 import { findMenuByPath, findMenuTrail, menuItems, type MenuItem } from '../router/menu'
 import CommandPalette, { type PaletteAction } from '../components/CommandPalette.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
@@ -425,15 +425,29 @@ function onGlobalKey(e: KeyboardEvent) {
   }
 }
 
+function onVisibilityChange() {
+  reportPresence(document.visibilityState === 'visible')
+}
+
+function onPageHide() {
+  reportPresence(false)
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKey)
   window.addEventListener('resize', onResize)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('pagehide', onPageHide)
+  reportPresence(document.visibilityState === 'visible')
   tasks.startPolling(4000)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
   window.removeEventListener('resize', onResize)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pagehide', onPageHide)
+  reportPresence(false)
   message.destroyAll()
   tasks.stopPolling()
 })

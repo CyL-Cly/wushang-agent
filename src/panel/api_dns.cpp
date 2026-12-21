@@ -1321,7 +1321,7 @@ Response dnsCertPanel(Request &req) {
   check(bound, "绑定面板证书失败：" + err);
   auditLog("ssl.panel", "cert:" + domain, "ok", "面板证书已更新", &req);
   // The listener has to be rebound before it serves the new certificate.
-  rebindRequested() = true;
+  requestRebind();
   Json data = Json::object();
   data["domain"] = domain;
   data["rebound"] = true;
@@ -1443,11 +1443,7 @@ void resetInterruptedCerts() {
 
 // Background schedulers start only once the panel is actually listening, so a
 // process that fails to bind never leaves half-finished work behind.
-void startDnsSchedulers() {
-  dns::startSyncScheduler();
-  ssl::startRenewalScheduler();
-  dns::startAutomationScheduler();
-}
+// Implementation lives in api_common.cpp as a single unified event-driven thread.
 
 void registerDnsRoutes() {
   registerDnsTaskKinds();

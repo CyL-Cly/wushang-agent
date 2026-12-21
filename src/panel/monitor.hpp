@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -14,9 +15,17 @@ struct NetAddrCandidate {
 
 std::vector<std::string> filterAndSortLocalAddresses(const std::vector<NetAddrCandidate> &candidates);
 void startMonitorThread();
+void stopMonitorThread();
+void flushMonitorBuffer();
+void updatePanelPresence(const std::string &tabId, bool visible);
+void touchPanelTab(const std::string &tabId);
+void notifyMonitorCadence();
+bool monitorIsActiveCadence();
+void invalidateSiteCountsCache();
 Json overviewJson();
-Json historyJson(int minutes);
+Json historyJson(int minutes, int maxPoints = 360);
 Json netDetailJson();
 Json processListJson();
+Json processListQueryJson(const std::string &q, const std::string &sortKey, size_t limit, size_t *totalOut = nullptr);
 Json killProcessJson(int pid, int sig);
 } // namespace panel

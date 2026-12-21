@@ -527,7 +527,7 @@ bool deployToPanel(const std::string &domain, std::string &err) {
   // The listener loads its certificate once at start(), so the running server
   // has to be rebound before it serves the new pair - a renewal must not leave
   // the panel on the expiring certificate until the next restart.
-  rebindRequested() = true;
+  requestRebind();
   // The panel has exactly one certificate bound to it.
   db().insert("DELETE FROM certificate_bindings WHERE target_type='panel' AND target_id='panel'");
   db().insert("INSERT OR REPLACE INTO certificate_bindings(cert_id,target_type,target_id,domain,locked,"
@@ -605,72 +605,74 @@ void registerSslTaskKind() {
       true);
 }
 
-void startRenewalScheduler() {
-  if (g_schedulerStarted.exchange(true)) return;
+void cleanupStaleIssueScripts() {
   // Issuance scripts carry the DNS credentials of a run. A crash can leave one
   // behind, so nothing from an earlier process survives a restart.
-  {
-    std::error_code ec;
-    for (auto &e : fs::directory_iterator(dataDir(), ec)) {
-      std::string name = e.path().filename().string();
-      if (util::startsWith(name, "issue-") && util::endsWith(name, ".sh")) fs::remove(e.path(), ec);
-    }
+  std::error_code ec;
+  for (auto &e : fs::directory_iterator(dataDir(), ec)) {
+    std::string name = e.path().filename().string();
+    if (util::startsWith(name, "issue-") && util::endsWith(name, ".sh")) fs::remove(e.path(), ec);
   }
+}
+
+void runRenewalPass(int64_t &lastScan) {
+  try {
+    // The systemd timer only drops a request file; both paths end up here
+    // and share the per-domain task locks.
+    std::string flag = dataDir() + "/renew.request";
+    bool requested = util::exists(flag);
+    int64_t now = util::nowSec();
+    if (requested || now - lastScan >= 12 * 3600) {
+      if (requested) ::unlink(flag.c_str());
+      lastScan = now;
+      for (auto &row : db().query("SELECT * FROM dns_certs")) {
+        std::string domain = row.get("domain");
+        CertInfo info = readCertInfo(currentCertPath(domain));
+        int64_t expires = info.valid ? info.notAfter : row.getInt("expires");
+        if (expires > 0) {
+          int64_t days = (expires - now) / 86400;
+          int threshold = dueAlertThreshold(days, row.getInt("last_alert"));
+          if (threshold > 0) {
+            db().insert("UPDATE dns_certs SET last_alert=? WHERE domain=?", {std::to_string(threshold), domain});
+            std::string line = util::formatLocal(now) + " 证书 " + domain + " 将在 " + std::to_string(days) +
+                               " 天后到期（阈值 " + std::to_string(threshold) + " 天）";
+            appendAlert(line);
+            auditLog("ssl.expiry.alert", "cert:" + domain, "warn", line, nullptr);
+          }
+        }
+        if (row.getInt("auto_renew") != 1) continue;
+        if (!info.valid || !dueForRenewal(domain, info, now)) continue;
+        std::string accountId = row.get("account_id");
+        if (accountId.empty() || accountId == "0") continue;
+        IssueOptions opt;
+        opt.domain = domain;
+        opt.accountId = accountId;
+        opt.email = getSetting("dns_acme_email", "");
+        Json payload = Json::object();
+        payload["domain"] = domain;
+        payload["account_id"] = accountId;
+        payload["email"] = opt.email;
+        payload["apply_sites"] = true;
+        TaskOptions topt;
+        topt.lockKey = "cert:" + domain;
+        topt.payload = payload.dump();
+        topt.resumable = true;
+        topt.user = "system";
+        topt.maxAttempts = 4;
+        startTask("续期证书 " + domain, "ssl-issue", [opt](Task &t) { return issueDomain(t, opt); }, topt);
+      }
+    }
+  } catch (...) {
+  }
+}
+
+void startRenewalScheduler() {
+  if (g_schedulerStarted.exchange(true)) return;
+  cleanupStaleIssueScripts();
   std::thread([]() {
     int64_t lastScan = 0;
     while (true) {
-      try {
-        // The systemd timer only drops a request file; both paths end up here
-        // and share the per-domain task locks.
-        std::string flag = dataDir() + "/renew.request";
-        bool requested = util::exists(flag);
-        int64_t now = util::nowSec();
-        if (requested || now - lastScan >= 12 * 3600) {
-          if (requested) ::unlink(flag.c_str());
-          lastScan = now;
-          for (auto &row : db().query("SELECT * FROM dns_certs")) {
-            std::string domain = row.get("domain");
-            CertInfo info = readCertInfo(currentCertPath(domain));
-            int64_t expires = info.valid ? info.notAfter : row.getInt("expires");
-            // Expiry alerts for every certificate, including manually uploaded
-            // ones. A threshold fires once, when the remaining time first drops
-            // into that window.
-            if (expires > 0) {
-              int64_t days = (expires - now) / 86400;
-              int threshold = dueAlertThreshold(days, row.getInt("last_alert"));
-              if (threshold > 0) {
-                db().insert("UPDATE dns_certs SET last_alert=? WHERE domain=?", {std::to_string(threshold), domain});
-                std::string line = util::formatLocal(now) + " 证书 " + domain + " 将在 " + std::to_string(days) +
-                                   " 天后到期（阈值 " + std::to_string(threshold) + " 天）";
-                appendAlert(line);
-                auditLog("ssl.expiry.alert", "cert:" + domain, "warn", line, nullptr);
-              }
-            }
-            // Only ACME managed certificates can be renewed automatically.
-            if (row.getInt("auto_renew") != 1) continue;
-            if (!info.valid || !dueForRenewal(domain, info, now)) continue;
-            std::string accountId = row.get("account_id");
-            if (accountId.empty() || accountId == "0") continue;
-            IssueOptions opt;
-            opt.domain = domain;
-            opt.accountId = accountId;
-            opt.email = getSetting("dns_acme_email", "");
-            Json payload = Json::object();
-            payload["domain"] = domain;
-            payload["account_id"] = accountId;
-            payload["email"] = opt.email;
-            payload["apply_sites"] = true;
-            TaskOptions topt;
-            topt.lockKey = "cert:" + domain;
-            topt.payload = payload.dump();
-            topt.resumable = true;
-            topt.user = "system";
-            topt.maxAttempts = 4;
-            startTask("续期证书 " + domain, "ssl-issue", [opt](Task &t) { return issueDomain(t, opt); }, topt);
-          }
-        }
-      } catch (...) {
-      }
+      runRenewalPass(lastScan);
       std::this_thread::sleep_for(std::chrono::minutes(5));
     }
   }).detach();

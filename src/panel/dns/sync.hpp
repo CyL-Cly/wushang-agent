@@ -32,4 +32,7 @@ void startSyncScheduler();
 // Registers the "dns-sync" task kind so scheduled syncs survive a restart.
 void registerSyncTaskKind();
 
+// Runs a single DNS account sync pass across all configured accounts.
+void runSyncPass();
+
 } // namespace panel::dns

@@ -1,9 +1,76 @@
 #include "store.hpp"
 #include "migrations.hpp"
 #include "util.hpp"
+#include <shared_mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace panel {
+
+namespace {
+std::shared_mutex g_settingsMu;
+bool g_settingsLoaded = false;
+uint64_t g_settingsGen = 0;
+std::unordered_map<std::string, std::string> g_settingsCache;
+std::mutex g_hooksMu;
+std::function<void()> g_dbResetHook;
+std::function<void()> g_authChangedHook;
+
+void fireDbResetHook() {
+  std::function<void()> h;
+  {
+    std::lock_guard lk(g_hooksMu);
+    h = g_dbResetHook;
+  }
+  if (h) h();
+}
+
+void fireAuthChangedHook() {
+  std::function<void()> h;
+  {
+    std::lock_guard lk(g_hooksMu);
+    h = g_authChangedHook;
+  }
+  if (h) h();
+}
+
+void maybeInvalidateBySql(const std::string &sql) {
+  if (sql.find("settings") != std::string::npos || sql.find("SETTINGS") != std::string::npos) {
+    // Only invalidate on mutating SQL statements to avoid churning the cache on SELECTs.
+    if (sql.find("INSERT") != std::string::npos || sql.find("UPDATE") != std::string::npos ||
+        sql.find("DELETE") != std::string::npos || sql.find("REPLACE") != std::string::npos ||
+        sql.find("DROP") != std::string::npos || sql.find("ALTER") != std::string::npos ||
+        sql.find("insert") != std::string::npos || sql.find("update") != std::string::npos ||
+        sql.find("delete") != std::string::npos || sql.find("replace") != std::string::npos) {
+      invalidateSettingsCache();
+    }
+  }
+  if (sql.find("auth_sessions") != std::string::npos || sql.find("users") != std::string::npos) {
+    if (sql.find("DELETE") != std::string::npos || sql.find("UPDATE") != std::string::npos ||
+        sql.find("DROP") != std::string::npos || sql.find("delete") != std::string::npos ||
+        sql.find("update") != std::string::npos) {
+      fireAuthChangedHook();
+    }
+  }
+}
+} // namespace
+
+void invalidateSettingsCache() {
+  std::unique_lock lk(g_settingsMu);
+  g_settingsCache.clear();
+  g_settingsLoaded = false;
+  ++g_settingsGen;
+}
+
+void setDbResetHook(std::function<void()> hook) {
+  std::lock_guard lk(g_hooksMu);
+  g_dbResetHook = std::move(hook);
+}
+
+void setAuthTableChangedHook(std::function<void()> hook) {
+  std::lock_guard lk(g_hooksMu);
+  g_authChangedHook = std::move(hook);
+}
 
 bool Db::open(const std::string &path, std::string &err) {
   std::lock_guard lock(mu_);
@@ -18,7 +85,10 @@ bool Db::open(const std::string &path, std::string &err) {
     return false;
   }
   sqlite3_busy_timeout(db_, 5000);
-  exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+  exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; "
+       "PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=200; PRAGMA mmap_size=0;");
+  invalidateSettingsCache();
+  fireDbResetHook();
   return true;
 }
 
@@ -38,6 +108,8 @@ void Db::attachedTransaction(const std::string &path, const std::function<void()
 void Db::close() {
   std::lock_guard lock(mu_);
   if (!db_) return;
+  invalidateSettingsCache();
+  fireDbResetHook();
   // Closing checkpoints the WAL and removes the -wal/-shm files; close_v2 only
   // defers the release if a statement somehow outlived its call site.
   if (sqlite3_close(db_) != SQLITE_OK) sqlite3_close_v2(db_);
@@ -54,6 +126,34 @@ void Db::exec(const std::string &sql) {
     if (msg) sqlite3_free(msg);
     throw std::runtime_error(e);
   }
+  maybeInvalidateBySql(sql);
+}
+
+void Db::queryEach(const std::string &sql, const std::vector<std::string> &params,
+                   const std::function<void(sqlite3_stmt *)> &onRow) {
+  std::lock_guard lock(mu_);
+  if (!db_) throw std::runtime_error("数据库连接已关闭");
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
+    throw std::runtime_error(sqlite3_errmsg(db_));
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (sqlite3_bind_text(stmt, int(i + 1), params[i].c_str(), int(params[i].size()), SQLITE_TRANSIENT) != SQLITE_OK) {
+      std::string e = sqlite3_errmsg(db_);
+      sqlite3_finalize(stmt);
+      throw std::runtime_error(e);
+    }
+  }
+  int rc;
+  try {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      onRow(stmt);
+    }
+  } catch (...) {
+    sqlite3_finalize(stmt);
+    throw;
+  }
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db_));
 }
 
 std::vector<Db::Row> Db::query(const std::string &sql, const std::vector<std::string> &params) {
@@ -107,6 +207,7 @@ int64_t Db::insert(const std::string &sql, const std::vector<std::string> &param
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   if (rc != SQLITE_DONE && rc != SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(db_));
+  maybeInvalidateBySql(sql);
   return sqlite3_last_insert_rowid(db_);
 }
 
@@ -175,14 +276,42 @@ CREATE TABLE IF NOT EXISTS dns_certs(id INTEGER PRIMARY KEY AUTOINCREMENT, domai
 }
 
 std::string getSetting(const std::string &key, const std::string &def) {
-  auto rows = db().query("SELECT value FROM settings WHERE key=?", {key});
-  if (rows.empty()) return def;
-  return rows[0].get("value", def);
+  uint64_t gen = 0;
+  {
+    std::shared_lock rlk(g_settingsMu);
+    if (g_settingsLoaded) {
+      auto it = g_settingsCache.find(key);
+      return it == g_settingsCache.end() ? def : it->second;
+    }
+    gen = g_settingsGen;
+  }
+  std::unordered_map<std::string, std::string> fresh;
+  db().queryEach("SELECT key,value FROM settings", {}, [&](sqlite3_stmt *stmt) {
+    const unsigned char *k = sqlite3_column_text(stmt, 0);
+    const unsigned char *v = sqlite3_column_text(stmt, 1);
+    if (!k) return;
+    fresh.emplace(std::string(reinterpret_cast<const char *>(k), size_t(sqlite3_column_bytes(stmt, 0))),
+                  v ? std::string(reinterpret_cast<const char *>(v), size_t(sqlite3_column_bytes(stmt, 1)))
+                    : std::string());
+  });
+  {
+    std::unique_lock wlk(g_settingsMu);
+    if (g_settingsGen == gen) {
+      g_settingsCache = std::move(fresh);
+      g_settingsLoaded = true;
+      auto it = g_settingsCache.find(key);
+      return it == g_settingsCache.end() ? def : it->second;
+    }
+  }
+  auto it = fresh.find(key);
+  return it == fresh.end() ? def : it->second;
 }
 
 void setSetting(const std::string &key, const std::string &value) {
   db().insert("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
               {key, value});
+  std::unique_lock wlk(g_settingsMu);
+  if (g_settingsLoaded) g_settingsCache[key] = value;
 }
 
 bool isSensitiveSetting(const std::string &key) {

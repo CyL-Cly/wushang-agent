@@ -199,6 +199,7 @@ Response ddnsCreate(Request &req) {
                            {zoneRowId, zone.accountId, recordId, name, type, source, iface, std::to_string(interval),
                             enabled ? "1" : "0", std::to_string(now), std::to_string(now)});
   auditLog("dns.ddns.create", "ddns_rule:" + std::to_string(id), "ok", type + " " + name + " " + source, &req);
+  dns::notifyAutomationScheduler();
   return Response::ok(ddnsJson(ddnsRow(id)));
 }
 
@@ -227,6 +228,7 @@ Response ddnsUpdate(Request &req) {
                std::to_string(id)});
   auditLog("dns.ddns.update", "ddns_rule:" + std::to_string(id), "ok",
            source + " 每 " + std::to_string(interval) + " 秒", &req);
+  dns::notifyAutomationScheduler();
   return Response::ok(ddnsJson(ddnsRow(id)));
 }
 
@@ -236,6 +238,7 @@ Response ddnsDelete(Request &req) {
   db().insert("DELETE FROM ddns_rules WHERE id=?", {std::to_string(id)});
   db().insert("DELETE FROM ddns_history WHERE rule_id=?", {std::to_string(id)});
   auditLog("dns.ddns.delete", "ddns_rule:" + std::to_string(id), "ok", "", &req);
+  dns::notifyAutomationScheduler();
   return Response::ok();
 }
 
@@ -436,6 +439,7 @@ Response failoverCreate(Request &req) {
        "unknown", std::to_string(now), std::to_string(now)});
   auditLog("dns.failover.create", "failover_rule:" + std::to_string(id), "ok",
            in.type + " " + in.name + " 主 " + in.primaryIp + " 备 " + std::to_string(in.backups.size()) + " 个", &req);
+  dns::notifyAutomationScheduler();
   return Response::ok(failoverJson(failoverRow(id)));
 }
 
@@ -463,6 +467,7 @@ Response failoverUpdate(Request &req) {
                in.autoFailback ? "1" : "0", in.mode, in.enabled ? "1" : "0", active,
                std::to_string(util::nowSec()), std::to_string(id)});
   auditLog("dns.failover.update", "failover_rule:" + std::to_string(id), "ok", "", &req);
+  dns::notifyAutomationScheduler();
   return Response::ok(failoverJson(failoverRow(id)));
 }
 
@@ -473,6 +478,7 @@ Response failoverDelete(Request &req) {
   db().insert("DELETE FROM failover_history WHERE rule_id=?", {std::to_string(id)});
   db().insert("DELETE FROM health_checks WHERE rule_id=?", {std::to_string(id)});
   auditLog("dns.failover.delete", "failover_rule:" + std::to_string(id), "ok", "", &req);
+  dns::notifyAutomationScheduler();
   return Response::ok();
 }
 

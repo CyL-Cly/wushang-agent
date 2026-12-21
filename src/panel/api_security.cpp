@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <unistd.h>
 
@@ -13,6 +14,30 @@ namespace panel {
 namespace {
 
 bool hasUfw() { return access("/usr/sbin/ufw", X_OK) == 0 || access("/usr/bin/ufw", X_OK) == 0; }
+
+struct SecurityOverviewCache {
+  std::mutex mu;
+  Json data;
+  int64_t atMs = 0;
+};
+
+SecurityOverviewCache &securityOverviewCache() {
+  static SecurityOverviewCache c;
+  return c;
+}
+
+void invalidateSecurityOverviewCache() {
+  auto &c = securityOverviewCache();
+  std::lock_guard lk(c.mu);
+  c.data = Json();
+  c.atMs = 0;
+}
+
+bool firewallActiveFast() {
+  if (!hasUfw()) return false;
+  auto r = util::execEnv({"ufw", "status"}, {{"LC_ALL", "C"}}, 10);
+  return r.out.find("Status: active") != std::string::npos;
+}
 
 util::ExecResult run(const std::vector<std::string> &args, const std::map<std::string, std::string> &env = {},
                      int timeout = 30) {
@@ -140,6 +165,7 @@ Response fwRuleAdd(Request &req) {
   }
   auto r = run(args, {{"LC_ALL", "C"}}, 30);
   check(r.code == 0, "ufw 执行失败：" + util::trim(r.out));
+  invalidateSecurityOverviewCache();
   Json data = firewallStatus();
   data["output"] = util::trim(r.out);
   return Response::ok(data);
@@ -154,6 +180,7 @@ Response fwRuleDelete(Request &req) {
     if (!isdigit((unsigned char)c)) fail("规则编号无效");
   auto r = run({"ufw", "--force", "delete", num}, {{"LC_ALL", "C"}}, 30);
   check(r.code == 0, "ufw 执行失败：" + util::trim(r.out));
+  invalidateSecurityOverviewCache();
   Json data = firewallStatus();
   data["output"] = util::trim(r.out);
   return Response::ok(data);
@@ -165,6 +192,7 @@ Response fwToggle(Request &req) {
   bool enable = body.at("enable").asBool();
   auto r = run({"ufw", "--force", enable ? "enable" : "disable"}, {{"LC_ALL", "C"}}, 30);
   check(r.code == 0, "ufw 执行失败：" + util::trim(r.out));
+  invalidateSecurityOverviewCache();
   Json data = firewallStatus();
   data["output"] = util::trim(r.out);
   return Response::ok(data);
@@ -177,6 +205,7 @@ Response fwDefault(Request &req) {
   check(policy == "allow" || policy == "deny" || policy == "reject", "默认策略无效");
   auto r = run({"ufw", "default", policy, "incoming"}, {{"LC_ALL", "C"}}, 15);
   check(r.code == 0, "ufw 执行失败：" + util::trim(r.out));
+  invalidateSecurityOverviewCache();
   return Response::ok(firewallStatus());
 }
 
@@ -326,6 +355,7 @@ Response sshSet(Request &req) {
   }
   auto r = run({"systemctl", "reload", "ssh"}, {}, 15);
   if (r.code != 0) r = run({"systemctl", "reload", "sshd"}, {}, 15);
+  invalidateSecurityOverviewCache();
   Json data = Json::object();
   data["output"] = util::trim(r.out);
   data["reloaded"] = r.code == 0;
@@ -450,16 +480,30 @@ Response securityScan(Request &req) {
 
 Response securityOverview(Request &req) {
   (void)req;
-  auto fw = firewallStatus();
+  const int64_t nowMs = util::nowMs();
+  {
+    auto &c = securityOverviewCache();
+    std::lock_guard lk(c.mu);
+    if (!c.data.isNull() && nowMs - c.atMs >= 0 && nowMs - c.atMs < 8000) {
+      return Response::ok(c.data);
+    }
+  }
+  const bool installed = hasUfw();
   auto ssh = sshEffective();
   Json data = Json::object();
-  data["firewall_active"] = fw.at("active");
-  data["firewall_installed"] = fw.at("installed");
+  data["firewall_installed"] = installed;
+  data["firewall_active"] = installed ? firewallActiveFast() : false;
   data["ssh_port"] = ssh.port;
   data["ssh_permit_root_login"] = ssh.permitRootLogin;
   data["ssh_password_auth"] = ssh.passwordAuth;
   auto fb = run({"systemctl", "is-active", "fail2ban"}, {}, 5);
   data["fail2ban_active"] = util::trim(fb.out) == "active";
+  {
+    auto &c = securityOverviewCache();
+    std::lock_guard lk(c.mu);
+    c.data = data;
+    c.atMs = util::nowMs();
+  }
   return Response::ok(data);
 }
 
@@ -528,6 +572,7 @@ Response fail2banAction(Request &req) {
   std::string sub = action == "unban" ? "unbanip" : "banip";
   auto r = run({"fail2ban-client", "set", jail, sub, ip}, {}, 15);
   check(r.code == 0, "fail2ban 执行失败：" + util::trim(r.out));
+  invalidateSecurityOverviewCache();
   Json j = Json::object();
   j["output"] = util::trim(r.out);
   return Response::ok(j);

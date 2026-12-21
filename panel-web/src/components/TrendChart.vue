@@ -133,8 +133,15 @@ function render() {
 }
 
 onMounted(async () => {
-  const echarts = await import('echarts')
+  const [echarts, { LineChart }, { GridComponent, TooltipComponent, LegendComponent }, { CanvasRenderer }] =
+    await Promise.all([
+      import('echarts/core'),
+      import('echarts/charts'),
+      import('echarts/components'),
+      import('echarts/renderers'),
+    ])
   if (disposed || !el.value) return
+  echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
   chart = echarts.init(el.value) as unknown as typeof chart
   render()
   ro = new ResizeObserver(() => chart && chart.resize())

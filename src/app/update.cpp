@@ -135,6 +135,96 @@ string download(const Release &release, long timeout) {
     throw std::runtime_error("update checksum mismatch");
   return data;
 }
+void downloadToFile(const Release &release, const fs::path &dest, long timeout) {
+  if (!*platform)
+    throw std::runtime_error("unsupported update platform");
+  struct FileSink {
+    std::ofstream out;
+    EVP_MD_CTX *md = nullptr;
+    size_t received = 0;
+    size_t limit = 0;
+    bool failed = false;
+  } sink;
+  sink.out.open(dest, std::ios::binary | std::ios::trunc);
+  if (!sink.out)
+    throw std::runtime_error("failed to open staging file");
+  sink.md = EVP_MD_CTX_new();
+  if (!sink.md || EVP_DigestInit_ex(sink.md, EVP_sha256(), nullptr) != 1) {
+    if (sink.md) EVP_MD_CTX_free(sink.md);
+    sink.out.close();
+    std::error_code ec;
+    fs::remove(dest, ec);
+    throw std::runtime_error("failed to init sha256");
+  }
+  sink.limit = release.size;
+  auto writeCb = [](char *data, size_t a, size_t b, void *ctx) -> size_t {
+    auto *s = static_cast<FileSink *>(ctx);
+    if (a == 0 || b == 0) return 0;
+    if (b > (s->limit - s->received) / a) {
+      s->failed = true;
+      return 0;
+    }
+    const size_t n = a * b;
+    try {
+      s->out.write(data, std::streamsize(n));
+      if (!s->out || EVP_DigestUpdate(s->md, data, n) != 1) {
+        s->failed = true;
+        return 0;
+      }
+      s->received += n;
+      return n;
+    } catch (...) {
+      s->failed = true;
+      return 0;
+    }
+  };
+  const auto stem = string("wushang-agent-") + platform;
+  const auto url = string(base) + "download/" + releaseTag(release.version) + "/" + stem + ".bin";
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+  auto cleanupFail = [&](const string &msg) {
+    EVP_MD_CTX_free(sink.md);
+    sink.out.close();
+    std::error_code ec;
+    fs::remove(dest, ec);
+    throw std::runtime_error(msg);
+  };
+  if (!handle) cleanupFail("curl init failed");
+  CURL *c = handle.get();
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 4L);
+  curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, static_cast<size_t (*)(char *, size_t, size_t, void *)>(writeCb));
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+  long status = 0;
+  const auto rc = curl_easy_perform(c);
+  if (rc != CURLE_OK || curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200 || sink.failed)
+    cleanupFail("CNB download failed: " + string(curl_easy_strerror(rc)) + " HTTP " + std::to_string(status));
+  sink.out.close();
+  if (!sink.out || sink.received != release.size)
+    cleanupFail("update size mismatch");
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  unsigned int dlen = 0;
+  if (EVP_DigestFinal_ex(sink.md, digest, &dlen) != 1 || dlen != SHA256_DIGEST_LENGTH)
+    cleanupFail("update checksum failed");
+  EVP_MD_CTX_free(sink.md);
+  string hash;
+  hash.reserve(64);
+  for (auto b : digest) {
+    hash += "0123456789abcdef"[b >> 4];
+    hash += "0123456789abcdef"[b & 15];
+  }
+  if (hash != release.sha) {
+    std::error_code ec;
+    fs::remove(dest, ec);
+    throw std::runtime_error("update checksum mismatch");
+  }
+}
 string releaseUrl(const string &version) {
   return string(base) + "tag/" + releaseTag(version);
 }
@@ -187,18 +277,14 @@ int check(bool stage) {
 #endif
   if (fs::space(dest.parent_path()).available < release.size + 1048576)
     throw std::runtime_error("insufficient free space");
-  const auto data = download(release, 120);
-  if (!setup::autoUpdate(cfg))
-    return 0;
   // Only the service installer invokes this in a protected program directory.
   if (fs::is_symlink(dest) || fs::exists(dest))
     throw std::runtime_error("staging path busy");
-  std::ofstream out(dest, std::ios::binary);
-  out.write(data.data(), data.size());
-  out.close();
-  if (!out) {
-    fs::remove(dest);
-    throw std::runtime_error("failed to stage update");
+  downloadToFile(release, dest, 120);
+  if (!setup::autoUpdate(cfg)) {
+    std::error_code ec;
+    fs::remove(dest, ec);
+    return 0;
   }
   std::cout << release.version << std::endl;
   return 10;

@@ -188,20 +188,24 @@ void registerSyncTaskKind() {
       true);
 }
 
+void runSyncPass() {
+  try {
+    for (auto &r : db().query("SELECT id FROM dns_accounts ORDER BY id")) {
+      SyncSummary summary;
+      std::string err;
+      syncAccount(r.get("id"), summary, err);
+    }
+  } catch (...) {
+  }
+}
+
 void startSyncScheduler() {
   if (g_schedulerStarted.exchange(true)) return;
   std::thread([]() {
     // First pass shortly after start, then every six hours.
     std::this_thread::sleep_for(std::chrono::seconds(60));
     while (true) {
-      try {
-        for (auto &r : db().query("SELECT id FROM dns_accounts ORDER BY id")) {
-          SyncSummary summary;
-          std::string err;
-          syncAccount(r.get("id"), summary, err);
-        }
-      } catch (...) {
-      }
+      runSyncPass();
       std::this_thread::sleep_for(std::chrono::hours(6));
     }
   }).detach();

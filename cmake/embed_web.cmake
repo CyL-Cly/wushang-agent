@@ -1,10 +1,13 @@
 # Generates panel_web_embed.cpp from the built Vue frontend (panel-web/dist) so
 # every JS/CSS/font chunk can be served from the single C++ binary.
+# Text assets > 512 bytes are pre-compressed with gzip -9 -n at build time so the
+# runtime serves them zero-copy with zero heap cache.
 # Usage: cmake -DSRC_DIR=... -DOUT=... -P embed_web.cmake
 if(NOT EXISTS "${SRC_DIR}/dist/index.html")
   message(FATAL_ERROR "panel-web/dist/index.html 不存在：请先在 panel-web 目录执行 npm ci && npm run build 生成前端产物")
 endif()
 
+find_program(GZIP_BIN gzip)
 file(GLOB_RECURSE ASSET_FILES RELATIVE "${SRC_DIR}/dist" "${SRC_DIR}/dist/*")
 list(SORT ASSET_FILES)
 
@@ -12,13 +15,14 @@ file(WRITE "${OUT}" "// Generated from panel-web/dist by cmake/embed_web.cmake -
 
 set(index 0)
 set(entries "")
+set(tmp_gz "${OUT}.tmp.gz")
+set(total_raw 0)
+set(total_embed 0)
 foreach(rel ${ASSET_FILES})
   if(IS_DIRECTORY "${SRC_DIR}/dist/${rel}")
     continue()
   endif()
-  # 注意：get_filename_component(... EXT) 返回的是"最长扩展名"（从第一个点开始），
-  # 像 TrendChart.vue_vue_type_script_setup_true_lang-xxx.js 这种带多个点的产物会被误判；
-  # 这里只取最后一个点之后的后缀。
+  # 只取最后一个点之后的后缀（避免带多个点的产物名被误判）。
   string(REGEX MATCH "\\.[^./]*$" ext "${rel}")
   string(TOLOWER "${ext}" ext)
   set(mime "application/octet-stream")
@@ -60,13 +64,35 @@ foreach(rel ${ASSET_FILES})
     set(mime "text/plain; charset=utf-8")
     set(compressible 1)
   endif()
-  file(READ "${SRC_DIR}/dist/${rel}" hex HEX)
+  set(src_file "${SRC_DIR}/dist/${rel}")
+  file(SIZE "${src_file}" raw_size)
+  set(embed_file "${src_file}")
+  set(embed_size "${raw_size}")
+  set(precompressed 0)
+  if(compressible AND raw_size GREATER 512 AND GZIP_BIN)
+    execute_process(
+      COMMAND "${GZIP_BIN}" -9 -n -c "${src_file}"
+      OUTPUT_FILE "${tmp_gz}"
+      RESULT_VARIABLE gz_rc)
+    if(gz_rc EQUAL 0 AND EXISTS "${tmp_gz}")
+      file(SIZE "${tmp_gz}" gz_size)
+      if(gz_size GREATER 0 AND gz_size LESS raw_size)
+        set(embed_file "${tmp_gz}")
+        set(embed_size "${gz_size}")
+        set(precompressed 1)
+      endif()
+    endif()
+  endif()
+  file(READ "${embed_file}" hex HEX)
   string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
   file(APPEND "${OUT}" "const unsigned char kAsset${index}[] = {${bytes}0x00};\n")
   file(APPEND "${OUT}" "const unsigned long kAsset${index}Size = sizeof(kAsset${index}) - 1;\n")
-  string(APPEND entries "  {\"/${rel}\", \"${mime}\", kAsset${index}, kAsset${index}Size, ${compressible}},\n")
+  string(APPEND entries "  {\"/${rel}\", \"${mime}\", kAsset${index}, kAsset${index}Size, ${raw_size}UL, ${precompressed}},\n")
+  math(EXPR total_raw "${total_raw} + ${raw_size}")
+  math(EXPR total_embed "${total_embed} + ${embed_size}")
   math(EXPR index "${index} + 1")
 endforeach()
+file(REMOVE "${tmp_gz}")
 
 file(APPEND "${OUT}" "} // namespace\n\nconst WebAsset kAssets[] = {\n${entries}};\nconst int kAssetCount = ${index};\n} // namespace panel::web\n")
-message(STATUS "Embedded ${index} panel web assets")
+message(STATUS "Embedded ${index} panel web assets (raw=${total_raw} bytes, embedded=${total_embed} bytes)")

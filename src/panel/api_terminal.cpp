@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -66,16 +67,34 @@ void handleTerminalWs(Conn &conn, const Request &req) {
     wsSend(conn, j.dump(), 1);
   };
 
+  int childPidFd = -1;
+#if defined(SYS_pidfd_open)
+  childPidFd = int(::syscall(SYS_pidfd_open, pid, 0));
+#endif
+
   bool alive = true;
   while (alive) {
-    struct pollfd fds[2];
-    fds[0].fd = master;
-    fds[0].events = POLLIN;
-    fds[1].fd = conn.fd;
-    fds[1].events = POLLIN;
+    struct pollfd fds[3];
+    nfds_t nfds = 0;
+    fds[nfds].fd = master;
+    fds[nfds].events = POLLIN;
+    int masterIdx = int(nfds++);
     bool sslPending = conn.ssl && SSL_pending(conn.ssl) > 0;
-    int pr = poll(fds, sslPending ? 1 : 2, 100);
-    if (pr > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+    int clientIdx = -1;
+    if (!sslPending) {
+      fds[nfds].fd = conn.fd;
+      fds[nfds].events = POLLIN;
+      clientIdx = int(nfds++);
+    }
+    int pidIdx = -1;
+    if (childPidFd >= 0) {
+      fds[nfds].fd = childPidFd;
+      fds[nfds].events = POLLIN;
+      pidIdx = int(nfds++);
+    }
+    int timeoutMs = sslPending ? 0 : (childPidFd >= 0 ? -1 : 500);
+    int pr = poll(fds, nfds, timeoutMs);
+    if (pr > 0 && (fds[masterIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
       char buf[8192];
       ssize_t n = ::read(master, buf, sizeof buf);
       if (n > 0) {
@@ -84,7 +103,7 @@ void handleTerminalWs(Conn &conn, const Request &req) {
         break;
       }
     }
-    if ((pr > 0 && fds[1].fd >= 0 && (fds[1].revents & POLLIN)) || (pr > 0 && sslPending)) {
+    if ((clientIdx >= 0 && pr > 0 && (fds[clientIdx].revents & POLLIN)) || sslPending) {
       std::string payload;
       int op = wsRecv(conn, payload);
       if (op == -1) break;
@@ -123,16 +142,18 @@ void handleTerminalWs(Conn &conn, const Request &req) {
         }
       }
     }
-    int status = 0;
-    pid_t w = waitpid(pid, &status, WNOHANG);
-    if (w == pid) {
-      // drain remaining pty output
-      char buf[8192];
-      ssize_t n;
-      while ((n = ::read(master, buf, sizeof buf)) > 0) sendOutput(buf, size_t(n));
-      break;
+    if (childPidFd < 0 || (pidIdx >= 0 && pr > 0 && (fds[pidIdx].revents & (POLLIN | POLLHUP | POLLERR)))) {
+      int status = 0;
+      pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+        char buf[8192];
+        ssize_t n;
+        while ((n = ::read(master, buf, sizeof buf)) > 0) sendOutput(buf, size_t(n));
+        break;
+      }
     }
   }
+  if (childPidFd >= 0) ::close(childPidFd);
   ::close(master);
   kill(pid, SIGHUP);
   ::kill(pid, SIGKILL);

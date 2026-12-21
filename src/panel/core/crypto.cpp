@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace panel::crypto {
 
@@ -393,13 +396,28 @@ bool importRecoveryPackage(const std::string &package, const std::string &passph
 
 // ------------------------- password hashing -------------------------
 
+namespace {
+// Serialize Argon2id (64 MiB working set) so concurrent login bursts cannot OOM small VPS hosts.
+std::mutex g_argonMu;
+void trimAfterArgon() {
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+}
+} // namespace
+
 std::string hashPassword(const std::string &password) {
   std::string salt = randomBytes(kArgonSaltLen);
   size_t encodedLen = argon2_encodedlen(kArgonTime, kArgonMemoryKiB, kArgonParallel, kArgonSaltLen, kArgonHashLen,
                                         Argon2_id);
   std::string encoded(encodedLen + 1, '\0');
-  int rc = argon2id_hash_encoded(kArgonTime, kArgonMemoryKiB, kArgonParallel, password.data(), password.size(),
-                                 salt.data(), salt.size(), kArgonHashLen, encoded.data(), encoded.size());
+  int rc = ARGON2_OK;
+  {
+    std::lock_guard<std::mutex> lock(g_argonMu);
+    rc = argon2id_hash_encoded(kArgonTime, kArgonMemoryKiB, kArgonParallel, password.data(), password.size(),
+                               salt.data(), salt.size(), kArgonHashLen, encoded.data(), encoded.size());
+    trimAfterArgon();
+  }
   if (rc != ARGON2_OK) throw std::runtime_error(std::string("argon2id failed: ") + argon2_error_message(rc));
   encoded.resize(std::strlen(encoded.c_str()));
   return encoded;
@@ -432,7 +450,12 @@ bool verifyLegacyPbkdf2(const std::string &password, const std::string &stored) 
 bool verifyPassword(const std::string &password, const std::string &stored) {
   if (stored.empty() || password.empty()) return false;
   if (util::startsWith(stored, "$argon2id$")) {
-    int rc = argon2id_verify(stored.c_str(), password.data(), password.size());
+    int rc = ARGON2_OK;
+    {
+      std::lock_guard<std::mutex> lock(g_argonMu);
+      rc = argon2id_verify(stored.c_str(), password.data(), password.size());
+      trimAfterArgon();
+    }
     return rc == ARGON2_OK;
   }
   return verifyLegacyPbkdf2(password, stored);

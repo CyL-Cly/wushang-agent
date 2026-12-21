@@ -1,4 +1,5 @@
 // Panel unit tests: crypto primitives, secret redaction and entry validation.
+#include "agent.hpp"
 #include "audit.hpp"
 #include "api.hpp"
 #include "auth.hpp"
@@ -30,11 +31,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <set>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <zlib.h>
 
 using namespace panel;
 
@@ -3002,4 +3006,347 @@ TEST(PanelUpdate, StandardPanelServiceUnitDetection) {
   EXPECT_FALSE(isStandardPanelServiceUnit(
       "[Service]\nExecStart=/opt/wushang-agent\n"));
   EXPECT_FALSE(isStandardPanelServiceUnit(""));
+}
+
+// ------------------------- performance & memory optimizations -------------------------
+
+TEST(PanelJson, VariantRoundTripAndMemoryFootprint) {
+  static_assert(sizeof(Json) <= 48, "Json node must stay <= 48 bytes");
+  Json root = Json::object();
+  root["int"] = int64_t(42);
+  root["neg"] = int64_t(-9876543210LL);
+  root["dbl"] = 3.14159;
+  root["bool"] = true;
+  root["null"] = Json();
+  root["esc"] = std::string("a\"b\\c\nd\te\x01f");
+  Json arr = Json::array();
+  arr.push(1);
+  arr.push("two");
+  Json nested = Json::object();
+  nested["k"] = "v";
+  arr.push(nested);
+  root["arr"] = arr;
+
+  // Deep copy independence
+  Json copy = root;
+  copy["arr"][2]["k"] = "changed";
+  EXPECT_EQ(root.at("arr").arr()[2].at("k").str(), "v");
+  EXPECT_EQ(copy.at("arr").arr()[2].at("k").str(), "changed");
+
+  std::string dumped = root.dump();
+  Json parsed = Json::parse(dumped);
+  EXPECT_EQ(parsed.at("int").asInt(), 42);
+  EXPECT_EQ(parsed.at("neg").asInt(), -9876543210LL);
+  EXPECT_NEAR(parsed.at("dbl").asDouble(), 3.14159, 1e-5);
+  EXPECT_TRUE(parsed.at("bool").asBool());
+  EXPECT_TRUE(parsed.at("null").isNull());
+  EXPECT_EQ(parsed.at("esc").str(), std::string("a\"b\\c\nd\te\x01f"));
+  EXPECT_EQ(parsed.at("arr").size(), 3u);
+  EXPECT_EQ(parsed.at("arr").arr()[2].at("k").str(), "v");
+}
+
+TEST(PanelStore, SettingsCacheInvalidatesOnUpdateAndReopen) {
+  ensureDb();
+  const std::string key = "perf_test_setting_key";
+  setSetting(key, "alpha");
+  EXPECT_EQ(getSetting(key), "alpha");
+  // Raw SQL mutation must invalidate cache via maybeInvalidateBySql.
+  db().insert("UPDATE settings SET value=? WHERE key=?", {"beta", key});
+  EXPECT_EQ(getSetting(key), "beta");
+  invalidateSettingsCache();
+  EXPECT_EQ(getSetting(key), "beta");
+  db().insert("DELETE FROM settings WHERE key=?", {key});
+  EXPECT_EQ(getSetting(key, "missing"), "missing");
+}
+
+TEST(PanelAuth, SessionCacheInvalidatesOnRevokeAndDisable) {
+  ensureDb();
+  const std::string user = "perf_cache_user";
+  db().insert("DELETE FROM auth_sessions WHERE user=?", {user});
+  db().insert("DELETE FROM users WHERE name=?", {user});
+  db().insert("INSERT INTO users(name,password,role,created,disabled) VALUES(?,?,?,?,0)",
+              {user, "placeholder", "admin", std::to_string(util::nowSec())});
+
+  Request req;
+  req.remote_ip = "127.0.0.1";
+  std::string tok1 = auth::createSession(user, req);
+  req.headers["authorization"] = "Bearer " + tok1;
+  EXPECT_TRUE(auth::sessionFromRequest(req).ok);
+  // Warm cache hit
+  EXPECT_TRUE(auth::sessionFromRequest(req).ok);
+
+  // Disabling user must invalidate cached session.
+  db().insert("UPDATE users SET disabled=1 WHERE name=?", {user});
+  EXPECT_FALSE(auth::sessionFromRequest(req).ok);
+
+  // Re-enable, create new session, revoke it via destroySession.
+  db().insert("UPDATE users SET disabled=0 WHERE name=?", {user});
+  std::string tok2 = auth::createSession(user, req);
+  req.headers["authorization"] = "Bearer " + tok2;
+  EXPECT_TRUE(auth::sessionFromRequest(req).ok);
+  auth::destroySession(tok2);
+  EXPECT_FALSE(auth::sessionFromRequest(req).ok);
+
+  db().insert("DELETE FROM auth_sessions WHERE user=?", {user});
+  db().insert("DELETE FROM users WHERE name=?", {user});
+}
+
+TEST(PanelTasks, EvictsFinishedTasksAndOmitsLogInList) {
+  ensureDb();
+  std::vector<std::string> ids;
+  for (int i = 0; i < 15; ++i) {
+    auto t = startTask("perf-evict-" + std::to_string(i), "perf_test", [](Task &task) {
+      task.append("sample log line");
+      return 0;
+    });
+    ASSERT_TRUE(t != nullptr);
+    ids.push_back(t->id);
+  }
+  // Wait for all short tasks to reach terminal state and flush logs to SQLite.
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    bool allDone = true;
+    for (const auto &id : ids) {
+      auto t = findTask(id);
+      if (t) {
+        std::lock_guard lk(t->mu);
+        if (taskStateActive(t->state) || !t->pendingLog.empty() || t->log.find("任务完成") == std::string::npos) {
+          allDone = false;
+          break;
+        }
+      }
+    }
+    if (allDone) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  auto list = listTasks();
+  bool sawAny = false;
+  for (const auto &item : list) {
+    if (util::startsWith(item.at("name").str(), "perf-evict-")) {
+      sawAny = true;
+      EXPECT_TRUE(item.at("log").str().empty());
+    }
+  }
+  EXPECT_TRUE(sawAny);
+
+  // Retain at most 10 newest finished tasks in memory.
+  pruneFinishedTasks(util::nowSec());
+  size_t remainingInMem = 0;
+  for (const auto &id : ids) {
+    if (findTask(id) != nullptr) ++remainingInMem;
+  }
+  EXPECT_LE(remainingInMem, 10u);
+
+  // Evicting older than 300s drops all remaining finished tasks from memory
+  // while keeping SQLite details readable.
+  pruneFinishedTasks(util::nowSec() + 600);
+  size_t afterAgeEvict = 0;
+  for (const auto &id : ids) {
+    if (findTask(id) != nullptr) ++afterAgeEvict;
+  }
+  EXPECT_EQ(afterAgeEvict, 0u);
+  Json detail = taskDetailJson(ids.front());
+  EXPECT_TRUE(detail.isObject());
+  EXPECT_FALSE(detail.at("log").str().empty());
+
+  db().insert("DELETE FROM task_logs WHERE task_id IN (SELECT id FROM tasks WHERE kind='perf_test')", {});
+  db().insert("DELETE FROM tasks WHERE kind='perf_test'", {});
+}
+
+TEST(PanelMonitor, HistoryDownsamplingAndOnDemandProcesses) {
+  ensureDb();
+  const int64_t now = util::nowSec();
+  db().exec("DELETE FROM monitor");
+  db().transaction([&] {
+    for (int i = 0; i < 600; ++i) {
+      db().insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?,?,?,?,?,?,?,?)",
+                  {std::to_string(now - i * 120), "12.5", "1000.0", "10.0", "20.0", "0.5", "1.0", "2.0"});
+    }
+  });
+  Json downsampled = historyJson(1440, 120);
+  EXPECT_GT(downsampled.size(), 0u);
+  EXPECT_LE(downsampled.size(), 125u);
+  Json raw = historyJson(1440, 0);
+  EXPECT_GE(raw.size(), 600u);
+
+  size_t total = 0;
+  Json procs = processListQueryJson("", "pid", 5, &total);
+  EXPECT_GE(total, 1u);
+  EXPECT_LE(procs.size(), 5u);
+  EXPECT_TRUE(procs.isArray());
+}
+
+TEST(PanelMonitor, VisibilityAndDashboardSubscriptionCadence) {
+  agent::setDashboardSubscriptionHook(notifyMonitorCadence);
+  updatePanelPresence("tab-vis-1", false);
+  EXPECT_EQ(agent::activeDashboardSubscriptions(), 0u);
+  EXPECT_FALSE(monitorIsActiveCadence());
+
+  updatePanelPresence("tab-vis-1", true);
+  EXPECT_TRUE(monitorIsActiveCadence());
+  updatePanelPresence("tab-vis-1", false);
+  EXPECT_FALSE(monitorIsActiveCadence());
+
+  {
+    agent::Collector c;
+    ws2::Subscription sub;
+    sub.add_topics("processes");
+    sub.set_seconds(3);
+    c.subscribe(sub);
+    EXPECT_GE(agent::activeDashboardSubscriptions(), 1u);
+    EXPECT_TRUE(monitorIsActiveCadence());
+  }
+  EXPECT_EQ(agent::activeDashboardSubscriptions(), 0u);
+  EXPECT_FALSE(monitorIsActiveCadence());
+  agent::setDashboardSubscriptionHook({});
+}
+
+TEST(PanelRouter, StaticAndParamDispatchParity) {
+  Router r;
+  r.add("GET", "/api/t/static", [](Request &) { return Response::text("get-static"); }, false);
+  r.add("POST", "/api/t/static", [](Request &) { return Response::text("post-static"); }, false);
+  r.add("GET", "/api/t/:id/item", [](Request &req) { return Response::text("id=" + req.param("id")); }, false);
+  r.add("DELETE", "/api/t/:id/sub/:sub",
+        [](Request &req) { return Response::text(req.param("id") + ":" + req.param("sub")); }, false);
+
+  Request req;
+  Response resp;
+  bool matched = false;
+
+  req.method = "GET";
+  req.path = "/api/t/static";
+  ASSERT_TRUE(r.dispatch(req, resp, matched));
+  EXPECT_TRUE(matched);
+  EXPECT_EQ(resp.status, 200);
+  EXPECT_EQ(resp.body, "get-static");
+
+  req.method = "POST";
+  req.path = "/api/t/static";
+  ASSERT_TRUE(r.dispatch(req, resp, matched));
+  EXPECT_EQ(resp.body, "post-static");
+
+  req.method = "DELETE";
+  req.path = "/api/t/static";
+  ASSERT_TRUE(r.dispatch(req, resp, matched));
+  EXPECT_TRUE(matched);
+  EXPECT_EQ(resp.status, 405);
+
+  req.method = "GET";
+  req.path = "/api/t/abc123/item";
+  ASSERT_TRUE(r.dispatch(req, resp, matched));
+  EXPECT_EQ(resp.status, 200);
+  EXPECT_EQ(resp.body, "id=abc123");
+
+  req.method = "DELETE";
+  req.path = "/api/t/42/sub/xyz";
+  ASSERT_TRUE(r.dispatch(req, resp, matched));
+  EXPECT_EQ(resp.status, 200);
+  EXPECT_EQ(resp.body, "42:xyz");
+
+  req.method = "GET";
+  req.path = "/api/t/unknown/route/here";
+  EXPECT_FALSE(r.dispatch(req, resp, matched));
+  EXPECT_FALSE(matched);
+}
+
+TEST(PanelHttp, StreamingUploadWritesToDiskWithoutBuffering) {
+  int probe = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(probe, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(::bind(probe, reinterpret_cast<sockaddr *>(&addr), sizeof addr), 0);
+  socklen_t alen = sizeof addr;
+  ASSERT_EQ(::getsockname(probe, reinterpret_cast<sockaddr *>(&addr), &alen), 0);
+  const int port = ntohs(addr.sin_port);
+  ::close(probe);
+
+  const std::string tmpDir = "/tmp/wushang-test-upload-" + std::to_string(::getpid());
+  std::filesystem::remove_all(tmpDir);
+
+  std::string observedPath;
+  bool observedEmptyBody = false;
+  off_t observedSize = -1;
+
+  HttpServer server;
+  server.setStreamCheck([&](Request &req, Response &, std::string &dirOut) {
+    if (req.method == "POST" && req.path == "/upload") {
+      dirOut = tmpDir;
+      return true;
+    }
+    return false;
+  });
+  server.setHandler([&](Request &req) {
+    observedEmptyBody = req.body.empty();
+    observedPath = req.body_file;
+    struct stat st{};
+    if (!req.body_file.empty() && ::stat(req.body_file.c_str(), &st) == 0) observedSize = st.st_size;
+    return Response::ok();
+  });
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", port, "", "", err)) << err;
+
+  const size_t payloadSize = 2u * 1024u * 1024u;
+  int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(sock, 0);
+  ASSERT_EQ(::connect(sock, reinterpret_cast<sockaddr *>(&addr), sizeof addr), 0);
+  std::string hdr = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                    std::to_string(payloadSize) + "\r\nConnection: close\r\n\r\n";
+  ASSERT_EQ(::send(sock, hdr.data(), hdr.size(), 0), ssize_t(hdr.size()));
+  std::string chunk(65536, 'Z');
+  size_t sent = 0;
+  while (sent < payloadSize) {
+    size_t want = std::min(chunk.size(), payloadSize - sent);
+    ssize_t n = ::send(sock, chunk.data(), want, 0);
+    ASSERT_GT(n, 0);
+    sent += size_t(n);
+  }
+  char respBuf[1024];
+  ssize_t got = ::recv(sock, respBuf, sizeof respBuf - 1, 0);
+  ::close(sock);
+  ASSERT_GT(got, 0);
+  respBuf[got] = '\0';
+  EXPECT_NE(std::string(respBuf).find("200 OK"), std::string::npos);
+
+  EXPECT_TRUE(observedEmptyBody);
+  EXPECT_FALSE(observedPath.empty());
+  EXPECT_EQ(observedSize, off_t(payloadSize));
+
+  // Give TempFileGuard a brief moment to unlink after response write completes.
+  for (int i = 0; i < 50 && std::filesystem::exists(observedPath); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(std::filesystem::exists(observedPath));
+
+  server.stop();
+  std::filesystem::remove_all(tmpDir);
+}
+
+TEST(PanelWebAssets, PrecompressedGzipRoundTrip) {
+  std::string sample;
+  for (int i = 0; i < 200; ++i) sample += "wushang-panel-static-asset-payload-" + std::to_string(i) + "\n";
+
+  z_stream dz{};
+  ASSERT_EQ(deflateInit2(&dz, 9, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY), Z_OK);
+  std::string gz(deflateBound(&dz, uLong(sample.size())), '\0');
+  dz.next_in = reinterpret_cast<Bytef *>(sample.data());
+  dz.avail_in = uInt(sample.size());
+  dz.next_out = reinterpret_cast<Bytef *>(gz.data());
+  dz.avail_out = uInt(gz.size());
+  ASSERT_EQ(deflate(&dz, Z_FINISH), Z_STREAM_END);
+  gz.resize(size_t(dz.total_out));
+  deflateEnd(&dz);
+  EXPECT_LT(gz.size(), sample.size());
+
+  z_stream iz{};
+  ASSERT_EQ(inflateInit2(&iz, 15 + 16), Z_OK);
+  std::string out(sample.size(), '\0');
+  iz.next_in = reinterpret_cast<Bytef *>(gz.data());
+  iz.avail_in = uInt(gz.size());
+  iz.next_out = reinterpret_cast<Bytef *>(out.data());
+  iz.avail_out = uInt(out.size());
+  ASSERT_EQ(inflate(&iz, Z_FINISH), Z_STREAM_END);
+  out.resize(size_t(iz.total_out));
+  inflateEnd(&iz);
+  EXPECT_EQ(out, sample);
 }

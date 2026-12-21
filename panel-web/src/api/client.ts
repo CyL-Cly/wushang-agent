@@ -62,12 +62,46 @@ async function parseResponse<T>(res: Response, silent401?: boolean): Promise<T> 
   return (payload.data ?? {}) as T
 }
 
+const TAB_ID = (() => {
+  try {
+    const bytes = new Uint8Array(8)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return Math.random().toString(16).slice(2) + Date.now().toString(16)
+  }
+})()
+
+export function getTabId(): string {
+  return TAB_ID
+}
+
+export function reportPresence(visible: boolean): void {
+  try {
+    void fetch(apiUrl('/api/monitor/presence'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Wushang': '1' },
+      body: JSON.stringify({ tab_id: TAB_ID, visible }),
+      credentials: 'same-origin',
+      keepalive: true,
+    }).catch(() => {
+      // ignore transient network errors on background/unload signals
+    })
+  } catch {
+    // ignore
+  }
+}
+
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const method = (opts.method || 'GET').toUpperCase()
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET') {
     headers['Content-Type'] = 'application/json'
     headers['X-Wushang'] = '1'
+  }
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    headers['X-Panel-Tab'] = TAB_ID
+    headers['X-Panel-Visible'] = '1'
   }
   let res: Response
   try {

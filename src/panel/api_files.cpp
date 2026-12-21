@@ -8,16 +8,120 @@
 #include <fstream>
 #include <grp.h>
 #include <map>
+#include <mutex>
 #include <pwd.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
 namespace panel {
 namespace {
+
+std::mutex g_idCacheMu;
+std::unordered_map<uid_t, std::string> g_uidNameCache;
+std::unordered_map<gid_t, std::string> g_gidNameCache;
+int64_t g_idCacheAt = 0;
+
+std::string lookupUidName(uid_t uid) {
+  int64_t now = util::nowSec();
+  {
+    std::lock_guard lk(g_idCacheMu);
+    if (now - g_idCacheAt > 300 || g_uidNameCache.size() > 1024) {
+      g_uidNameCache.clear();
+      g_gidNameCache.clear();
+      g_idCacheAt = now;
+    }
+    auto it = g_uidNameCache.find(uid);
+    if (it != g_uidNameCache.end()) return it->second;
+  }
+  struct passwd pwd{}, *res = nullptr;
+  char buf[4096];
+  std::string name = (getpwuid_r(uid, &pwd, buf, sizeof buf, &res) == 0 && res && res->pw_name)
+                         ? std::string(res->pw_name)
+                         : std::to_string(uid);
+  std::lock_guard lk(g_idCacheMu);
+  g_uidNameCache.emplace(uid, name);
+  return name;
+}
+
+std::string lookupGidName(gid_t gid) {
+  int64_t now = util::nowSec();
+  {
+    std::lock_guard lk(g_idCacheMu);
+    if (now - g_idCacheAt > 300 || g_gidNameCache.size() > 1024) {
+      g_uidNameCache.clear();
+      g_gidNameCache.clear();
+      g_idCacheAt = now;
+    }
+    auto it = g_gidNameCache.find(gid);
+    if (it != g_gidNameCache.end()) return it->second;
+  }
+  struct group grp{}, *res = nullptr;
+  char buf[4096];
+  std::string name = (getgrgid_r(gid, &grp, buf, sizeof buf, &res) == 0 && res && res->gr_name)
+                         ? std::string(res->gr_name)
+                         : std::to_string(gid);
+  std::lock_guard lk(g_idCacheMu);
+  g_gidNameCache.emplace(gid, name);
+  return name;
+}
+
+bool moveFileAtomicStream(const std::string &src, const std::string &dest, int mode, int64_t &sizeOut) {
+  struct stat st{};
+  if (::stat(src.c_str(), &st) != 0) return false;
+  sizeOut = int64_t(st.st_size);
+  int fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    ::fsync(fd);
+    ::close(fd);
+  }
+  ::chmod(src.c_str(), mode_t(mode));
+  if (::rename(src.c_str(), dest.c_str()) == 0) return true;
+  if (errno != EXDEV) return false;
+  std::string tmp = dest + ".tmp." + util::randomHex(4);
+  int inFd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
+  if (inFd < 0) return false;
+  int outFd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode_t(mode));
+  if (outFd < 0) {
+    ::close(inFd);
+    return false;
+  }
+  char buf[65536];
+  ssize_t n;
+  bool ok = true;
+  while ((n = ::read(inFd, buf, sizeof buf)) > 0) {
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t w = ::write(outFd, buf + off, size_t(n - off));
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) {
+        ok = false;
+        break;
+      }
+      off += w;
+    }
+    if (!ok) break;
+  }
+  if (n < 0) ok = false;
+  if (ok) ::fsync(outFd);
+  ::close(inFd);
+  ::close(outFd);
+  if (!ok) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  ::chmod(tmp.c_str(), mode_t(mode));
+  if (::rename(tmp.c_str(), dest.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  ::unlink(src.c_str());
+  return true;
+}
 
 std::string cleanPath(const std::string &in) {
   std::string p = util::trim(in);
@@ -53,10 +157,8 @@ Json entryJson(const std::string &path, const std::string &name, const struct st
   j["mode"] = int64_t(st.st_mode & 07777);
   j["perm"] = permString(st.st_mode);
   j["mtime"] = int64_t(st.st_mtime);
-  struct passwd *pw = getpwuid(st.st_uid);
-  struct group *gr = getgrgid(st.st_gid);
-  j["owner"] = pw ? pw->pw_name : std::to_string(st.st_uid);
-  j["group"] = gr ? gr->gr_name : std::to_string(st.st_gid);
+  j["owner"] = lookupUidName(st.st_uid);
+  j["group"] = lookupGidName(st.st_gid);
   j["uid"] = int64_t(st.st_uid);
   j["gid"] = int64_t(st.st_gid);
   return j;
@@ -410,10 +512,18 @@ Response filesUpload(Request &req) {
   check(util::isDir(dir), "上传目录不存在");
   std::string dest = dir + "/" + name;
   if (req.queryParam("overwrite") != "1") check(!util::exists(dest), "目标文件已存在：" + name);
-  check(util::writeFileAtomic(dest, req.body, 0644), "写入文件失败（磁盘空间或权限不足）");
+  int64_t uploadedSize = 0;
+  if (!req.body_file.empty()) {
+    bool moved = moveFileAtomicStream(req.body_file, dest, 0644, uploadedSize);
+    check(moved, "写入文件失败（磁盘空间或权限不足）");
+    req.body_file.clear();
+  } else {
+    check(util::writeFileAtomic(dest, req.body, 0644), "写入文件失败（磁盘空间或权限不足）");
+    uploadedSize = int64_t(req.body.size());
+  }
   Json data = Json::object();
   data["path"] = dest;
-  data["size"] = int64_t(req.body.size());
+  data["size"] = uploadedSize;
   return Response::ok(data);
 }
 

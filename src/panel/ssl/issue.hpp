@@ -69,4 +69,10 @@ void startRenewalScheduler();
 // Registers the "ssl-issue" task kind so restarts can resume certificate work.
 void registerSslTaskKind();
 
+// Cleans up leftover issuance scripts from earlier crashes.
+void cleanupStaleIssueScripts();
+
+// Runs a single renewal & expiry-alert check pass (updates `lastScan` when a full scan runs).
+void runRenewalPass(int64_t &lastScan);
+
 } // namespace panel::ssl

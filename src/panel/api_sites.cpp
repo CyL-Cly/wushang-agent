@@ -3,6 +3,7 @@
 #include "core/audit.hpp"
 #include "dns/automation.hpp"
 #include "dns/records.hpp"
+#include "monitor.hpp"
 #include "sites/baota.hpp"
 #include "sites/model.hpp"
 #include "sites/proxy.hpp"
@@ -10,12 +11,15 @@
 #include "sites/settings.hpp"
 #include "sites/waf.hpp"
 #include "sites/web.hpp"
+#include "ssl/cert.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <curl/curl.h>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -149,6 +153,7 @@ Response siteTakeover(Request &req) {
   auto target = "baota:" + std::to_string(id);
   try {
     auto result = takeOverBaota(id, body.at("name").str(), detectWebServer(), req.user);
+    invalidateSiteCountsCache();
     auditLog("site.takeover", target, "ok", result.at("name").str(), &req);
     return Response::ok(result);
   } catch (const std::exception &e) {
@@ -560,6 +565,7 @@ Response sitesSelftest(Request &req) {
   data["url"] = "http://" + domain + "/";
   if (keep) {
     data["kept"] = true;
+    invalidateSiteCountsCache();
     addStep("keep", "保留测试资源", true, "已保留站点与 DNS 记录：" + data["url"].str(), util::nowMs());
     auditLog("site.selftest", "site:" + std::to_string(siteId), "ok", domain + " 建站实测（保留）", &req);
     return finish();
@@ -573,6 +579,7 @@ Response sitesSelftest(Request &req) {
     ::unlink(siteFile(ws, s.name).c_str());
     ::unlink(htpasswdFile(ws, s.name).c_str());
     deleteSite(s.id);
+    invalidateSiteCountsCache();
     util::execArgs({"rm", "-rf", certsDir() + "/" + s.name}, 10);
     reloadWeb(ws);
     data["site_id"] = 0;
@@ -647,6 +654,7 @@ Response sitesCreate(Request &req) {
   }
   insertSite(s);
   applySite(s, ws);
+  invalidateSiteCountsCache();
   recordSiteHistory(ws, s, "create", req.user);
   Json j = siteJson(s);
   // Optional DNS linkage: create A / AAAA records for every site domain that
@@ -702,6 +710,7 @@ Response sitesUpdate(Request &req) {
   }
   updateSite(s);
   applySite(s, ws);
+  invalidateSiteCountsCache();
   recordSiteHistory(ws, s, "update", req.user);
   return Response::ok(siteJson(s));
 }
@@ -716,10 +725,12 @@ Response sitesAction(Request &req) {
     s.enabled = 1;
     db().insert("UPDATE sites SET enabled=1 WHERE id=?", {std::to_string(s.id)});
     applySite(s, ws);
+    invalidateSiteCountsCache();
   } else if (action == "disable") {
     s.enabled = 0;
     db().insert("UPDATE sites SET enabled=0 WHERE id=?", {std::to_string(s.id)});
     applySite(s, ws);
+    invalidateSiteCountsCache();
   } else if (action == "reload") {
     reloadWeb(ws);
   } else if (action == "clear_log") {
@@ -729,6 +740,7 @@ Response sitesAction(Request &req) {
     ::unlink(siteFile(ws, s.name).c_str());
     ::unlink(htpasswdFile(ws, s.name).c_str());
     deleteSite(s.id);
+    invalidateSiteCountsCache();
     util::execArgs({"rm", "-rf", certsDir() + "/" + s.name}, 10);
     reloadWeb(ws);
     data["deleted"] = true;
@@ -941,7 +953,16 @@ Response sitesStats(Request &req) {
   auto s = loadSite(req.param("id"));
   std::string path = std::string(kWebLogs) + "/" + s.name + ".log";
   int64_t total = 0, bytes = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+  constexpr size_t kMaxKeys = 10000;
   std::map<std::string, int64_t> ips, paths, hours, statusCount, uas;
+  auto incCapped = [](std::map<std::string, int64_t> &m, const std::string &key) {
+    auto it = m.find(key);
+    if (it != m.end()) {
+      ++it->second;
+    } else if (m.size() < kMaxKeys) {
+      m.emplace(key, 1);
+    }
+  };
   if (util::exists(path)) {
     std::ifstream in(path, std::ios::binary);
     in.seekg(0, std::ios::end);
@@ -949,49 +970,65 @@ Response sitesStats(Request &req) {
     if (size < 0) size = 0;
     std::streamoff start = size > std::streamoff(8 * 1024 * 1024) ? size - 8 * 1024 * 1024 : 0;
     in.seekg(start);
-    std::string content(size_t(size - start), '\0');
-    in.read(content.data(), std::streamsize(content.size()));
-    content.resize(size_t(in.gcount()));
-    for (auto &line : util::splitLines(content)) {
+    std::string line;
+    if (start > 0) std::getline(in, line); // discard partial leading line
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty()) continue;
       // combined: ip - - [time] "req" status bytes "ref" "ua"
       auto b1 = line.find('[');
-      auto b2 = line.find(']');
+      auto b2 = line.find(']', b1 == std::string::npos ? 0 : b1);
       auto q1 = line.find('"', b2 == std::string::npos ? 0 : b2);
       auto q2 = q1 == std::string::npos ? std::string::npos : line.find('"', q1 + 1);
       if (b1 == std::string::npos || b2 == std::string::npos || q1 == std::string::npos || q2 == std::string::npos)
         continue;
-      std::string ip = util::split(util::trim(line.substr(0, b1)), ' ')[0];
-      std::string tm = line.substr(b1 + 1, b2 - b1 - 1);
-      std::string reqLine = line.substr(q1 + 1, q2 - q1 - 1);
-      std::istringstream rest(line.substr(q2 + 1));
-      int status = 0;
-      int64_t len = 0;
-      rest >> status >> len;
+      size_t ipStart = 0;
+      while (ipStart < b1 && (line[ipStart] == ' ' || line[ipStart] == '\t')) ++ipStart;
+      size_t ipEnd = ipStart;
+      while (ipEnd < b1 && line[ipEnd] != ' ' && line[ipEnd] != '\t') ++ipEnd;
+      std::string ip = line.substr(ipStart, ipEnd - ipStart);
+
+      const char *p = line.c_str() + q2 + 1;
+      char *endp = nullptr;
+      long status = std::strtol(p, &endp, 10);
+      if (endp == p) status = 0;
+      p = endp;
+      long long len = std::strtoll(p, &endp, 10);
+      if (endp == p) len = 0;
+
       total++;
       if (len > 0) bytes += len;
       if (status >= 500) s5++;
       else if (status >= 400) s4++;
       else if (status >= 300) s3++;
       else if (status >= 200) s2++;
-      ips[ip]++;
-      statusCount[std::to_string(status)]++;
-      auto sp1 = reqLine.find(' ');
-      std::string uri = sp1 == std::string::npos ? reqLine : reqLine.substr(sp1 + 1);
-      auto sp2 = uri.find(' ');
-      if (sp2 != std::string::npos) uri = uri.substr(0, sp2);
-      auto qm = uri.find('?');
-      if (qm != std::string::npos) uri = uri.substr(0, qm);
-      paths[uri]++;
+      if (!ip.empty()) incCapped(ips, ip);
+      incCapped(statusCount, std::to_string(status));
+
+      auto sp1 = line.find(' ', q1 + 1);
+      size_t uriStart = (sp1 != std::string::npos && sp1 < q2) ? sp1 + 1 : q1 + 1;
+      auto sp2 = line.find(' ', uriStart);
+      size_t uriEnd = (sp2 != std::string::npos && sp2 < q2) ? sp2 : q2;
+      auto qm = line.find('?', uriStart);
+      if (qm != std::string::npos && qm < uriEnd) uriEnd = qm;
+      incCapped(paths, line.substr(uriStart, uriEnd - uriStart));
+
       // "18/Dec/2026:01:23:45 +0800" -> "Dec 18 01:00"
-      if (tm.size() >= 17) {
-        std::string key = tm.substr(3, 3) + " " + tm.substr(0, 2) + " " + tm.substr(12, 2) + ":00";
-        hours[key]++;
+      if (b2 - b1 - 1 >= 17) {
+        std::string key;
+        key.reserve(12);
+        key.append(line, b1 + 4, 3);
+        key.push_back(' ');
+        key.append(line, b1 + 1, 2);
+        key.push_back(' ');
+        key.append(line, b1 + 13, 2);
+        key.append(":00");
+        incCapped(hours, key);
       }
       auto lq = line.rfind('"');
       if (lq != std::string::npos && lq > q2 + 2) {
         auto prev = line.rfind('"', lq - 1);
-        if (prev != std::string::npos && prev > q2) uas[line.substr(prev + 1, lq - prev - 1)]++;
+        if (prev != std::string::npos && prev > q2) incCapped(uas, line.substr(prev + 1, lq - prev - 1));
       }
     }
   }
@@ -1026,29 +1063,26 @@ Response sitesStats(Request &req) {
 // ------------------------- SSL -------------------------
 
 Json certInfo(const std::string &site) {
-  Json info = Json::object();
   std::string cert = certPath(site);
   if (!util::exists(cert)) return Json();
-  auto r = util::execArgs({"openssl", "x509", "-in", cert, "-noout", "-subject", "-issuer", "-startdate", "-enddate"}, 10);
-  if (r.code != 0) return Json();
+  auto ci = ssl::readCertInfo(cert);
+  if (!ci.valid) return Json();
+  auto fmtGmt = [](int64_t epoch) -> std::string {
+    if (epoch <= 0) return "";
+    struct tm tmv {};
+    time_t t = static_cast<time_t>(epoch);
+    gmtime_r(&t, &tmv);
+    char buf[64];
+    return strftime(buf, sizeof(buf), "%b %e %H:%M:%S %Y GMT", &tmv) > 0 ? std::string(buf) : "";
+  };
   Json o = Json::object();
-  std::string end;
-  for (auto &line : util::splitLines(r.out)) {
-    if (util::startsWith(line, "subject=")) o["subject"] = util::trim(line.substr(8));
-    else if (util::startsWith(line, "issuer=")) o["issuer"] = util::trim(line.substr(7));
-    else if (util::startsWith(line, "notBefore=")) o["not_before"] = util::trim(line.substr(10));
-    else if (util::startsWith(line, "notAfter=")) {
-      o["not_after"] = util::trim(line.substr(9));
-      end = util::trim(line.substr(9));
-    }
-  }
-  if (!end.empty()) {
-    auto er = util::exec("date -d " + util::shellQuote(end) + " +%s", 5);
-    try {
-      if (er.code == 0) o["days_left"] = (std::stoll(util::trim(er.out)) - util::nowSec()) / 86400;
-    } catch (...) {
-    }
-  }
+  if (!ci.subject.empty()) o["subject"] = ci.subject;
+  if (!ci.issuer.empty()) o["issuer"] = ci.issuer;
+  std::string nb = fmtGmt(ci.notBefore);
+  std::string na = fmtGmt(ci.notAfter);
+  if (!nb.empty()) o["not_before"] = nb;
+  if (!na.empty()) o["not_after"] = na;
+  if (ci.notAfter > 0) o["days_left"] = (ci.notAfter - util::nowSec()) / 86400;
   return o;
 }
 

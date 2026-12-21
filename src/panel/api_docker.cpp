@@ -1,6 +1,7 @@
 #include "api.hpp"
 #include <algorithm>
 #include <filesystem>
+#include <mutex>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -46,17 +47,53 @@ bool validId(const std::string &id) {
          id.find("..") == std::string::npos;
 }
 
+struct DockerOverviewCache {
+  std::mutex mu;
+  Json data;
+  int64_t atMs = 0;
+};
+
+DockerOverviewCache &dockerOverviewCache() {
+  static DockerOverviewCache c;
+  return c;
+}
+
+void invalidateDockerOverviewCache() {
+  auto &c = dockerOverviewCache();
+  std::lock_guard lk(c.mu);
+  c.data = Json();
+  c.atMs = 0;
+}
+
 Response dockerOverview(Request &req) {
   (void)req;
+  const int64_t nowMs = util::nowMs();
+  {
+    auto &c = dockerOverviewCache();
+    std::lock_guard lk(c.mu);
+    if (!c.data.isNull() && nowMs - c.atMs >= 0 && nowMs - c.atMs < 5000) {
+      return Response::ok(c.data);
+    }
+  }
   Json data = Json::object();
   std::string bin = dockerBin();
   data["installed"] = !bin.empty();
-  if (bin.empty()) return Response::ok(data);
+  if (bin.empty()) {
+    auto &c = dockerOverviewCache();
+    std::lock_guard lk(c.mu);
+    c.data = data;
+    c.atMs = util::nowMs();
+    return Response::ok(data);
+  }
   auto ver = util::execArgs({"docker", "version", "--format", "{{.Server.Version}}"}, 10);
   data["running"] = ver.code == 0;
   data["version"] = ver.code == 0 ? util::trim(ver.out) : "";
   if (ver.code != 0) {
     data["error"] = util::trim(ver.out);
+    auto &c = dockerOverviewCache();
+    std::lock_guard lk(c.mu);
+    c.data = data;
+    c.atMs = util::nowMs();
     return Response::ok(data);
   }
   auto info = util::execArgs({"docker", "info", "--format",
@@ -84,6 +121,12 @@ Response dockerOverview(Request &req) {
   }
   auto comp = util::execArgs({"docker", "compose", "version"}, 5);
   data["compose"] = comp.code == 0;
+  {
+    auto &c = dockerOverviewCache();
+    std::lock_guard lk(c.mu);
+    c.data = data;
+    c.atMs = util::nowMs();
+  }
   return Response::ok(data);
 }
 
@@ -109,6 +152,7 @@ Response containersAction(Request &req) {
   } else {
     fail("未知操作");
   }
+  invalidateDockerOverviewCache();
   Json j = Json::object();
   j["output"] = util::trim(r.out);
   return Response::ok(j);
@@ -157,6 +201,7 @@ Response containersCreate(Request &req) {
   for (auto &tok : util::split(body.at("cmd").str(), ' ')) args.push_back(tok);
   auto r = util::execArgs(args, 600);
   if (r.code != 0) fail("创建容器失败：" + util::trim(r.out).substr(0, 2000));
+  invalidateDockerOverviewCache();
   Json j = Json::object();
   j["output"] = util::trim(r.out);
   return Response::ok(j);
@@ -217,6 +262,7 @@ Response imagesRemove(Request &req) {
   if (body.at("force").asBool(false)) args.push_back("-f");
   args.push_back(id);
   auto r = dk(args, 60);
+  invalidateDockerOverviewCache();
   Json j = Json::object();
   j["output"] = util::trim(r.out);
   return Response::ok(j);
@@ -304,12 +350,14 @@ Response composeAction(Request &req) {
     util::execArgs(args, 300);
     std::error_code ec;
     fs::remove_all(dir, ec);
+    invalidateDockerOverviewCache();
     j["removed"] = true;
     return Response::ok(j);
   } else {
     fail("未知操作");
   }
   if (r.code != 0) fail("docker compose 失败：" + util::trim(r.out).substr(0, 3000));
+  if (action != "ps") invalidateDockerOverviewCache();
   j["output"] = r.out;
   return Response::ok(j);
 }

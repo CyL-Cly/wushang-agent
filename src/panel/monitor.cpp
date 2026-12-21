@@ -1,29 +1,36 @@
 #include "monitor.hpp"
-#include "api.hpp"
 #include "agent.hpp"
+#include "api.hpp"
 #include "bootstrap.hpp"
 #include "sites/baota.hpp"
+#include "store.hpp"
 #include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <deque>
-#include <filesystem>
+#include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <ifaddrs.h>
-#include <map>
 #include <mutex>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <set>
-#include <sstream>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace panel {
@@ -45,19 +52,169 @@ struct Snap {
   std::vector<IfaceStat> ifaces;
 };
 
+struct ChartPoint {
+  int64_t t = 0;
+  float cpu = 0, memPct = 0;
+  double netIn = 0, netOut = 0;
+};
+
+struct MonitorRecord {
+  int64_t t = 0;
+  double cpu = 0, memUsed = 0, netIn = 0, netOut = 0, load1 = 0, ioRead = 0, ioWrite = 0;
+};
+
+constexpr size_t kChartCap = 60;
+constexpr int64_t kTabLeaseSec = 25;
+constexpr size_t kMaxTabs = 32;
+constexpr int kActiveIntervalSec = 1;
+constexpr int kIdleIntervalSec = 15;
+constexpr size_t kFlushBatchSize = 4;
+
 std::mutex g_mu;
 Snap g_last;
-std::deque<Snap> g_ring;
-std::string g_processesJson = "[]";
-std::atomic<int64_t> g_processesAt{0};
+std::array<ChartPoint, kChartCap> g_chartRing{};
+size_t g_chartHead = 0;
+size_t g_chartCount = 0;
+std::vector<MonitorRecord> g_writeBuf;
+int64_t g_lastRecordAt = 0;
+
+// Presence & cadence control
+std::mutex g_cadenceMu;
+std::condition_variable g_cadenceCv;
+std::unordered_map<std::string, int64_t> g_visibleTabs;
+bool g_monitorStarted = false;
+bool g_monitorStop = false;
+bool g_prevActive = false;
+std::thread g_monitorThread;
+
+// Short-TTL caches for overviewJson()
+std::mutex g_overviewCacheMu;
+Json g_disksCache;
+int64_t g_disksCacheAt = 0;
+std::vector<std::string> g_localAddrsCache;
+int64_t g_localAddrsCacheAt = 0;
+bool g_baotaCountDirty = true;
+bool g_baotaDbPresent = false;
+time_t g_baotaMtime = 0;
+off_t g_baotaSize = 0;
+ino_t g_baotaIno = 0;
+std::vector<std::pair<std::string, bool>> g_baotaCache; // (lowercase name, enabled)
+
+// On-demand process list cache
+struct ProcKey {
+  uint64_t pid = 0;
+  uint64_t born = 0;
+  bool operator==(const ProcKey &o) const { return pid == o.pid && born == o.born; }
+};
+struct ProcKeyHash {
+  size_t operator()(const ProcKey &k) const noexcept {
+    return std::hash<uint64_t>{}(k.pid) ^ (std::hash<uint64_t>{}(k.born) * 0x9e3779b97f4a7c15ULL + 0x9e3779b9ULL);
+  }
+};
+struct ProcMeta {
+  std::string path;
+  std::string user;
+  std::string cmd;
+  uid_t uid = uid_t(-1);
+};
+struct ProcEntry {
+  int64_t pid = 0;
+  int64_t ppid = 0;
+  int64_t threads = 0;
+  int64_t handles = 0;
+  int64_t started = 0;
+  double cpu = 0.0;
+  double mem = 0.0;
+  std::string name;
+  std::string user;
+  std::string status;
+  std::string path;
+  std::string cmd;
+};
+
+std::mutex g_procMu;
+std::vector<ProcEntry> g_procListCache;
+int64_t g_procListAt = 0;
+std::chrono::steady_clock::time_point g_procCpuAt{};
+std::unordered_map<ProcKey, uint64_t, ProcKeyHash> g_procCpuPrev;
+std::unordered_map<ProcKey, ProcMeta, ProcKeyHash> g_procMetaCache;
+std::unordered_map<uid_t, std::string> g_uidCache;
+time_t g_passwdMtime = 0;
+int64_t g_uidCheckAt = 0;
 
 struct HostInfo {
   std::string hostname, os, kernel, arch, cpuModel;
   int cores = 1;
-  uint64_t memTotal = 0;
 };
 HostInfo g_host;
 std::once_flag g_hostOnce;
+
+// ------------------------- zero-alloc file helpers -------------------------
+
+ssize_t readFileBuf(const char *path, char *buf, size_t cap) {
+  if (cap < 2) return -1;
+  int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t total = 0;
+  while (total + 1 < cap) {
+    ssize_t n = ::read(fd, buf + total, cap - 1 - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return -1;
+    }
+    if (n == 0) break;
+    total += size_t(n);
+  }
+  ::close(fd);
+  buf[total] = '\0';
+  return ssize_t(total);
+}
+
+const char *rfindChar(const char *s, size_t n, char ch) {
+  while (n > 0) {
+    --n;
+    if (s[n] == ch) return s + n;
+  }
+  return nullptr;
+}
+
+bool isDigits(const char *s) {
+  if (!s || !*s) return false;
+  for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p)
+    if (*p < '0' || *p > '9') return false;
+  return true;
+}
+
+int countDirEntries(const char *path) {
+  DIR *d = ::opendir(path);
+  if (!d) return 0;
+  int count = 0;
+  while (auto *ent = ::readdir(d)) {
+    if (ent->d_name[0] != '.') ++count;
+  }
+  ::closedir(d);
+  return count;
+}
+
+uint64_t countProcsFast() {
+  DIR *d = ::opendir("/proc");
+  if (!d) return 0;
+  uint64_t count = 0;
+  while (auto *ent = ::readdir(d)) {
+    if (ent->d_name[0] >= '1' && ent->d_name[0] <= '9' && isDigits(ent->d_name)) ++count;
+  }
+  ::closedir(d);
+  return count;
+}
+
+double readUptimeFast() {
+  char buf[128];
+  if (readFileBuf("/proc/uptime", buf, sizeof buf) <= 0) return 0.0;
+  return std::strtod(buf, nullptr);
+}
+
+// ------------------------- host & system samplers -------------------------
 
 HostInfo detectHost() {
   HostInfo h;
@@ -95,88 +252,159 @@ HostInfo detectHost() {
 }
 
 void readMem(Snap &s) {
-  std::ifstream in("/proc/meminfo");
-  std::string k;
-  uint64_t v = 0;
-  std::string unit;
-  std::map<std::string, uint64_t> m;
-  while (in >> k >> v) {
-    std::getline(in, unit);
-    if (!k.empty() && k.back() == ':') k.pop_back();
-    m[k] = v * 1024;
+  char buf[4096];
+  ssize_t n = readFileBuf("/proc/meminfo", buf, sizeof buf);
+  if (n <= 0) return;
+  uint64_t memTotal = 0, memFree = 0, memAvail = 0, buffers = 0, cached = 0, swapTotal = 0, swapFree = 0;
+  bool hasAvail = false;
+  const char *p = buf;
+  const char *end = buf + n;
+  while (p < end) {
+    const char *nl = static_cast<const char *>(std::memchr(p, '\n', size_t(end - p)));
+    const char *le = nl ? nl : end;
+    const char *colon = static_cast<const char *>(std::memchr(p, ':', size_t(le - p)));
+    if (colon) {
+      size_t kl = size_t(colon - p);
+      uint64_t v = std::strtoull(colon + 1, nullptr, 10) * 1024ULL;
+      if (kl == 8 && std::memcmp(p, "MemTotal", 8) == 0) memTotal = v;
+      else if (kl == 7 && std::memcmp(p, "MemFree", 7) == 0) memFree = v;
+      else if (kl == 12 && std::memcmp(p, "MemAvailable", 12) == 0) {
+        memAvail = v;
+        hasAvail = true;
+      } else if (kl == 7 && std::memcmp(p, "Buffers", 7) == 0) buffers = v;
+      else if (kl == 6 && std::memcmp(p, "Cached", 6) == 0) cached = v;
+      else if (kl == 9 && std::memcmp(p, "SwapTotal", 9) == 0) swapTotal = v;
+      else if (kl == 8 && std::memcmp(p, "SwapFree", 8) == 0) swapFree = v;
+    }
+    p = nl ? nl + 1 : end;
   }
-  s.memTotal = double(m["MemTotal"]);
-  double avail = double(m.count("MemAvailable") ? m["MemAvailable"] : m["MemFree"] + m["Buffers"] + m["Cached"]);
+  s.memTotal = double(memTotal);
+  double avail = double(hasAvail ? memAvail : (memFree + buffers + cached));
   s.memAvail = avail;
-  s.memUsed = s.memTotal - avail;
-  s.memCached = double(m["Cached"] + m["Buffers"]);
-  s.swapTotal = double(m["SwapTotal"]);
-  s.swapUsed = double(m["SwapTotal"] - m["SwapFree"]);
+  s.memUsed = s.memTotal > avail ? s.memTotal - avail : 0.0;
+  s.memCached = double(cached + buffers);
+  s.swapTotal = double(swapTotal);
+  s.swapUsed = double(swapTotal >= swapFree ? swapTotal - swapFree : 0);
 }
 
 std::vector<IfaceStat> readNet(uint64_t &rxTotal, uint64_t &txTotal) {
   std::vector<IfaceStat> out;
   rxTotal = txTotal = 0;
-  std::ifstream in("/proc/net/dev");
-  std::string line;
-  std::getline(in, line);
-  std::getline(in, line);
-  while (std::getline(in, line)) {
-    auto c = line.find(':');
-    if (c == std::string::npos) continue;
-    std::string name = util::trim(line.substr(0, c));
-    std::istringstream rest(line.substr(c + 1));
-    uint64_t vals[16] = {0};
-    for (int i = 0; i < 16 && (rest >> vals[i]); ++i) {}
-    if (name == "lo") continue;
-    IfaceStat st;
-    st.name = name;
-    st.rx = vals[0];
-    st.tx = vals[8];
-    rxTotal += st.rx;
-    txTotal += st.tx;
-    out.push_back(st);
+  char buf[8192];
+  ssize_t n = readFileBuf("/proc/net/dev", buf, sizeof buf);
+  if (n <= 0) return out;
+  const char *p = buf;
+  const char *end = buf + n;
+  // skip 2 header lines
+  for (int h = 0; h < 2 && p < end; ++h) {
+    const char *nl = static_cast<const char *>(std::memchr(p, '\n', size_t(end - p)));
+    p = nl ? nl + 1 : end;
+  }
+  while (p < end) {
+    const char *nl = static_cast<const char *>(std::memchr(p, '\n', size_t(end - p)));
+    const char *le = nl ? nl : end;
+    const char *colon = static_cast<const char *>(std::memchr(p, ':', size_t(le - p)));
+    if (colon) {
+      const char *ns = p;
+      while (ns < colon && (*ns == ' ' || *ns == '\t')) ++ns;
+      const char *ne = colon;
+      while (ne > ns && (ne[-1] == ' ' || ne[-1] == '\t')) --ne;
+      size_t nlen = size_t(ne - ns);
+      if (!(nlen == 2 && ns[0] == 'l' && ns[1] == 'o') && nlen > 0) {
+        const char *cur = colon + 1;
+        uint64_t vals[9] = {0};
+        for (int i = 0; i < 9 && cur < le; ++i) {
+          while (cur < le && (*cur == ' ' || *cur == '\t')) ++cur;
+          char *nxt = nullptr;
+          vals[i] = std::strtoull(cur, &nxt, 10);
+          if (nxt == cur) break;
+          cur = nxt;
+        }
+        IfaceStat st;
+        st.name.assign(ns, nlen);
+        st.rx = vals[0];
+        st.tx = vals[8];
+        rxTotal += st.rx;
+        txTotal += st.tx;
+        out.push_back(std::move(st));
+      }
+    }
+    p = nl ? nl + 1 : end;
   }
   return out;
 }
 
-uint64_t diskSectors(uint64_t &readBytes, uint64_t &writeBytes) {
+void diskSectors(uint64_t &readBytes, uint64_t &writeBytes) {
   readBytes = writeBytes = 0;
-  std::ifstream in("/proc/diskstats");
-  std::string line;
-  while (std::getline(in, line)) {
-    std::istringstream ss(line);
-    int major, minor;
-    std::string name;
-    uint64_t v[14] = {0};
-    ss >> major >> minor >> name;
-    if (name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0) continue;
-    // Only whole disks are listed under /sys/block; counting partitions as
-    // well double-counts every byte of I/O.
-    if (!util::isDir("/sys/block/" + name)) continue;
-    for (int i = 0; i < 11 && (ss >> v[i]); ++i) {}
-    readBytes += v[2] * 512;  // sectors read (field 3)
-    writeBytes += v[6] * 512; // sectors written (field 7)
+  char buf[8192];
+  ssize_t n = readFileBuf("/proc/diskstats", buf, sizeof buf);
+  if (n <= 0) return;
+  const char *p = buf;
+  const char *end = buf + n;
+  while (p < end) {
+    const char *nl = static_cast<const char *>(std::memchr(p, '\n', size_t(end - p)));
+    const char *le = nl ? nl : end;
+    const char *cur = p;
+    auto skipWs = [&] {
+      while (cur < le && (*cur == ' ' || *cur == '\t')) ++cur;
+    };
+    auto skipTok = [&] {
+      while (cur < le && *cur != ' ' && *cur != '\t') ++cur;
+    };
+    // major, minor, name
+    skipWs(); skipTok();
+    skipWs(); skipTok();
+    skipWs();
+    const char *ns = cur;
+    skipTok();
+    size_t nlen = size_t(cur - ns);
+    if (nlen > 0 && !(nlen >= 4 && std::memcmp(ns, "loop", 4) == 0) &&
+        !(nlen >= 3 && std::memcmp(ns, "ram", 3) == 0) && nlen < 64) {
+      char sysPath[96];
+      std::memcpy(sysPath, "/sys/block/", 11);
+      std::memcpy(sysPath + 11, ns, nlen);
+      sysPath[11 + nlen] = '\0';
+      struct stat st{};
+      if (::stat(sysPath, &st) == 0 && S_ISDIR(st.st_mode)) {
+        uint64_t v[7] = {0};
+        for (int i = 0; i < 7 && cur < le; ++i) {
+          skipWs();
+          char *nxt = nullptr;
+          v[i] = std::strtoull(cur, &nxt, 10);
+          if (nxt == cur) break;
+          cur = nxt;
+        }
+        readBytes += v[2] * 512ULL;  // sectors read (field 3)
+        writeBytes += v[6] * 512ULL; // sectors written (field 7)
+      }
+    }
+    p = nl ? nl + 1 : end;
   }
-  return 0;
 }
 
 double cpuUsage() {
   static std::mutex mu;
   static uint64_t prevTotal = 0, prevIdle = 0;
-  std::ifstream in("/proc/stat");
-  std::string cpu;
+  char buf[512];
+  ssize_t n = readFileBuf("/proc/stat", buf, sizeof buf);
+  if (n <= 0) return 0.0;
+  const char *cur = buf;
+  const char *nl = static_cast<const char *>(std::memchr(buf, '\n', size_t(n)));
+  const char *end = nl ? nl : (buf + n);
+  // Skip "cpu"
+  while (cur < end && *cur != ' ' && *cur != '\t') ++cur;
   uint64_t total = 0, idle = 0;
-  if (in >> cpu) {
-    uint64_t v = 0;
-    for (int i = 0; i < 10 && (in >> v); ++i) {
-      if (i == 3) idle += v;
-      if (i == 4) idle += v;
-      if (i < 8) total += v;
-    }
+  for (int i = 0; i < 8 && cur < end; ++i) {
+    while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+    char *nxt = nullptr;
+    uint64_t v = std::strtoull(cur, &nxt, 10);
+    if (nxt == cur) break;
+    if (i == 3 || i == 4) idle += v;
+    total += v;
+    cur = nxt;
   }
   std::lock_guard lock(mu);
-  double usage = 0;
+  double usage = 0.0;
   if (prevTotal && total > prevTotal) {
     double dt = double(total - prevTotal);
     double di = double(idle > prevIdle ? idle - prevIdle : 0);
@@ -187,30 +415,20 @@ double cpuUsage() {
   return usage;
 }
 
-std::string processesToJson(const agent::Rows &rows) {
-  Json arr = Json::array();
-  for (const auto &[key, r] : rows) {
-    const auto &m = r.metrics();
-    const auto &l = r.labels();
-    Json p = Json::object();
-    p["pid"] = (int64_t)(m.count("pid") ? m.at("pid") : 0);
-    p["ppid"] = (int64_t)(m.count("ppid") ? m.at("ppid") : 0);
-    p["name"] = l.count("name") ? l.at("name") : r.key();
-    p["user"] = l.count("user") ? l.at("user") : "";
-    p["status"] = l.count("status") ? l.at("status") : "";
-    p["path"] = l.count("path") ? l.at("path") : "";
-    p["cpu"] = m.count("cpu") ? m.at("cpu") : 0.0;
-    p["mem"] = m.count("memory") ? m.at("memory") : 0.0;
-    p["threads"] = (int64_t)(m.count("threads") ? m.at("threads") : 0);
-    p["handles"] = (int64_t)(m.count("handles") ? m.at("handles") : 0);
-    p["started"] = (int64_t)(m.count("started") ? m.at("started") : 0);
-    std::string cmd = util::readSmall("/proc/" + std::to_string(p["pid"].asInt()) + "/cmdline", 4096);
-    for (auto &c : cmd)
-      if (c == '\0') c = ' ';
-    p["cmd"] = util::trim(cmd);
-    arr.push(p);
+void flushMonitorBufferLocked(std::vector<MonitorRecord> &batch) {
+  if (batch.empty()) return;
+  try {
+    db().transaction([&] {
+      for (const auto &rec : batch) {
+        db().insert("INSERT OR REPLACE INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?,?,?,?,?,?,?,?)",
+                    {std::to_string(rec.t), std::to_string(rec.cpu), std::to_string(rec.memUsed),
+                     std::to_string(rec.netIn), std::to_string(rec.netOut), std::to_string(rec.load1),
+                     std::to_string(rec.ioRead), std::to_string(rec.ioWrite)});
+      }
+    });
+  } catch (...) {
   }
-  return arr.dump();
+  batch.clear();
 }
 
 void sampleOnce() {
@@ -219,8 +437,13 @@ void sampleOnce() {
   s.cpu = std::clamp(cpuUsage(), 0.0, 100.0);
   readMem(s);
   {
-    std::ifstream in("/proc/loadavg");
-    in >> s.load1 >> s.load5 >> s.load15;
+    char buf[128];
+    if (readFileBuf("/proc/loadavg", buf, sizeof buf) > 0) {
+      char *p = buf;
+      s.load1 = std::strtod(p, &p);
+      s.load5 = std::strtod(p, &p);
+      s.load15 = std::strtod(p, &p);
+    }
   }
   uint64_t rx = 0, tx = 0, dr = 0, dw = 0;
   s.ifaces = readNet(rx, tx);
@@ -229,37 +452,239 @@ void sampleOnce() {
   s.txTotal = tx;
   s.ioReadTotal = dr;
   s.ioWriteTotal = dw;
+  s.processes = countProcsFast();
+
+  std::vector<MonitorRecord> toFlush;
   {
-    // Number of running process entries under /proc (numeric directories).
-    std::error_code ec;
-    uint64_t count = 0;
-    for (auto it = std::filesystem::directory_iterator("/proc", ec);
-         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-      auto name = it->path().filename().string();
-      if (!name.empty() && name.find_first_not_of("0123456789") == std::string::npos) ++count;
-    }
-    s.processes = count;
-  }
-  std::lock_guard lock(g_mu);
-  if (g_last.t && s.t >= g_last.t) {
-    double dt = double(std::max<int64_t>(1, s.t - g_last.t));
-    s.netIn = rx >= g_last.rxTotal ? double(rx - g_last.rxTotal) / dt : 0;
-    s.netOut = tx >= g_last.txTotal ? double(tx - g_last.txTotal) / dt : 0;
-    s.ioRead = dr >= g_last.ioReadTotal ? double(dr - g_last.ioReadTotal) / dt : 0;
-    s.ioWrite = dw >= g_last.ioWriteTotal ? double(dw - g_last.ioWriteTotal) / dt : 0;
-    for (auto &it : s.ifaces) {
-      for (auto &old : g_last.ifaces) {
-        if (old.name == it.name) {
-          it.rxSpeed = it.rx >= old.rx ? double(it.rx - old.rx) / dt : 0;
-          it.txSpeed = it.tx >= old.tx ? double(it.tx - old.tx) / dt : 0;
+    std::lock_guard lock(g_mu);
+    if (g_last.t && s.t >= g_last.t) {
+      double dt = double(std::max<int64_t>(1, s.t - g_last.t));
+      s.netIn = rx >= g_last.rxTotal ? double(rx - g_last.rxTotal) / dt : 0;
+      s.netOut = tx >= g_last.txTotal ? double(tx - g_last.txTotal) / dt : 0;
+      s.ioRead = dr >= g_last.ioReadTotal ? double(dr - g_last.ioReadTotal) / dt : 0;
+      s.ioWrite = dw >= g_last.ioWriteTotal ? double(dw - g_last.ioWriteTotal) / dt : 0;
+      for (auto &it : s.ifaces) {
+        for (const auto &old : g_last.ifaces) {
+          if (old.name == it.name) {
+            it.rxSpeed = it.rx >= old.rx ? double(it.rx - old.rx) / dt : 0;
+            it.txSpeed = it.tx >= old.tx ? double(it.tx - old.tx) / dt : 0;
+            break;
+          }
         }
       }
     }
+    g_last = s;
+    ChartPoint cp;
+    cp.t = s.t;
+    cp.cpu = float(s.cpu);
+    cp.memPct = float(s.memTotal > 0 ? s.memUsed * 100.0 / s.memTotal : 0.0);
+    cp.netIn = s.netIn;
+    cp.netOut = s.netOut;
+    g_chartRing[g_chartHead] = cp;
+    g_chartHead = (g_chartHead + 1) % kChartCap;
+    if (g_chartCount < kChartCap) ++g_chartCount;
+
+    if (g_lastRecordAt == 0 || s.t - g_lastRecordAt >= 15) {
+      g_lastRecordAt = s.t;
+      MonitorRecord mr;
+      mr.t = s.t;
+      mr.cpu = s.cpu;
+      mr.memUsed = s.memUsed;
+      mr.netIn = s.netIn;
+      mr.netOut = s.netOut;
+      mr.load1 = s.load1;
+      mr.ioRead = s.ioRead;
+      mr.ioWrite = s.ioWrite;
+      g_writeBuf.push_back(mr);
+      if (g_writeBuf.size() >= kFlushBatchSize) toFlush.swap(g_writeBuf);
+    }
   }
-  g_last = s;
-  g_ring.push_back(s);
-  while (g_ring.size() > 3600) g_ring.pop_front();
+  if (!toFlush.empty()) flushMonitorBufferLocked(toFlush);
 }
+
+// ------------------------- on-demand process collector -------------------------
+
+std::string resolveUserLocked(uid_t uid, int64_t now) {
+  if (now - g_uidCheckAt > 300 || g_uidCache.empty()) {
+    g_uidCheckAt = now;
+    struct stat st{};
+    if (::stat("/etc/passwd", &st) == 0 && st.st_mtime != g_passwdMtime) {
+      g_passwdMtime = st.st_mtime;
+      g_uidCache.clear();
+    } else if (g_uidCache.size() > 1024) {
+      g_uidCache.clear();
+    }
+  }
+  auto it = g_uidCache.find(uid);
+  if (it != g_uidCache.end()) return it->second;
+  struct passwd pwd{}, *res = nullptr;
+  char buf[4096];
+  std::string out;
+  if (getpwuid_r(uid, &pwd, buf, sizeof buf, &res) == 0 && res && res->pw_name)
+    out = res->pw_name;
+  else
+    out = std::to_string(uid);
+  if (g_uidCache.size() < 1024) g_uidCache.emplace(uid, out);
+  return out;
+}
+
+std::string readCmdlineFast(const char *pidStr) {
+  char path[64];
+  std::snprintf(path, sizeof path, "/proc/%s/cmdline", pidStr);
+  char buf[4096];
+  ssize_t n = readFileBuf(path, buf, sizeof buf);
+  if (n <= 0) return {};
+  for (ssize_t i = 0; i < n; ++i)
+    if (buf[i] == '\0') buf[i] = ' ';
+  return util::trim(std::string(buf, size_t(n)));
+}
+
+void collectRawProcs(std::vector<ProcEntry> &out, std::unordered_map<ProcKey, uint64_t, ProcKeyHash> &nextCpu,
+                     std::unordered_map<ProcKey, ProcMeta, ProcKeyHash> &nextMeta,
+                     const std::unordered_map<ProcKey, uint64_t, ProcKeyHash> &prevCpu,
+                     double elapsedSec, bool includeDetails, int64_t nowSec) {
+  out.clear();
+  nextCpu.clear();
+  nextMeta.clear();
+  DIR *dir = ::opendir("/proc");
+  if (!dir) return;
+  static const long hz = sysconf(_SC_CLK_TCK);
+  static const long pageSize = sysconf(_SC_PAGESIZE);
+  static const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
+  const double cpuScale = hz > 0 ? (100.0 / double(hz) / double(ncpu)) : 0.0;
+  const int64_t bootSec = nowSec - int64_t(readUptimeFast());
+
+  while (auto *ent = ::readdir(dir)) {
+    const char *pidStr = ent->d_name;
+    if (pidStr[0] < '1' || pidStr[0] > '9' || !isDigits(pidStr)) continue;
+    char pathBuf[64];
+    std::snprintf(pathBuf, sizeof pathBuf, "/proc/%s/stat", pidStr);
+    char statBuf[1024];
+    ssize_t n = readFileBuf(pathBuf, statBuf, sizeof statBuf);
+    if (n <= 0) continue;
+    const char *lp = static_cast<const char *>(std::memchr(statBuf, '(', size_t(n)));
+    const char *rp = lp ? rfindChar(statBuf, size_t(n), ')') : nullptr;
+    if (!lp || !rp || rp <= lp) continue;
+
+    ProcEntry e;
+    e.pid = int64_t(std::strtoull(pidStr, nullptr, 10));
+    e.name.assign(lp + 1, size_t(rp - lp - 1));
+    const char *cur = rp + 1;
+    const char *end = statBuf + n;
+    uint64_t utime = 0, stime = 0, born = 0;
+    int idx = 0;
+    while (idx <= 21) {
+      while (cur < end && (*cur == ' ' || *cur == '\t')) ++cur;
+      if (cur >= end) break;
+      const char *ts = cur;
+      while (cur < end && *cur != ' ' && *cur != '\t' && *cur != '\n') ++cur;
+      const char *te = cur;
+      if (idx == 0) e.status.assign(ts, size_t(te - ts));
+      else if (idx == 1) e.ppid = int64_t(std::strtoull(ts, nullptr, 10));
+      else if (idx == 11) utime = std::strtoull(ts, nullptr, 10);
+      else if (idx == 12) stime = std::strtoull(ts, nullptr, 10);
+      else if (idx == 17) e.threads = int64_t(std::strtoull(ts, nullptr, 10));
+      else if (idx == 19) born = std::strtoull(ts, nullptr, 10);
+      else if (idx == 21) e.mem = double(std::strtoull(ts, nullptr, 10) * uint64_t(pageSize > 0 ? pageSize : 4096));
+      ++idx;
+    }
+    if (idx < 22) continue;
+    uint64_t totalTicks = utime + stime;
+    ProcKey key{uint64_t(e.pid), born};
+    nextCpu.emplace(key, totalTicks);
+
+    if (includeDetails) {
+      e.started = hz > 0 ? bootSec + int64_t(born / uint64_t(hz)) : bootSec;
+      auto pit = prevCpu.find(key);
+      if (pit != prevCpu.end() && elapsedSec > 0.0 && totalTicks >= pit->second && cpuScale > 0.0) {
+        e.cpu = std::min(100.0, double(totalTicks - pit->second) * cpuScale / elapsedSec);
+      }
+      ProcMeta meta;
+      auto mit = g_procMetaCache.find(key);
+      if (mit != g_procMetaCache.end()) meta = mit->second;
+      if (meta.path.empty()) {
+        std::snprintf(pathBuf, sizeof pathBuf, "/proc/%s/exe", pidStr);
+        char linkBuf[4096];
+        ssize_t ln = ::readlink(pathBuf, linkBuf, sizeof linkBuf);
+        if (ln > 0 && size_t(ln) < sizeof linkBuf) meta.path.assign(linkBuf, size_t(ln));
+      }
+      if (meta.uid == uid_t(-1)) {
+        std::snprintf(pathBuf, sizeof pathBuf, "/proc/%s", pidStr);
+        struct stat st{};
+        if (::stat(pathBuf, &st) == 0) meta.uid = st.st_uid;
+      }
+      if (meta.user.empty() && meta.uid != uid_t(-1)) meta.user = resolveUserLocked(meta.uid, nowSec);
+      if (meta.cmd.empty()) meta.cmd = readCmdlineFast(pidStr);
+      e.path = meta.path;
+      e.user = meta.user;
+      e.cmd = meta.cmd;
+      if (!meta.path.empty() || !meta.user.empty() || !meta.cmd.empty() || meta.uid != uid_t(-1))
+        nextMeta.emplace(key, std::move(meta));
+      std::snprintf(pathBuf, sizeof pathBuf, "/proc/%s/fd", pidStr);
+      e.handles = countDirEntries(pathBuf);
+      out.push_back(std::move(e));
+    }
+  }
+  ::closedir(dir);
+}
+
+std::vector<ProcEntry> getProcessesCached() {
+  std::unique_lock lock(g_procMu);
+  int64_t nowSec = util::nowSec();
+  if (!g_procListCache.empty() && nowSec - g_procListAt < 2) {
+    return g_procListCache;
+  }
+  auto nowMono = std::chrono::steady_clock::now();
+  double elapsed = g_procCpuAt == std::chrono::steady_clock::time_point{}
+                       ? -1.0
+                       : std::chrono::duration<double>(nowMono - g_procCpuAt).count();
+  std::vector<ProcEntry> entries;
+  std::unordered_map<ProcKey, uint64_t, ProcKeyHash> nextCpu;
+  std::unordered_map<ProcKey, ProcMeta, ProcKeyHash> nextMeta;
+
+  if (elapsed < 0.0 || elapsed > 15.0) {
+    // Cold start: grab a quick baseline so CPU% is accurate on the very first load.
+    std::unordered_map<ProcKey, uint64_t, ProcKeyHash> baseCpu;
+    std::unordered_map<ProcKey, ProcMeta, ProcKeyHash> unusedMeta;
+    collectRawProcs(entries, baseCpu, unusedMeta, {}, 0.0, false, nowSec);
+    auto t0 = std::chrono::steady_clock::now();
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    lock.lock();
+    nowSec = util::nowSec();
+    auto t1 = std::chrono::steady_clock::now();
+    double dt = std::chrono::duration<double>(t1 - t0).count();
+    collectRawProcs(entries, nextCpu, nextMeta, baseCpu, dt, true, nowSec);
+    g_procCpuAt = t1;
+  } else {
+    collectRawProcs(entries, nextCpu, nextMeta, g_procCpuPrev, elapsed, true, nowSec);
+    g_procCpuAt = nowMono;
+  }
+  g_procCpuPrev = std::move(nextCpu);
+  g_procMetaCache = std::move(nextMeta);
+  g_procListCache = entries;
+  g_procListAt = nowSec;
+  return entries;
+}
+
+Json procEntryToJson(const ProcEntry &e) {
+  Json p = Json::object();
+  p["pid"] = e.pid;
+  p["ppid"] = e.ppid;
+  p["name"] = e.name;
+  p["user"] = e.user;
+  p["status"] = e.status;
+  p["path"] = e.path;
+  p["cpu"] = e.cpu;
+  p["mem"] = e.mem;
+  p["threads"] = e.threads;
+  p["handles"] = e.handles;
+  p["started"] = e.started;
+  p["cmd"] = e.cmd;
+  return p;
+}
+
+// ------------------------- overview helpers -------------------------
 
 bool isVirtualIface(const std::string &name) {
   static constexpr const char *kPrefixes[] = {
@@ -273,6 +698,11 @@ bool isVirtualIface(const std::string &name) {
 }
 
 std::vector<std::string> localAddresses() {
+  int64_t now = util::nowSec();
+  {
+    std::lock_guard lock(g_overviewCacheMu);
+    if (g_localAddrsCacheAt != 0 && now - g_localAddrsCacheAt < 10) return g_localAddrsCache;
+  }
   std::vector<NetAddrCandidate> candidates;
   struct ifaddrs *ifa = nullptr;
   if (getifaddrs(&ifa) != 0) return {};
@@ -296,20 +726,30 @@ std::vector<std::string> localAddresses() {
     candidates.push_back(std::move(c));
   }
   freeifaddrs(ifa);
-  return filterAndSortLocalAddresses(candidates);
+  auto sorted = filterAndSortLocalAddresses(candidates);
+  {
+    std::lock_guard lock(g_overviewCacheMu);
+    g_localAddrsCache = sorted;
+    g_localAddrsCacheAt = now;
+  }
+  return sorted;
 }
 
 Json disksJson() {
+  int64_t now = util::nowSec();
+  {
+    std::lock_guard lock(g_overviewCacheMu);
+    if (g_disksCacheAt != 0 && now - g_disksCacheAt < 5) return g_disksCache;
+  }
   Json arr = Json::array();
   std::ifstream in("/proc/mounts");
   std::string dev, mount, fstype, rest;
-  std::map<std::string, bool> seen;
+  std::set<std::string> seen;
   while (in >> dev >> mount >> fstype) {
     std::getline(in, rest);
     if (dev.rfind("/dev/", 0) != 0 && mount != "/") continue;
     if (fstype == "squashfs" || fstype == "iso9660" || fstype == "tmpfs" || fstype == "devtmpfs") continue;
-    if (seen[mount]) continue;
-    seen[mount] = true;
+    if (!seen.insert(mount).second) continue;
     struct statvfs st{};
     if (statvfs(mount.c_str(), &st) != 0 || st.f_blocks == 0) continue;
     uint64_t total = uint64_t(st.f_blocks) * st.f_frsize;
@@ -323,7 +763,12 @@ Json disksJson() {
     d["used"] = used;
     d["avail"] = avail;
     d["percent"] = total ? double(used) * 100.0 / double(total) : 0.0;
-    arr.push(d);
+    arr.push(std::move(d));
+  }
+  {
+    std::lock_guard lock(g_overviewCacheMu);
+    g_disksCache = arr;
+    g_disksCacheAt = now;
   }
   return arr;
 }
@@ -332,21 +777,69 @@ Json siteCounts() {
   std::set<std::string> managedNames;
   int total = 0, enabled = 0;
   try {
-    for (auto &row : db().query("SELECT name,enabled FROM sites")) {
-      managedNames.insert(util::lower(row.get("name")));
+    db().queryEach("SELECT name,enabled FROM sites", {}, [&](sqlite3_stmt *stmt) {
+      const unsigned char *nm = sqlite3_column_text(stmt, 0);
+      if (nm) managedNames.insert(util::lower(reinterpret_cast<const char *>(nm)));
       ++total;
-      if (row.getInt("enabled") == 1) ++enabled;
-    }
+      if (sqlite3_column_int(stmt, 1) == 1) ++enabled;
+    });
   } catch (...) {
   }
-  for (const auto &site : sites::baotaSites(managedNames)) {
+  // Cache BaoTa inventory by default.db stat signature to avoid opening SQLite on every overview poll.
+  static constexpr const char *kBaotaDb = "/www/server/panel/data/default.db";
+  struct stat bst{};
+  bool hasBaota = ::stat(kBaotaDb, &bst) == 0 && S_ISREG(bst.st_mode);
+  std::vector<std::pair<std::string, bool>> baotaList;
+  {
+    std::lock_guard lock(g_overviewCacheMu);
+    if (!hasBaota) {
+      g_baotaDbPresent = false;
+      g_baotaCache.clear();
+      g_baotaCountDirty = false;
+    } else if (g_baotaCountDirty || !g_baotaDbPresent || bst.st_mtime != g_baotaMtime ||
+               bst.st_size != g_baotaSize || bst.st_ino != g_baotaIno) {
+      g_baotaDbPresent = true;
+      g_baotaMtime = bst.st_mtime;
+      g_baotaSize = bst.st_size;
+      g_baotaIno = bst.st_ino;
+      g_baotaCountDirty = false;
+      g_baotaCache.clear();
+      for (const auto &site : sites::baotaSites({})) {
+        g_baotaCache.emplace_back(util::lower(site.name), site.enabled);
+      }
+    }
+    baotaList = g_baotaCache;
+  }
+  for (const auto &[bname, benabled] : baotaList) {
+    if (managedNames.count(bname)) continue;
     ++total;
-    if (site.enabled) ++enabled;
+    if (benabled) ++enabled;
   }
   Json counts = Json::object();
   counts["sites"] = total;
   counts["sites_enabled"] = enabled;
   return counts;
+}
+
+bool validTabId(const std::string &id) {
+  if (id.empty() || id.size() > 64) return false;
+  for (unsigned char c : id) {
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+      return false;
+  }
+  return true;
+}
+
+bool hasVisiblePanelTabLocked(int64_t now) {
+  for (auto it = g_visibleTabs.begin(); it != g_visibleTabs.end();) {
+    if (it->second <= now) it = g_visibleTabs.erase(it);
+    else ++it;
+  }
+  return !g_visibleTabs.empty();
+}
+
+bool isCadenceActiveLocked(int64_t now) {
+  return hasVisiblePanelTabLocked(now) || agent::activeDashboardSubscriptions() > 0;
 }
 
 } // namespace
@@ -391,59 +884,146 @@ std::vector<std::string> filterAndSortLocalAddresses(const std::vector<NetAddrCa
   return out;
 }
 
+void updatePanelPresence(const std::string &tabId, bool visible) {
+  if (!validTabId(tabId)) return;
+  bool notify = false;
+  {
+    std::lock_guard lock(g_cadenceMu);
+    int64_t now = util::nowSec();
+    bool before = isCadenceActiveLocked(now);
+    if (visible) {
+      if (g_visibleTabs.size() >= kMaxTabs && g_visibleTabs.find(tabId) == g_visibleTabs.end()) {
+        // Evict soonest-expiring tab to stay bounded.
+        auto oldest = g_visibleTabs.begin();
+        for (auto it = g_visibleTabs.begin(); it != g_visibleTabs.end(); ++it)
+          if (it->second < oldest->second) oldest = it;
+        g_visibleTabs.erase(oldest);
+      }
+      g_visibleTabs[tabId] = now + kTabLeaseSec;
+    } else {
+      g_visibleTabs.erase(tabId);
+    }
+    bool after = isCadenceActiveLocked(now);
+    notify = (before != after);
+  }
+  if (notify) g_cadenceCv.notify_all();
+}
+
+void touchPanelTab(const std::string &tabId) {
+  updatePanelPresence(tabId, true);
+}
+
+void notifyMonitorCadence() {
+  { std::lock_guard lock(g_cadenceMu); }
+  g_cadenceCv.notify_all();
+}
+
+bool monitorIsActiveCadence() {
+  std::lock_guard lock(g_cadenceMu);
+  return isCadenceActiveLocked(util::nowSec());
+}
+
+void invalidateSiteCountsCache() {
+  std::lock_guard lock(g_overviewCacheMu);
+  g_baotaCountDirty = true;
+}
+
+void flushMonitorBuffer() {
+  std::vector<MonitorRecord> toFlush;
+  {
+    std::lock_guard lock(g_mu);
+    toFlush.swap(g_writeBuf);
+  }
+  if (!toFlush.empty()) flushMonitorBufferLocked(toFlush);
+}
+
 void startMonitorThread() {
   std::call_once(g_hostOnce, [] { g_host = detectHost(); });
   sampleOnce();
-  std::thread([] {
-    int tick = 0;
+  {
+    std::lock_guard lock(g_cadenceMu);
+    if (g_monitorStarted) return;
+    g_monitorStarted = true;
+    g_monitorStop = false;
+  }
+  agent::setDashboardSubscriptionHook([] { notifyMonitorCadence(); });
+  g_monitorThread = std::thread([] {
+    int64_t lastPruneAt = util::nowSec();
+    auto lastSample = std::chrono::steady_clock::now();
     while (true) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
+      bool active = false;
+      std::chrono::seconds interval{kIdleIntervalSec};
+      {
+        std::unique_lock lock(g_cadenceMu);
+        int64_t nowSec = util::nowSec();
+        active = isCadenceActiveLocked(nowSec);
+        g_prevActive = active;
+        interval = std::chrono::seconds(active ? kActiveIntervalSec : kIdleIntervalSec);
+        auto nextDue = lastSample + interval;
+        g_cadenceCv.wait_until(lock, nextDue, [&] {
+          if (g_monitorStop || agent::stopping.load()) return true;
+          bool curActive = isCadenceActiveLocked(util::nowSec());
+          // Wake immediately when transitioning from low-power to active sampling.
+          return curActive && !g_prevActive;
+        });
+        if (g_monitorStop || agent::stopping.load()) break;
+        // If we woke up early because we became active, ensure at least 1s spacing from last sample.
+        auto nowMono = std::chrono::steady_clock::now();
+        if (!active && isCadenceActiveLocked(util::nowSec())) {
+          auto minNext = lastSample + std::chrono::seconds(kActiveIntervalSec);
+          if (nowMono < minNext) {
+            g_cadenceCv.wait_until(lock, minNext, [&] { return g_monitorStop || agent::stopping.load(); });
+            if (g_monitorStop || agent::stopping.load()) break;
+          }
+        }
+      }
       try {
         sampleOnce();
+        lastSample = std::chrono::steady_clock::now();
       } catch (...) {
       }
-      ++tick;
-      if (tick % 2 == 0) {
+      int64_t nowSec = util::nowSec();
+      if (nowSec - lastPruneAt >= 600) {
+        lastPruneAt = nowSec;
         try {
-          auto rows = agent::processes();
-          std::string js = processesToJson(rows);
-          std::lock_guard lock(g_mu);
-          g_processesJson = std::move(js);
-          g_processesAt = util::nowSec();
-        } catch (...) {
-        }
-      }
-      if (tick % 15 == 0) {
-        try {
-          Snap s;
-          {
-            std::lock_guard lock(g_mu);
-            s = g_last;
-          }
-          db().insert("INSERT OR REPLACE INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?,?,?,?,?,?,?,?)",
-                      {std::to_string(s.t), std::to_string(s.cpu), std::to_string(s.memUsed), std::to_string(s.netIn),
-                       std::to_string(s.netOut), std::to_string(s.load1), std::to_string(s.ioRead), std::to_string(s.ioWrite)});
-        } catch (...) {
-        }
-      }
-      if (tick % 600 == 0) {
-        try {
-          db().exec("DELETE FROM monitor WHERE t < " + std::to_string(util::nowSec() - 7 * 86400));
+          flushMonitorBuffer();
+          db().exec("DELETE FROM monitor WHERE t < " + std::to_string(nowSec - 7 * 86400));
         } catch (...) {
         }
       }
     }
-  }).detach();
+    flushMonitorBuffer();
+  });
+}
+
+void stopMonitorThread() {
+  agent::setDashboardSubscriptionHook({});
+  {
+    std::lock_guard lock(g_cadenceMu);
+    if (!g_monitorStarted) return;
+    g_monitorStop = true;
+  }
+  g_cadenceCv.notify_all();
+  if (g_monitorThread.joinable()) g_monitorThread.join();
+  {
+    std::lock_guard lock(g_cadenceMu);
+    g_monitorStarted = false;
+    g_monitorStop = false;
+  }
+  flushMonitorBuffer();
 }
 
 Json overviewJson() {
   std::call_once(g_hostOnce, [] { g_host = detectHost(); });
   Snap s;
-  std::vector<Snap> recent;
+  std::array<ChartPoint, kChartCap> points{};
+  size_t count = 0;
   {
     std::lock_guard lock(g_mu);
     s = g_last;
-    recent.assign(g_ring.begin(), g_ring.end());
+    count = g_chartCount;
+    size_t start = (g_chartHead + kChartCap - count) % kChartCap;
+    for (size_t i = 0; i < count; ++i) points[i] = g_chartRing[(start + i) % kChartCap];
   }
   Json j = Json::object();
   j["time"] = util::nowSec();
@@ -454,19 +1034,15 @@ Json overviewJson() {
   host["arch"] = g_host.arch;
   host["cpu_model"] = g_host.cpuModel;
   host["cores"] = g_host.cores;
-  double uptime = 0;
-  {
-    std::ifstream in("/proc/uptime");
-    in >> uptime;
-  }
+  double uptime = readUptimeFast();
   host["uptime"] = uptime;
   host["boot_time"] = util::nowSec() - int64_t(uptime);
   Json ips = Json::array();
-  for (auto &ip : localAddresses()) ips.push(ip);
-  host["ips"] = ips;
+  for (const auto &ip : localAddresses()) ips.push(ip);
+  host["ips"] = std::move(ips);
   const std::string pub = publicIp(false);
   if (!pub.empty()) host["public_ip"] = pub;
-  j["host"] = host;
+  j["host"] = std::move(host);
 
   Json cpu = Json::object();
   cpu["usage"] = s.cpu;
@@ -474,17 +1050,17 @@ Json overviewJson() {
   cpu["model"] = g_host.cpuModel;
   cpu["load"] = Json::array({s.load1, s.load5, s.load15});
   cpu["processes"] = s.processes;
-  j["cpu"] = cpu;
+  j["cpu"] = std::move(cpu);
 
   Json mem = Json::object();
   mem["total"] = s.memTotal;
   mem["used"] = s.memUsed;
   mem["available"] = s.memAvail;
   mem["cached"] = s.memCached;
-  mem["percent"] = s.memTotal > 0 ? s.memUsed * 100.0 / s.memTotal : 0;
+  mem["percent"] = s.memTotal > 0 ? s.memUsed * 100.0 / s.memTotal : 0.0;
   mem["swap_total"] = s.swapTotal;
   mem["swap_used"] = s.swapUsed;
-  j["mem"] = mem;
+  j["mem"] = std::move(mem);
 
   j["disks"] = disksJson();
 
@@ -494,62 +1070,88 @@ Json overviewJson() {
   net["total_up"] = s.txTotal;
   net["total_down"] = s.rxTotal;
   Json ifs = Json::array();
-  for (auto &it : s.ifaces) {
+  ifs.arr().reserve(s.ifaces.size());
+  for (const auto &it : s.ifaces) {
     Json i = Json::object();
     i["name"] = it.name;
     i["rx"] = it.rx;
     i["tx"] = it.tx;
     i["rx_speed"] = it.rxSpeed;
     i["tx_speed"] = it.txSpeed;
-    ifs.push(i);
+    ifs.push(std::move(i));
   }
-  net["interfaces"] = ifs;
-  j["net"] = net;
+  net["interfaces"] = std::move(ifs);
+  j["net"] = std::move(net);
 
   Json io = Json::object();
   io["read"] = s.ioRead;
   io["write"] = s.ioWrite;
   io["read_total"] = s.ioReadTotal;
   io["write_total"] = s.ioWriteTotal;
-  j["io"] = io;
+  j["io"] = std::move(io);
 
   j["counts"] = siteCounts();
 
   Json chart = Json::object();
   Json cc = Json::array(), mm = Json::array(), ni = Json::array(), no = Json::array(), tt = Json::array();
-  size_t start = recent.size() > 60 ? recent.size() - 60 : 0;
-  for (size_t i = start; i < recent.size(); ++i) {
-    cc.push(recent[i].cpu);
-    mm.push(recent[i].memTotal > 0 ? recent[i].memUsed * 100.0 / recent[i].memTotal : 0);
-    ni.push(recent[i].netIn);
-    no.push(recent[i].netOut);
-    tt.push(recent[i].t);
+  cc.arr().reserve(count);
+  mm.arr().reserve(count);
+  ni.arr().reserve(count);
+  no.arr().reserve(count);
+  tt.arr().reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    cc.push(double(points[i].cpu));
+    mm.push(double(points[i].memPct));
+    ni.push(points[i].netIn);
+    no.push(points[i].netOut);
+    tt.push(points[i].t);
   }
-  chart["cpu"] = cc;
-  chart["mem"] = mm;
-  chart["net_in"] = ni;
-  chart["net_out"] = no;
-  chart["t"] = tt;
-  j["chart"] = chart;
+  chart["cpu"] = std::move(cc);
+  chart["mem"] = std::move(mm);
+  chart["net_in"] = std::move(ni);
+  chart["net_out"] = std::move(no);
+  chart["t"] = std::move(tt);
+  j["chart"] = std::move(chart);
   return j;
 }
 
-Json historyJson(int minutes) {
-  minutes = std::clamp(minutes, 1, 7 * 24 * 60);
+Json historyJson(int minutes, int maxPoints) {
+  minutes = std::clamp(minutes, 1, 30 * 24 * 60);
+  flushMonitorBuffer();
   int64_t since = util::nowSec() - int64_t(minutes) * 60;
   Json arr = Json::array();
-  auto rows = db().query("SELECT t,cpu,mem,net_in,net_out,load,io_read,io_write FROM monitor WHERE t>=? ORDER BY t", {std::to_string(since)});
-  for (auto &r : rows) {
-    Json o = Json::object();
-    o["t"] = r.getInt("t");
-    o["cpu"] = r.getDouble("cpu");
-    o["mem"] = r.getDouble("mem");
-    o["net_in"] = r.getDouble("net_in");
-    o["net_out"] = r.getDouble("net_out");
-    o["load"] = r.getDouble("load");
-    o["io_read"] = r.getDouble("io_read");
-    o["io_write"] = r.getDouble("io_write");
-    arr.push(o);
+  if (maxPoints > 0 && minutes > 90) {
+    int64_t bucket = std::max<int64_t>(15, (int64_t(minutes) * 60) / maxPoints);
+    std::string bStr = std::to_string(bucket);
+    db().queryEach(
+        "SELECT (t/?)*? AS bt, AVG(cpu), AVG(mem), AVG(net_in), AVG(net_out), AVG(load), AVG(io_read), AVG(io_write) "
+        "FROM monitor WHERE t>=? GROUP BY t/? ORDER BY bt",
+        {bStr, bStr, std::to_string(since), bStr}, [&](sqlite3_stmt *stmt) {
+          Json o = Json::object();
+          o["t"] = sqlite3_column_int64(stmt, 0);
+          o["cpu"] = sqlite3_column_double(stmt, 1);
+          o["mem"] = sqlite3_column_double(stmt, 2);
+          o["net_in"] = sqlite3_column_double(stmt, 3);
+          o["net_out"] = sqlite3_column_double(stmt, 4);
+          o["load"] = sqlite3_column_double(stmt, 5);
+          o["io_read"] = sqlite3_column_double(stmt, 6);
+          o["io_write"] = sqlite3_column_double(stmt, 7);
+          arr.push(std::move(o));
+        });
+  } else {
+    db().queryEach("SELECT t,cpu,mem,net_in,net_out,load,io_read,io_write FROM monitor WHERE t>=? ORDER BY t",
+                   {std::to_string(since)}, [&](sqlite3_stmt *stmt) {
+                     Json o = Json::object();
+                     o["t"] = sqlite3_column_int64(stmt, 0);
+                     o["cpu"] = sqlite3_column_double(stmt, 1);
+                     o["mem"] = sqlite3_column_double(stmt, 2);
+                     o["net_in"] = sqlite3_column_double(stmt, 3);
+                     o["net_out"] = sqlite3_column_double(stmt, 4);
+                     o["load"] = sqlite3_column_double(stmt, 5);
+                     o["io_read"] = sqlite3_column_double(stmt, 6);
+                     o["io_write"] = sqlite3_column_double(stmt, 7);
+                     arr.push(std::move(o));
+                   });
   }
   return arr;
 }
@@ -566,22 +1168,57 @@ Json netDetailJson() {
   j["total_up"] = s.txTotal;
   j["total_down"] = s.rxTotal;
   Json ifs = Json::array();
-  for (auto &it : s.ifaces) {
+  ifs.arr().reserve(s.ifaces.size());
+  for (const auto &it : s.ifaces) {
     Json i = Json::object();
     i["name"] = it.name;
     i["rx"] = it.rx;
     i["tx"] = it.tx;
     i["rx_speed"] = it.rxSpeed;
     i["tx_speed"] = it.txSpeed;
-    ifs.push(i);
+    ifs.push(std::move(i));
   }
-  j["interfaces"] = ifs;
+  j["interfaces"] = std::move(ifs);
   return j;
 }
 
 Json processListJson() {
-  std::lock_guard lock(g_mu);
-  return Json::parseOr(g_processesJson, Json::array());
+  auto all = getProcessesCached();
+  Json arr = Json::array();
+  arr.arr().reserve(all.size());
+  for (const auto &e : all) arr.push(procEntryToJson(e));
+  return arr;
+}
+
+Json processListQueryJson(const std::string &q, const std::string &sortKey, size_t limit, size_t *totalOut) {
+  auto all = getProcessesCached();
+  if (totalOut) *totalOut = all.size();
+  std::string lq = util::lower(q);
+  std::vector<const ProcEntry *> filtered;
+  filtered.reserve(all.size());
+  for (const auto &e : all) {
+    if (!lq.empty()) {
+      std::string pidText = std::to_string(e.pid);
+      if (util::lower(e.name).find(lq) == std::string::npos &&
+          util::lower(e.cmd).find(lq) == std::string::npos &&
+          util::lower(e.user).find(lq) == std::string::npos &&
+          pidText.find(lq) == std::string::npos) {
+        continue;
+      }
+    }
+    filtered.push_back(&e);
+  }
+  std::sort(filtered.begin(), filtered.end(), [&](const ProcEntry *a, const ProcEntry *b) {
+    if (sortKey == "pid") return a->pid < b->pid;
+    if (sortKey == "mem") return a->mem > b->mem;
+    if (sortKey == "name") return a->name < b->name;
+    return a->cpu > b->cpu;
+  });
+  if (filtered.size() > limit) filtered.resize(limit);
+  Json arr = Json::array();
+  arr.arr().reserve(filtered.size());
+  for (const ProcEntry *e : filtered) arr.push(procEntryToJson(*e));
+  return arr;
 }
 
 Json killProcessJson(int pid, int sig) {

@@ -1,4 +1,5 @@
 #include "tasks.hpp"
+#include "agent.hpp"
 #include "core/audit.hpp"
 #include "store.hpp"
 #include "util.hpp"
@@ -10,6 +11,7 @@
 #include <set>
 #include <sys/types.h>
 #include <thread>
+#include <vector>
 
 namespace panel {
 
@@ -34,8 +36,10 @@ void flushLogLocked(Task &t) {
   if (t.pendingLog.empty()) return;
   try {
     std::string now = std::to_string(util::nowSec());
-    for (auto &line : t.pendingLog)
-      db().insert("INSERT INTO task_logs(task_id,t,line) VALUES(?,?,?)", {t.id, now, line});
+    db().transaction([&] {
+      for (auto &line : t.pendingLog)
+        db().insert("INSERT INTO task_logs(task_id,t,line) VALUES(?,?,?)", {t.id, now, line});
+    });
     t.pendingLog.clear();
   } catch (...) {
   }
@@ -309,7 +313,10 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
   syncTask(task);
   if (finalState == TaskState::RetryWait) {
     // Keep the lock while waiting so a duplicate submission stays blocked.
-    std::this_thread::sleep_for(std::chrono::seconds(backoffSeconds(task->attempts)));
+    std::unique_lock lk(g_limitMu);
+    g_limitCv.wait_for(lk, std::chrono::seconds(backoffSeconds(task->attempts)),
+                       [&] { return task->cancel.load() || agent::stopping.load(); });
+    lk.unlock();
     if (task->cancel.load()) {
       {
         std::lock_guard lock(task->mu);
@@ -323,6 +330,11 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
         }
       }
       releaseTaskLock(task);
+      pruneFinishedTasks();
+      return;
+    }
+    if (agent::stopping.load()) {
+      releaseTaskLock(task);
       return;
     }
     task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
@@ -331,6 +343,7 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
     return;
   }
   releaseTaskLock(task);
+  pruneFinishedTasks();
 }
 
 // Runs fn in a detached thread, driving the persisted state machine.
@@ -569,12 +582,15 @@ std::vector<Json> listTasks() {
     }
   }
   try {
-    for (auto &r : db().query("SELECT * FROM tasks ORDER BY created DESC LIMIT 40")) {
+    for (auto &r :
+         db().query("SELECT id,name,kind,status,state,created,started,finished,progress,parent,attempts,"
+                    "max_attempts,retry_at,lock_key,result,payload,resumable,user FROM tasks "
+                    "ORDER BY created DESC LIMIT 40")) {
       if (seen.count(r.get("id"))) continue;
       auto t = taskFromRow(r);
       Json j = taskToJson(*t);
       j["log"] = ""; // history rows only expose the log through the detail endpoint
-      out.push_back(j);
+      out.push_back(std::move(j));
     }
   } catch (...) {
   }
@@ -582,6 +598,37 @@ std::vector<Json> listTasks() {
             [](const Json &a, const Json &b) { return a.at("created").asInt() > b.at("created").asInt(); });
   if (out.size() > 50) out.resize(50);
   return out;
+}
+
+void pruneFinishedTasks(int64_t now) {
+  if (now == 0) now = util::nowSec();
+  constexpr size_t kKeepRecentFinished = 10;
+  constexpr int64_t kMaxFinishedAgeSec = 300;
+  struct Entry {
+    std::string id;
+    int64_t finished;
+  };
+  std::lock_guard glock(g_mu);
+  std::vector<Entry> finished;
+  for (auto &[id, t] : g_tasks) {
+    TaskState s;
+    int64_t fin = 0;
+    {
+      std::lock_guard tlock(t->mu);
+      s = t->state;
+      fin = t->finished;
+      if (!taskStateActive(s) && t->pendingLog.empty()) {
+        // Already flushed to SQLite; trim oversized in-memory buffers only after leaving g_tasks below.
+      }
+    }
+    if (!taskStateActive(s)) finished.push_back({id, fin});
+  }
+  std::sort(finished.begin(), finished.end(), [](const Entry &a, const Entry &b) { return a.finished > b.finished; });
+  for (size_t i = 0; i < finished.size(); ++i) {
+    if (i >= kKeepRecentFinished || (finished[i].finished > 0 && now - finished[i].finished > kMaxFinishedAgeSec)) {
+      g_tasks.erase(finished[i].id);
+    }
+  }
 }
 
 Json taskDetailJson(const std::string &id) {

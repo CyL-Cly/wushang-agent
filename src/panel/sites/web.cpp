@@ -1,7 +1,10 @@
 #include "sites/web.hpp"
 #include "webserver/manager.hpp"
+#include <cctype>
 #include <chrono>
+#include <dirent.h>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <unistd.h>
 
@@ -112,19 +115,33 @@ int64_t webPid(const WebServer &ws) {
     }
   }
   if (p > 0 && looksLikeWeb(p)) return p;
-  // pid file missing/stale: locate the master process by its binary path
-  auto r = util::execArgs({"pgrep", "-o", "-f", ws.bin}, 5);
-  if (r.code == 0) {
-    auto lines = util::splitLines(r.out);
-    if (!lines.empty()) {
-      try {
-        int64_t q = std::stoll(util::trim(lines[0]));
-        if (q > 0 && looksLikeWeb(q)) return q;
-      } catch (...) {
+  // pid file missing/stale: scan /proc directly to find the oldest (lowest PID) matching master process.
+  int64_t best = 0;
+  DIR *d = ::opendir("/proc");
+  if (d) {
+    while (struct dirent *ent = ::readdir(d)) {
+      const char *name = ent->d_name;
+      if (!std::isdigit(static_cast<unsigned char>(name[0]))) continue;
+      bool allDigits = true;
+      for (const char *c = name; *c; ++c) {
+        if (!std::isdigit(static_cast<unsigned char>(*c))) {
+          allDigits = false;
+          break;
+        }
       }
+      if (!allDigits) continue;
+      int64_t q = 0;
+      try {
+        q = std::stoll(name);
+      } catch (...) {
+        continue;
+      }
+      if (q <= 0 || (best > 0 && q >= best)) continue;
+      if (looksLikeWeb(q)) best = q;
     }
+    ::closedir(d);
   }
-  return 0;
+  return best;
 }
 
 std::string webVersion(const WebServer &ws) {
