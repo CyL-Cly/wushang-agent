@@ -638,6 +638,7 @@ void HttpServer::handleConn(Conn *c) {
 
     Request req;
     req.method = std::move(ph.method);
+    req.tls = c->ssl != nullptr;
     req.headers = std::move(ph.headers);
     req.remote_ip = c->remote_ip;
     req.target = std::move(ph.target);
@@ -896,6 +897,7 @@ void HttpServer::handleConn(Conn *c) {
     }
     if (resp.close) keepAlive = false;
 
+    if (c->ssl) resp.headers["Strict-Transport-Security"] = "max-age=31536000";
     std::string headOut;
     if (!resp.file_path.empty()) {
       struct stat st{};

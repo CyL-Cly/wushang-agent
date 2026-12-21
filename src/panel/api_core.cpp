@@ -154,6 +154,14 @@ Response settingsSet(Request &req) {
       "mail_tls"};
   bool rebind = false;
   std::string bind = getSetting("panel_bind", "0.0.0.0");
+  auto setting = [&](const std::string &key, const std::string &fallback) {
+    if (!body.contains(key)) return fallback;
+    const auto &v = body.at(key);
+    return v.isString() ? v.asString() : v.dump();
+  };
+  auto nextBind = setting("panel_bind", bind);
+  check(setting("panel_https", getSetting("panel_https", "1")) != "0" ||
+        nextBind == "127.0.0.1" || nextBind == "::1", "关闭 HTTPS 前请将监听地址设为 127.0.0.1 或 ::1");
   std::string port = getSetting("panel_port");
   for (auto &[k, v] : body.obj()) {
     if (!allowed.count(k)) continue;
@@ -256,6 +264,7 @@ Response monitorPresenceHandler(Request &req) {
 }
 
 Response processesHandler(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   std::string q = req.queryParam("q");
   std::string sortKey = req.queryParam("sort", "cpu");
   size_t limit = 100;
@@ -414,7 +423,7 @@ bool allowedLog(const std::string &path, std::string &real) {
 }
 
 Response logsList(Request &req) {
-  (void)req;
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   Json groups = Json::array();
   struct Group {
     std::string name;
@@ -459,6 +468,7 @@ Response logsList(Request &req) {
 }
 
 Response logsTail(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   std::string path = req.queryParam("path");
   std::string real;
   check(allowedLog(path, real), "不允许访问该日志文件");
@@ -495,6 +505,7 @@ Response logsClear(Request &req) {
 }
 
 Response logsDmesg(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto r = util::execArgs({"dmesg"}, 10);
   Json arr = Json::array();
   auto lines = util::splitLines(util::trim(r.out));

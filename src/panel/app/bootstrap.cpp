@@ -254,7 +254,7 @@ std::string publicIp(bool allowNetwork) {
 }
 
 std::string panelUrl(const std::string &bind, int port, bool https, bool allowNetwork) {
-  std::string host = bind;
+  std::string host = !https && bind != "::1" ? "127.0.0.1" : bind;
   if (host.empty() || host == "0.0.0.0" || host == "::") {
     host = publicIp(allowNetwork);
     if (host.empty()) host = "<服务器IP>";

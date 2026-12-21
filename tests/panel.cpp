@@ -22,6 +22,7 @@
 #include "ssl/cert.hpp"
 #include "ssl/issue.hpp"
 #include "store.hpp"
+#include "store_signature.hpp"
 #include "tasks/tasks.hpp"
 #include "util.hpp"
 #include "webserver/manager.hpp"
@@ -1944,7 +1945,7 @@ TEST(PanelWebServer, InstallScriptTargetsStaging) {
   EXPECT_NE(custom.find("--add-module=/opt/nginx-foo"), std::string::npos);
   EXPECT_NE(custom.find("--add-module=/www/server/src/cm-foo-1.0-"), std::string::npos);
   EXPECT_NE(custom.find("https://example.com/mods/foo-1.0.tar.gz"), std::string::npos);
-  EXPECT_NE(custom.find("tar xzf '/www/server/src/cm-foo-1.0-"), std::string::npos);
+  EXPECT_NE(custom.find(" extract '/www/server/src/cm-foo-1.0-"), std::string::npos);
 
   auto unit = serviceUnitContent("openresty");
   EXPECT_NE(unit.find("ExecStart=/www/server/openresty/nginx/sbin/nginx"), std::string::npos);
@@ -2825,9 +2826,24 @@ TEST(PanelAppStore, DefaultSourceSeededByMigration) {
   EXPECT_FALSE(rows[0].get("name").empty());
 }
 
+TEST(PanelAppStore, VerifySignedCatalogBytes) {
+  const std::string body = R"({"schema_version":2,"apps":[]})";
+  const std::string key = "8de93fb5b425724cd1be410f770ec883fba2dc6b88a818e89fce7905592eee52";
+  const std::string signature =
+      "eabcbe5261c47ac311ea9a901cb9df91a626825bd39ada18394cd83fee539207"
+      "35aa27939a2dc24db02071f8250d9227a4ce5c0a03748d00b54a8c0e1720e608";
+  EXPECT_TRUE(verifyCatalog(body, signature, key));
+  EXPECT_FALSE(verifyCatalog(body + " ", signature, key));
+  EXPECT_FALSE(verifyCatalog(body, "", key));
+  EXPECT_FALSE(verifyCatalog(body, signature, std::string(64, '0')));
+}
+
 TEST(PanelAppStore, ValidatorsRejectUnsafeInputs) {
   EXPECT_TRUE(validStoreSourceUrl("https://wushang.dagongren.tech/app-store/apps.json"));
-  EXPECT_TRUE(validStoreSourceUrl("http://127.0.0.1:5500/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl("http://127.0.0.1:5500/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl("https://127.0.0.1/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl("https://user@example.com/apps.json"));
+  EXPECT_FALSE(validStoreSourceUrl("http://example.com/apps.json"));
   EXPECT_FALSE(validStoreSourceUrl(""));
   EXPECT_FALSE(validStoreSourceUrl("file:///etc/passwd"));
   EXPECT_FALSE(validStoreSourceUrl("ftp://example.com/apps.json"));
@@ -2916,7 +2932,7 @@ TEST(PanelAppStore, ParseCatalogValidAndInvalid) {
   EXPECT_FALSE(parseAppStoreCatalog("{\"foo\":\"bar\"}", apps, storeName, err));
 }
 
-TEST(PanelAppStore, StoreRoutesServeCachedCatalogAndManageSources) {
+TEST(PanelAppStore, StoreRoutesRejectUnsignedCacheAndManageSources) {
   ensureDb();
   static bool routesReady = [] {
     registerSoftwareRoutes();
@@ -2949,7 +2965,7 @@ TEST(PanelAppStore, StoreRoutesServeCachedCatalogAndManageSources) {
   auto listJson = Json::parse(listResp.body);
   ASSERT_TRUE(listJson.at("ok").asBool());
   EXPECT_EQ(listJson.at("data").at("default_source_url").str(), kDefaultAppStoreUrl);
-  EXPECT_GE(listJson.at("data").at("apps").arr().size(), 1u);
+  EXPECT_TRUE(listJson.at("data").at("apps").arr().empty()) << "unsigned cache must not load";
 
   // Add a disabled custom source (avoids outbound network).
   auto addResp = dispatch("POST", "/api/software/store/sources",
@@ -3163,6 +3179,57 @@ TEST(PanelStore, SettingsCacheInvalidatesOnUpdateAndReopen) {
   EXPECT_EQ(getSetting(key), "beta");
   db().insert("DELETE FROM settings WHERE key=?", {key});
   EXPECT_EQ(getSetting(key, "missing"), "missing");
+}
+
+TEST(PanelAuth, DistributedFailuresBlockAccountWithoutGrowingLog) {
+  ensureDb();
+  auth::registerAuthRoutes();
+  const std::string user = "login_audit_test";
+  auto now = std::to_string(util::nowSec());
+  db().insert("DELETE FROM login_events WHERE user=?", {user});
+  for (int i = 1; i <= 5; ++i)
+    db().insert("INSERT INTO login_events(t,ip,user,ok,reason) VALUES(?,?,?,0,'bad-credentials')",
+                {now, "192.0.2." + std::to_string(i), user});
+  Request req;
+  req.method = "POST";
+  req.remote_ip = "192.0.2.100";
+  req.path = "/api/auth/login";
+  req.body = R"({"username":"login_audit_test","password":"wrong"})";
+  Response resp;
+  bool matched = false;
+  try {
+    router().dispatch(req, resp, matched);
+    ADD_FAILURE() << "Account ban not enforced";
+  } catch (const ApiError &err) {
+    EXPECT_EQ(err.status, 429);
+  }
+  EXPECT_EQ(db().query("SELECT id FROM login_events WHERE user=?", {user}).size(), 5u);
+  db().insert("DELETE FROM login_events WHERE user=?", {user});
+  req.method = "GET";
+  req.path = "/api/auth/status";
+  ASSERT_TRUE(router().dispatch(req, resp, matched));
+  EXPECT_EQ(Json::parse(resp.body).at("data").dump(), R"({"logged_in":false})");
+}
+
+TEST(PanelAuth, ReadonlyUsesExactMonitoringRoutes) {
+  for (const auto &path : {"/api/overview", "/api/monitor/history", "/api/monitor/network", "/api/auth/status"}) {
+    EXPECT_TRUE(auth::readonlyAllowed("GET", path));
+    EXPECT_FALSE(auth::readonlyAllowed("POST", path));
+  }
+  EXPECT_TRUE(auth::readonlyAllowed("POST", "/api/auth/password"));
+  EXPECT_FALSE(auth::readonlyAllowed("DELETE", "/api/auth/password"));
+  for (const auto &path : {"/api/sessions", "/api/logs", "/api/logs/tail", "/api/cron", "/api/tasks",
+                           "/api/monitor/processes", "/api/docker/containers/abc/inspect", "/api/new-route",
+                           "/api/overview/detail", "/api/files", "/api/users", "/api/settings"}) {
+    EXPECT_FALSE(auth::readonlyAllowed("GET", path));
+    EXPECT_FALSE(auth::readonlyAllowed("HEAD", path));
+  }
+}
+
+TEST(PanelAudit, SensitiveArguments) {
+  for (const auto &cmd : {"mysql -pMySecret", "redis --requirepass MySecret", "cmd --token MySecret",
+                         "java -Ddb.password=MySecret", R"({"password":"MySecret"})"})
+    EXPECT_EQ(redactSecrets(cmd).find("MySecret"), std::string::npos);
 }
 
 TEST(PanelAuth, SessionCacheInvalidatesOnRevokeAndDisable) {

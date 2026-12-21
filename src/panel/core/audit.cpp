@@ -13,6 +13,7 @@ bool isHexChar(char c) { return isdigit((unsigned char)c) || (c >= 'a' && c <= '
 
 bool sensitiveKey(const std::string &key) {
   std::string k = util::lower(key);
+  if (k == "key" || k == "--key" || k == "requirepass" || k == "--requirepass") return true;
   static const char *needles[] = {"authorization", "bearer", "token", "secret", "password", "passwd",
                                   "api_key",       "api-key", "apikey", "private_key", "private-key",
                                   "credential",    "signature"};
@@ -32,10 +33,16 @@ std::string maskAssignments(const std::string &in) {
     size_t j = i;
     // Allow a closing quote right after the key, e.g. JSON `"password": "..."`.
     if (j < in.size() && (in[j] == '"' || in[j] == '\'')) {
-      size_t closeQ = in.find(in[j], j + 1);
-      if (closeQ != std::string::npos) j = closeQ + 1;
+      ++j;
     }
     while (j < in.size() && (in[j] == ' ' || in[j] == '\t')) ++j;
+    // Shell flags may take the next argument or carry an attached value.
+    // Stop at the first high-risk flag rather than leaking quoted substrings.
+    if ((word.starts_with("--") && sensitiveKey(word) && j > i) ||
+        (word.starts_with("-p") && (word.size() > 2 || j > i))) {
+      out += word.starts_with("-p") ? "-p******" : word + " ******";
+      break;
+    }
     if (!word.empty() && j < in.size() && (in[j] == '=' || in[j] == ':') && sensitiveKey(word)) {
       out += in.substr(start, j - start + 1);
       size_t v = j + 1;

@@ -20,9 +20,11 @@ import {
 import { RefreshCw, Skull, Zap } from 'lucide-vue-next'
 import { monitorApi } from '../../api/modules'
 import { errorMessage, formatBytes, formatRate } from '../../api/client'
+import { useAuthStore } from '../../stores/auth'
 import { useThemeStore } from '../../stores/theme'
 import TrendChart, { type TrendSeries } from '../../components/TrendChart.vue'
 
+const auth = useAuthStore()
 const message = useMessage()
 const theme = useThemeStore()
 type Row = Record<string, any>
@@ -55,6 +57,7 @@ async function loadHistory() {
 }
 
 async function loadProcesses() {
+  if (!auth.isAdmin) return
   try {
     const r = await monitorApi.processes()
     processes.value = r.items
@@ -242,7 +245,7 @@ onBeforeUnmount(() => {
 
     <n-card :bordered="true" content-style="padding: 12px" style="margin-top: 12px">
       <n-tabs type="line">
-        <n-tab-pane name="procs" tab="进程">
+        <n-tab-pane v-if="auth.isAdmin" name="procs" tab="进程">
           <div class="ws-filter-bar">
             <n-space align="center">
               <n-input v-model:value="keyword" size="small" placeholder="搜索进程名、命令、用户或 PID" clearable style="width: 280px" />

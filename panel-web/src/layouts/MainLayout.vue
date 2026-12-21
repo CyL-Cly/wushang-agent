@@ -128,7 +128,7 @@ function loadInitialTabs(): OpenTab[] {
   }
 }
 
-const openTabs = ref<OpenTab[]>(loadInitialTabs())
+const openTabs = ref<OpenTab[]>(loadInitialTabs().filter(tab => auth.isAdmin || ['/', '/monitor'].includes(tab.path)))
 
 function saveTabs() {
   try {
@@ -205,12 +205,13 @@ function buildMenuOption(it: MenuItem): MenuOption {
   }
 }
 
+const visibleMenu = computed(() => auth.isAdmin ? menuItems : menuItems.filter(item => ['dashboard', 'monitor'].includes(item.key)))
 const desktopMenuOptions = computed<MenuOption[]>(() => {
   if (collapsed.value) {
-    return menuItems.map(buildMenuOption)
+    return visibleMenu.value.map(buildMenuOption)
   }
   const groups: Array<{ name: string; items: MenuItem[] }> = []
-  for (const it of menuItems) {
+  for (const it of visibleMenu.value) {
     const g = it.group || '其他'
     let bucket = groups.find((x) => x.name === g)
     if (!bucket) {
@@ -227,7 +228,7 @@ const desktopMenuOptions = computed<MenuOption[]>(() => {
   }))
 })
 
-const mobileMenuOptions = computed<MenuOption[]>(() => menuItems.map(buildMenuOption))
+const mobileMenuOptions = computed<MenuOption[]>(() => visibleMenu.value.map(buildMenuOption))
 const activeKey = computed(() => route.path)
 const trail = computed(() => {
   const found = findMenuTrail(route.path)
@@ -307,12 +308,12 @@ function onUserMenu(key: string) {
   }
 }
 
-const userOptions = [
+const userOptions = computed(() => [
   { label: '面板设置', key: 'settings', icon: () => h(NIcon, { component: Settings }) },
   { label: '修改密码', key: 'password', icon: () => h(NIcon, { component: KeyRound }) },
   { type: 'divider', key: 'd1' },
   { label: '退出登录', key: 'logout', icon: () => h(NIcon, { component: LogOut }) },
-]
+].filter(item => auth.isAdmin || item.key !== 'settings'))
 
 const roleLabel = computed(() =>
   auth.isAdmin ? '管理员' : auth.user?.role === 'readonly' || auth.user?.role === 'viewer' ? '只读用户' : auth.user?.role || '',
@@ -419,6 +420,7 @@ const paletteActions = computed<PaletteAction[]>(() => [
 ])
 
 function onGlobalKey(e: KeyboardEvent) {
+  if (!auth.isAdmin) return
   if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
     e.preventDefault()
     paletteOpen.value = !paletteOpen.value
@@ -439,7 +441,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', onPageHide)
   reportPresence(document.visibilityState === 'visible')
-  tasks.startPolling(4000)
+  if (auth.isAdmin) tasks.startPolling(4000)
 })
 
 onBeforeUnmount(() => {
@@ -542,6 +544,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="topbar-right">
+          <template v-if="auth.isAdmin">
           <button class="search-trigger" title="全局搜索 (Ctrl+K)" @click="paletteOpen = true">
             <n-icon :component="Search" :size="15" />
             <span class="search-text">搜索页面或操作…</span>
@@ -590,6 +593,7 @@ onBeforeUnmount(() => {
               <n-icon :component="Bell" :size="17" />
             </template>
           </n-button>
+          </template>
 
           <n-popover trigger="click" placement="bottom-end" :width="220">
             <template #trigger>
@@ -688,12 +692,12 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
-    <CommandPalette v-model:show="paletteOpen" :actions="paletteActions" />
-    <TaskDrawer
+    <CommandPalette v-if="auth.isAdmin" v-model:show="paletteOpen" :actions="paletteActions" />
+    <TaskDrawer v-if="auth.isAdmin"
       :show="tasks.drawerOpen"
       @update:show="(v: boolean) => (v ? tasks.openTaskCenter() : tasks.closeTaskCenter())"
     />
-    <UpdateModal
+    <UpdateModal v-if="auth.isAdmin"
       v-model:show="updateOpen"
       @checking="(v: boolean) => (updateChecking = v)"
       @checked="(info) => (updateBadge = info)"

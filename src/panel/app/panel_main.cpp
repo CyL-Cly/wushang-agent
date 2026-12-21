@@ -395,6 +395,10 @@ int runPanel(int argc, char **argv) {
     std::string bind = opt.bind.empty() ? getSetting("panel_bind", "0.0.0.0") : opt.bind;
     int port = (opt.port >= 1 && opt.port <= 65535) ? opt.port : ensurePanelPort(bind);
     bool tls = getSetting("panel_https", "1") != "0";
+    if (!tls) {
+      if (bind != "::1" && bind != "127.0.0.1") bind = "127.0.0.1";
+      std::cerr << "警告：明文 HTTP 仅监听本机回环地址，请使用 HTTPS 访问面板\n";
+    }
     std::string cert = panelCertFile(), key = panelKeyFile();
     if (tls && (!util::exists(cert) || !util::exists(key))) {
       std::cerr << "HTTPS 证书或私钥缺失，拒绝降级为明文监听\n";

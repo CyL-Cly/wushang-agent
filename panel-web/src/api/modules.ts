@@ -624,6 +624,9 @@ export interface AppStoreItem extends Row {
   install_type: string
   install_command: string
   install_script_url: string
+  source_url: string
+  install_sha256: string
+  uninstall_sha256: string
   uninstall_command: string
   check_path: string
   service_name: string
@@ -648,9 +651,10 @@ export const softwareStoreApi = {
   updateSource: (id: number | string, body: { name?: string; url?: string; enabled?: boolean }) =>
     post<AppStoreSource>(`/api/software/store/sources/${id}`, body),
   deleteSource: (id: number | string) => del<Row>(`/api/software/store/sources/${id}`),
-  install: (id: string, sourceId?: number) =>
-    post<Row>('/api/software/store/install', sourceId ? { id, source_id: sourceId } : { id }),
-  uninstall: (id: string) => post<Row>('/api/software/store/uninstall', { id }),
+  install: (app: AppStoreItem) =>
+    post<Row>('/api/software/store/install', { id: app.id, source_id: app.source_id, sha256: app.install_sha256 }),
+  uninstall: (app: AppStoreItem) =>
+    post<Row>('/api/software/store/uninstall', { id: app.id, source_id: app.source_id, sha256: app.uninstall_sha256 }),
   action: (id: string, action: string) => post<{ output: string; ok: boolean }>('/api/software/store/action', { id, action }),
 }
 

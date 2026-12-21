@@ -180,13 +180,13 @@ const storeCategory = ref<string | null>(null)
 const storeInstallModal = reactive({
   show: false,
   app: null as AppStoreItem | null,
+  uninstall: false,
   busy: false,
 })
 
 const scriptModal = reactive({
   show: false,
   title: '',
-  oneliner: '',
   script: '',
 })
 
@@ -319,7 +319,8 @@ const filteredStoreApps = computed(() => {
 
 const failedSources = computed(() => storeSources.value.filter((s) => s.enabled && s.last_error))
 
-function openStoreInstall(app: AppStoreItem) {
+function openStoreInstall(app: AppStoreItem, uninstall = false) {
+  storeInstallModal.uninstall = uninstall
   storeInstallModal.app = app
   storeInstallModal.show = true
 }
@@ -328,12 +329,14 @@ async function confirmStoreInstall() {
   if (!storeInstallModal.app) return
   storeInstallModal.busy = true
   try {
-    const r = await softwareStoreApi.install(storeInstallModal.app.id, storeInstallModal.app.source_id)
+    const r = storeInstallModal.uninstall
+      ? await softwareStoreApi.uninstall(storeInstallModal.app)
+      : await softwareStoreApi.install(storeInstallModal.app)
     storeInstallModal.show = false
-    message.success(`已创建 ${storeInstallModal.app.name} 安装任务`)
+    message.success(`已创建 ${storeInstallModal.app.name} ${storeInstallModal.uninstall ? '卸载' : '安装'}任务`)
     tasks.openTaskCenter(r)
   } catch (e) {
-    message.error('安装失败：' + errorMessage(e))
+    message.error(errorMessage(e))
   } finally {
     storeInstallModal.busy = false
   }
@@ -350,21 +353,9 @@ async function storeAct(app: AppStoreItem, action: string) {
   }
 }
 
-async function storeUninstall(app: AppStoreItem) {
-  try {
-    const r = await softwareStoreApi.uninstall(app.id)
-    message.success(`已创建卸载 ${app.name} 的任务`)
-    await loadStore(false)
-    tasks.openTaskCenter(r)
-  } catch (e) {
-    message.error('卸载失败：' + errorMessage(e))
-  }
-}
-
 function openScriptModal(app: AppStoreItem) {
   scriptModal.title = `${app.name} v${app.version} 安装脚本`
-  scriptModal.oneliner = app.install_script_url ? `curl -fsSL ${app.install_script_url} | sudo bash` : ''
-  scriptModal.script = app.install_command || (app.install_script_url ? `# 远程脚本：${app.install_script_url}` : '')
+  scriptModal.script = app.install_command
   scriptModal.show = true
 }
 
@@ -684,7 +675,7 @@ onMounted(refreshAll)
       </template>
 
       <n-alert v-if="failedSources.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
-        部分商店源同步异常（当前可能展示缓存数据）：
+        部分商店源同步异常。缓存仅供查看，执行前会重新验签。
         {{ failedSources.map((s) => `${s.name}: ${s.last_error}`).join('；') }}
       </n-alert>
 
@@ -763,15 +754,10 @@ onMounted(refreshAll)
             >
               <template #icon><ExternalLink :size="13" /></template>
             </n-button>
-            <n-popconfirm v-if="app.installed && app.uninstall_command" @positive-click="storeUninstall(app)">
-              <template #trigger>
-                <n-button size="small" quaternary type="error">
-                  <template #icon><Trash2 :size="13" /></template>
-                  卸载
-                </n-button>
-              </template>
-              确定卸载 {{ app.name }}？
-            </n-popconfirm>
+            <n-button v-if="app.installed && app.uninstall_command" size="small" quaternary type="error" @click="openStoreInstall(app, true)">
+              <template #icon><Trash2 :size="13" /></template>
+              卸载
+            </n-button>
           </n-space>
         </n-card>
       </div>
@@ -1027,34 +1013,26 @@ onMounted(refreshAll)
     <n-modal
       v-model:show="storeInstallModal.show"
       preset="card"
-      :title="`安装 ${storeInstallModal.app?.name || ''} v${storeInstallModal.app?.version || ''}`"
+      :title="`${storeInstallModal.uninstall ? '卸载' : '安装'} ${storeInstallModal.app?.name || ''} v${storeInstallModal.app?.version || ''}`"
       style="width: min(680px, 94vw)"
     >
       <template v-if="storeInstallModal.app">
         <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
-          来源：{{ storeInstallModal.app.source_name }}。请确认以下脚本内容后再执行，安装后会自动打开任务中心并实时显示日志。
+          脚本将以 root 身份运行，请核对来源和内容。
+          <div style="overflow-wrap: anywhere">{{ storeInstallModal.app.source_url }}</div>
+          <div class="ws-mono" style="overflow-wrap: anywhere">SHA-256 {{ storeInstallModal.uninstall ? storeInstallModal.app.uninstall_sha256 : storeInstallModal.app.install_sha256 }}</div>
         </n-alert>
-        <pre class="script-pre ws-mono">{{ storeInstallModal.app.install_command || storeInstallModal.app.install_script_url }}</pre>
+        <pre class="script-pre ws-mono">{{ storeInstallModal.uninstall ? storeInstallModal.app.uninstall_command : storeInstallModal.app.install_command }}</pre>
       </template>
       <template #footer>
         <n-space justify="end">
           <n-button quaternary @click="storeInstallModal.show = false">取消</n-button>
-          <n-button type="primary" :loading="storeInstallModal.busy" @click="confirmStoreInstall">确认并开始安装</n-button>
+          <n-button type="primary" :loading="storeInstallModal.busy" @click="confirmStoreInstall">确认并开始{{ storeInstallModal.uninstall ? '卸载' : '安装' }}</n-button>
         </n-space>
       </template>
     </n-modal>
 
     <n-modal v-model:show="scriptModal.show" preset="card" :title="scriptModal.title" style="width: min(680px, 94vw)">
-      <div v-if="scriptModal.oneliner" style="margin-bottom: 12px">
-        <div class="ws-muted" style="font-size: 12px; margin-bottom: 4px">一键安装命令：</div>
-        <div class="oneliner-box">
-          <code class="ws-mono">{{ scriptModal.oneliner }}</code>
-          <n-button size="tiny" secondary @click="copyText(scriptModal.oneliner, '一键命令')">
-            <template #icon><Copy :size="13" /></template>
-            复制
-          </n-button>
-        </div>
-      </div>
       <div class="ws-muted" style="font-size: 12px; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center">
         <span>安装脚本内容：</span>
         <n-button size="tiny" quaternary @click="copyText(scriptModal.script, '脚本内容')">
@@ -1235,18 +1213,6 @@ onMounted(refreshAll)
 .node-ver-del:hover {
   opacity: 1;
   color: #ef4444;
-}
-.oneliner-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid rgba(128, 128, 128, 0.25);
-  background: rgba(128, 128, 128, 0.08);
-  font-size: 12px;
-  word-break: break-all;
 }
 .script-pre {
   margin: 0;

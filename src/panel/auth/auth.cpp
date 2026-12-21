@@ -64,15 +64,11 @@ int64_t settingInt(const std::string &key, int64_t def, int64_t minValue) {
   }
 }
 
-std::string sessionCookie(const std::string &token, int64_t maxAge) {
+std::string sessionCookie(const Request &req, const std::string &token, int64_t maxAge) {
   std::string c = std::string(kCookie) + "=" + token + "; Path=" + entryPrefix() +
                   "/; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(maxAge);
-  if (getSetting("panel_https", "1") != "0") c += "; Secure";
+  if (req.tls || getSetting("panel_https", "1") != "0") c += "; Secure";
   return c;
-}
-
-std::string clearedCookie() {
-  return std::string(kCookie) + "=; Path=" + entryPrefix() + "/; HttpOnly; SameSite=Strict; Max-Age=0";
 }
 
 bool readonlyAllowedPost(const std::string &path) {
@@ -296,7 +292,7 @@ Session sessionFromRequest(const Request &req) {
   }
   s.ok = true;
   s.user = rows[0].get("user");
-  s.role = rows[0].get("role", "admin");
+  s.role = rows[0].get("role");
   s.token = token;
   s.expires = expires;
   {
@@ -357,21 +353,11 @@ void destroyAllSessions() {
 
 // ------------------------- guards -------------------------
 
-bool readonlyDenied(const std::string &path) {
-  static const char *denied[] = {"/api/files",
-                                 "/api/backup",
-                                 "/api/backups",
-                                 "/api/terminal",
-                                 "/ws/terminal",
-                                 "/api/dns/accounts",
-                                 "/api/dns/ca",
-                                 "/api/certificates/ca",
-                                 "/api/certificates/download",
-                                 "/api/keys",
-                                 "/api/recovery"};
-  for (auto *p : denied)
-    if (path == p || util::startsWith(path, std::string(p) + "/")) return true;
-  return false;
+bool readonlyAllowed(const std::string &method, const std::string &path) {
+  if (method == "POST") return readonlyAllowedPost(path);
+  if (method != "GET" && method != "HEAD") return false;
+  return path == "/api/overview" || path == "/api/monitor/history" ||
+         path == "/api/monitor/network" || path == "/api/auth/status";
 }
 
 bool isAdmin(const Request &req) { return req.role == "admin"; }
@@ -537,15 +523,9 @@ bool guard(Request &req, Response &resp) {
     resp = Response::error("缺少防跨站请求头", 403);
     return false;
   }
-  if (s.role == "readonly") {
-    if (readonlyDenied(req.path)) {
-      resp = Response::error("只读账号无权访问该资源", 403);
-      return false;
-    }
-    if (mutating && !readonlyAllowedPost(req.path)) {
-      resp = Response::error("只读账号无法执行此操作", 403);
-      return false;
-    }
+  if (s.role != "admin" && (s.role != "readonly" || !readonlyAllowed(req.method, req.path))) {
+    resp = Response::error("当前账号无权访问该资源", 403);
+    return false;
   }
   req.user = s.user;
   req.role = s.role;
@@ -563,42 +543,50 @@ bool guard(Request &req, Response &resp) {
 namespace {
 
 void recordLogin(const std::string &ip, const std::string &user, bool ok, const std::string &reason) {
-  db().insert("INSERT INTO login_events(t,ip,user,ok,reason) VALUES(?,?,?,?,?)",
-              {std::to_string(util::nowSec()), ip, user, ok ? "1" : "0", reason});
-  // Keep the table bounded without losing recent forensic history.
-  db().exec("DELETE FROM login_events WHERE t < " + std::to_string(util::nowSec() - 30 * 86400));
+  auto id = db().insert("INSERT INTO login_events(t,ip,user,ok,reason) VALUES(?,?,?,?,?)",
+                        {std::to_string(util::nowSec()), ip, user, ok ? "1" : "0", reason});
+  if (id % 100 == 0) {
+    db().exec("DELETE FROM login_events WHERE id <= " + std::to_string(id - 50000) +
+              " OR t < " + std::to_string(util::nowSec() - 30 * 86400));
+  }
 }
 
-bool rateLimited(const std::string &ip, std::string &reason) {
-  int64_t maxFail = settingInt("login_max_fail", 5, 1);
-  int64_t window = settingInt("login_window", 300, 30);
-  int64_t banSec = settingInt("login_ban_sec", 900, 30);
-  int64_t now = util::nowSec();
-  auto rows = db().query("SELECT COUNT(*) AS c, COALESCE(MAX(t),0) AS last FROM login_events WHERE ip=? AND ok=0 AND t>?",
-                         {ip, std::to_string(now - window)});
-  if (rows.empty()) return false;
-  if (rows[0].getInt("c") < maxFail) return false;
-  int64_t last = rows[0].getInt("last");
-  if (now - last < banSec) {
-    reason = "登录失败次数过多，请在 " + std::to_string((banSec - (now - last) + 59) / 60) + " 分钟后重试";
-    return true;
-  }
-  return false;
+bool rateLimited(const std::string &ip, const std::string &user) {
+  const int64_t maxFail = std::min<int64_t>(settingInt("login_max_fail", 5, 1), 100);
+  const int64_t window = std::min<int64_t>(settingInt("login_window", 300, 30), 86400);
+  const int64_t ban = std::min<int64_t>(settingInt("login_ban_sec", 900, 30), 86400);
+  const int64_t now = util::nowSec();
+  if (!db().query("SELECT 1 FROM login_events WHERE ok=0 AND t>? LIMIT 1 OFFSET 59",
+                  {std::to_string(now - 60)}).empty()) return true;
+  // Anchor each window at the last failure. Rejected retries neither
+  // extend a ban nor create additional audit records.
+  auto blocked = [&](bool account) {
+    std::string filter = account ? "user=? AND id>COALESCE((SELECT MAX(id) FROM login_events WHERE user=? AND ok=1),0)"
+                                 : "ip=?";
+    std::vector<std::string> args = account ? std::vector<std::string>{user, user} : std::vector<std::string>{ip};
+    args.push_back(std::to_string(now - window - ban));
+    auto rows = db().query("SELECT t FROM login_events WHERE " + filter +
+                           " AND ok=0 AND t>? ORDER BY t DESC LIMIT " + std::to_string(maxFail), args);
+    return rows.size() == size_t(maxFail) && now - rows.front().getInt("t") < ban &&
+           rows.front().getInt("t") - rows.back().getInt("t") < window;
+  };
+  return blocked(false) || blocked(true);
 }
 
 Response loginHandler(Request &req) {
   auto body = req.json();
   std::string username = util::trim(body.at("username").str());
   std::string password = body.at("password").str();
-  if (username.empty() || password.empty()) fail("请输入用户名和密码");
-  std::string reason;
-  if (rateLimited(req.remote_ip, reason)) {
-    recordLogin(req.remote_ip, username, false, "rate-limited");
-    fail(reason, 429);
-  }
+  if (username.empty() || password.empty() || username.size() > 256 || password.size() > 4096)
+    fail("请输入有效的用户名和密码");
+  // Argon2 is already serialized. Keep check and failure accounting atomic too.
+  static std::mutex loginMu;
+  std::lock_guard lock(loginMu);
+  if (rateLimited(req.remote_ip, username)) fail("登录失败次数过多，请稍后重试", 429);
+  static const std::string dummy = crypto::hashPassword(crypto::randomBase64Url(32));
   auto rows = db().query("SELECT id,name,password,role,disabled,must_change FROM users WHERE name=?", {username});
-  bool ok = !rows.empty() && rows[0].getInt("disabled") != 1 &&
-            crypto::verifyPassword(password, rows[0].get("password"));
+  bool eligible = !rows.empty() && rows[0].getInt("disabled") != 1;
+  bool ok = crypto::verifyPassword(password, eligible ? rows[0].get("password") : dummy) && eligible;
   if (!ok) {
     recordLogin(req.remote_ip, username, false, "bad-credentials");
     auditLog("auth.login", username, "failed", "用户名或密码错误", &req);
@@ -610,14 +598,15 @@ Response loginHandler(Request &req) {
   std::string token = createSession(username, req);
   auditLog("auth.login", username, "ok", "", &req);
   Json data = Json::object();
-  data["token"] = token;
   Json user = Json::object();
   user["name"] = username;
-  user["role"] = rows[0].get("role", "admin");
+  user["role"] = rows[0].get("role");
   user["must_change"] = rows[0].getInt("must_change") == 1;
   data["user"] = user;
+  data["panel_name"] = getSetting("panel_name", "Wushang 服务器面板");
+  data["version"] = WUSHANG_VERSION;
   Response r = Response::ok(data);
-  r.headers["Set-Cookie"] = sessionCookie(token, sessionTimeout());
+  r.headers["Set-Cookie"] = sessionCookie(req, token, sessionTimeout());
   return r;
 }
 
@@ -625,7 +614,7 @@ Response logoutHandler(Request &req) {
   auto s = sessionFromRequest(req);
   if (s.ok) destroySession(s.token);
   Response r = Response::ok();
-  r.headers["Set-Cookie"] = clearedCookie();
+  r.headers["Set-Cookie"] = sessionCookie(req, "", 0);
   return r;
 }
 
@@ -633,9 +622,9 @@ Response statusHandler(Request &req) {
   auto s = sessionFromRequest(req);
   Json data = Json::object();
   data["logged_in"] = s.ok;
-  data["panel_name"] = getSetting("panel_name", "Wushang 服务器面板");
-  data["version"] = WUSHANG_VERSION;
   if (s.ok) {
+    data["panel_name"] = getSetting("panel_name", "Wushang 服务器面板");
+    data["version"] = WUSHANG_VERSION;
     Json user = Json::object();
     user["name"] = s.user;
     user["role"] = s.role;
@@ -665,7 +654,7 @@ Response changePasswordHandler(Request &req) {
 }
 
 Response listSessionsHandler(Request &req) {
-  (void)req;
+  check(isAdmin(req), "仅管理员可访问", 403);
   Json arr = Json::array();
   for (auto &r : db().query("SELECT id,user,created,last_seen,expires,ip,ua FROM auth_sessions ORDER BY last_seen DESC")) {
     Json o = Json::object();
@@ -698,6 +687,7 @@ Response revokeOthersHandler(Request &req) {
 }
 
 Response loginEventsHandler(Request &req) {
+  check(isAdmin(req), "仅管理员可访问", 403);
   size_t limit = 200;
   try {
     limit = std::clamp<size_t>(std::stoull(req.queryParam("limit", "200")), 1, 1000);

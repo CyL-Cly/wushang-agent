@@ -1,4 +1,7 @@
 #include "api.hpp"
+#include "audit.hpp"
+#include "auth.hpp"
+#include "safe_archive.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
@@ -467,9 +470,10 @@ Response filesCompress(Request &req) {
       if (fs::path(cleanPath(p.str())).parent_path().string() != parent) sameParent = false;
     }
     if (sameParent) {
+      args.push_back("--");
       for (auto &p : body.at("paths").arr()) args.push_back(fs::path(cleanPath(p.str())).filename().string());
     } else {
-      args = {"tar", "czf", target, "-P"};
+      args = {"tar", "czf", target, "--"};
       for (auto &p : body.at("paths").arr()) args.push_back(cleanPath(p.str()));
     }
     r = util::execArgs(args, 1800);
@@ -481,23 +485,13 @@ Response filesCompress(Request &req) {
 }
 
 Response filesDecompress(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string path = cleanPath(body.at("path").str());
   std::string target = cleanPath(body.at("target").str().empty() ? fs::path(path).parent_path().string() : body.at("target").str());
   check(util::exists(path), "压缩包不存在");
-  util::mkdirp(target);
-  util::ExecResult r;
-  if (util::endsWith(util::lower(path), ".zip")) {
-    r = util::execArgs({"unzip", "-o", "-q", path, "-d", target}, 1800);
-  } else if (util::endsWith(util::lower(path), ".tar.gz") || util::endsWith(util::lower(path), ".tgz")) {
-    r = util::execArgs({"tar", "xzf", path, "-C", target}, 1800);
-  } else if (util::endsWith(util::lower(path), ".tar")) {
-    r = util::execArgs({"tar", "xf", path, "-C", target}, 1800);
-  } else if (util::endsWith(util::lower(path), ".gz")) {
-    r = util::execArgs({"sh", "-c", "gunzip -c " + util::shellQuote(path) + " > " + util::shellQuote(target + "/" + fs::path(path).stem().string())}, 1800);
-  } else {
-    fail("不支持的压缩格式");
-  }
+  check(util::exists("/usr/bin/python3"), "安全解压需要系统 Python 3");
+  auto r = util::execArgs({"/usr/bin/python3", "-I", "-S", "-c", kArchiveHelper, "extract", path, target}, 1800);
   if (r.code != 0) fail("解压失败：" + r.out);
   Json data = Json::object();
   data["target"] = target;
@@ -649,7 +643,10 @@ Json cronJson(const Db::Row &r) {
   j["id"] = r.getInt("id");
   j["name"] = r.get("name");
   j["expr"] = r.get("expr");
-  j["command"] = r.get("command");
+  auto command = r.get("command");
+  auto masked = redactSecrets(command);
+  j["command"] = masked;
+  j["command_masked"] = masked != command;
   j["enabled"] = r.getInt("enabled") == 1;
   j["remark"] = r.get("remark");
   j["last_run"] = r.getInt("last_run");
@@ -659,7 +656,7 @@ Json cronJson(const Db::Row &r) {
 }
 
 Response cronList(Request &req) {
-  (void)req;
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   Json arr = Json::array();
   for (auto &r : db().query("SELECT * FROM crontab ORDER BY id DESC")) arr.push(cronJson(r));
   return Response::ok(arr);
@@ -730,12 +727,12 @@ Response cronRun(Request &req) {
   auto task = startTask("计划任务：" + name, "cron", [command, log, id](Task &task) {
     std::ofstream out(log, std::ios::app);
     out << "---- " << util::formatLocal(util::nowSec()) << " ----\n";
-    task.append("$ " + command);
+    task.append("$ " + redactSecrets(command));
     int rc = util::runStream(
         command,
         [&](const std::string &line) {
           task.append(line);
-          out << line << "\n";
+          out << redactSecrets(line) << "\n";
         },
         [&](pid_t pid) { task.pid->store(int(pid)); }, 3600, &task.cancel);
     out << "(exit " << rc << ")\n";
@@ -750,9 +747,10 @@ Response cronRun(Request &req) {
 }
 
 Response cronLogs(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   std::string path = logsDir() + "/cron-" + util::sanitizeName(req.param("id")) + ".log";
   Json arr = Json::array();
-  for (const auto &line : util::tailLines(path, 256 * 1024, 300)) arr.push(line);
+  for (const auto &line : util::tailLines(path, 256 * 1024, 300)) arr.push(redactSecrets(line));
   return Response::ok(arr);
 }
 

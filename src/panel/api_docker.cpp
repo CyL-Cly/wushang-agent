@@ -1,8 +1,10 @@
 #include "api.hpp"
+#include "auth.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -208,6 +210,7 @@ Response containersCreate(Request &req) {
 }
 
 Response containersLogs(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   std::string id = req.param("id");
   check(validId(id), "无效的容器 ID");
   size_t lines = 200;
@@ -222,10 +225,22 @@ Response containersLogs(Request &req) {
 }
 
 Response containersInspect(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   std::string id = req.param("id");
   check(validId(id), "无效的容器 ID");
   auto r = dk({"docker", "inspect", id}, 20);
-  Json j = Json::parseOr(r.out, Json::object());
+  Json j = Json::parseOr(r.out, Json::array());
+  if (j.isArray()) {
+    for (auto &item : j.arr()) {
+      for (auto key : {"Config", "ContainerConfig"}) {
+        if (!item.at(key).at("Env").isArray()) continue;
+        for (auto &env : item[key]["Env"].arr()) {
+          auto entry = env.str();
+          env = entry.substr(0, entry.find('='));
+        }
+      }
+    }
+  }
   return Response::ok(j);
 }
 

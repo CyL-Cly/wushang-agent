@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAuthStore } from '../stores/auth'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NAlert, NButton, NIcon, NPopover, NRadioButton, NRadioGroup, NSelect, NTag, useMessage } from 'naive-ui'
@@ -44,6 +45,7 @@ const tasks = useTaskStore()
 const message = useMessage()
 
 const REFRESH_KEY = 'wushang.dash.interval'
+const auth = useAuthStore()
 const PINNED_KEY = 'wushang.home.pinned'
 const MEMO_KEY = 'wushang.server.memo'
 
@@ -175,6 +177,7 @@ async function refresh(manual = false) {
 watch(() => tasks.newSuccesses, () => void refreshSummaries())
 
 async function refreshSummaries() {
+  if (!auth.isAdmin) return
   const [swRes, certRes, cronRes, dockerRes, secRes] = await Promise.allSettled([
     softwareApi.list(),
     certApi.list(),
@@ -556,7 +559,7 @@ const quickActions = [
     <section class="ws-card dash-section">
       <div class="section-head">
         <span class="section-title">状态</span>
-        <span class="ws-muted section-sub">点击磁盘环形盘可直接打开对应目录</span>
+        <span v-if="auth.isAdmin" class="ws-muted section-sub">点击磁盘环形盘可直接打开对应目录</span>
       </div>
       <div class="gauge-grid">
         <CircleGauge
@@ -584,15 +587,15 @@ const quickActions = [
           :percentage="pct(d.percent)"
           :label="d.mount"
           :subtext="`${formatBytes(d.used)} / ${formatBytes(d.total)}`"
-          :tooltip="`挂载点：${d.mount}\n设备：${d.device} (${d.fs || '-'})\n已用：${formatBytes(d.used)} / 可用：${formatBytes(d.avail)}\n点击在文件管理中打开`"
-          clickable
-          @click="router.push({ path: '/files', query: { path: d.mount } })"
+          :tooltip="`挂载点：${d.mount}\n设备：${d.device} (${d.fs || '-'})\n已用：${formatBytes(d.used)} / 可用：${formatBytes(d.avail)}`"
+          :clickable="auth.isAdmin"
+          @click="auth.isAdmin && router.push({ path: '/files', query: { path: d.mount } })"
         />
       </div>
     </section>
 
     <!-- 3. 「概览」6 宫格资源计数条 -->
-    <section class="overview-grid">
+    <section v-if="auth.isAdmin" class="overview-grid">
       <button class="ws-card ov-card" @click="router.push('/sites')">
         <div class="ov-icon" style="color: #20a53a; background: rgba(32, 165, 58, 0.12)"><n-icon :component="Globe" :size="18" /></div>
         <div class="ov-body">
@@ -654,7 +657,7 @@ const quickActions = [
     </section>
 
     <!-- 4. 双栏主体区 -->
-    <div class="main-grid">
+    <div class="main-grid" :style="auth.isAdmin ? {} : { gridTemplateColumns: '1fr' }">
       <!-- 左栏：实时流量 / 磁盘 IO / CPU&内存 趋势图 -->
       <section class="ws-card dash-section chart-card">
         <div class="chart-head">
@@ -744,7 +747,7 @@ const quickActions = [
             </div>
           </div>
           <div class="disk-list">
-            <div v-for="d in disks" :key="d.mount" class="disk-row" @click="router.push({ path: '/files', query: { path: d.mount } })">
+            <div v-for="d in disks" :key="d.mount" class="disk-row" @click="auth.isAdmin && router.push({ path: '/files', query: { path: d.mount } })">
               <div class="disk-row-left">
                 <n-icon :component="HardDrive" :size="15" class="ws-muted" />
                 <span class="ws-mono disk-row-mount">{{ d.mount }}</span>
@@ -785,7 +788,7 @@ const quickActions = [
       </section>
 
       <!-- 右栏：首页软件 + 快捷入口与备忘录 -->
-      <div class="side-col">
+      <div v-if="auth.isAdmin" class="side-col">
         <section class="ws-card dash-section">
           <div class="section-head">
             <span class="section-title">首页软件</span>

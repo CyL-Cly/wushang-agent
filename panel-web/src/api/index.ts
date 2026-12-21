@@ -15,7 +15,8 @@ export interface AuthStatus {
 }
 
 export interface LoginResult {
-  token?: string
+  panel_name?: string
+  version?: string
   user: UserInfo
 }
 

@@ -1,3 +1,4 @@
+#include "safe_archive.hpp"
 #include "webserver/manager.hpp"
 #include "api.hpp"
 #include "util.hpp"
@@ -185,7 +186,7 @@ bool validCustomModule(const std::string &spec) {
     return spec.size() > 1;
   }
   std::string lower = util::lower(spec);
-  if (!(util::startsWith(lower, "https://") || util::startsWith(lower, "http://"))) return false;
+  if (!validStoreSourceUrl(spec)) return false;
   for (unsigned char c : spec)
     if (c <= 0x20 || c >= 0x7f) return false;
   auto scheme = lower.find("://");
@@ -658,6 +659,11 @@ std::string buildAddonCmd(const std::vector<std::string> &addons, std::string &a
 
 std::string buildCustomModuleCmd(const std::vector<std::string> &customModules, std::string &addLine) {
   std::string s;
+  if (std::any_of(customModules.begin(), customModules.end(), [](const std::string &spec) {
+        return !spec.empty() && spec.front() != '/';
+      })) {
+    s = "ws_archive() { /usr/bin/python3 -I -S -c " + util::shellQuote(kArchiveHelper) + " \"$@\"; }\n";
+  }
   for (const auto &spec : customModules) {
     if (!validCustomModule(spec)) continue;
     if (spec[0] == '/') {
@@ -677,13 +683,10 @@ std::string buildCustomModuleCmd(const std::vector<std::string> &customModules, 
     // Skip the download when a previous build already unpacked the module.
     s += "if [ ! -d " + qdir + " ]; then\n";
     s += "rm -f " + qpart + "\n";
-    s += "curl -fL --retry 3 --connect-timeout 20 -o " + qpart + " " + util::shellQuote(spec) + " && mv -f " + qpart +
-         " " + qarchive + "\n";
+    s += "ws_archive download " + util::shellQuote(spec) + " " + qpart + " || exit 1\n";
+    s += "mv -f " + qpart + " " + qarchive + "\n";
     s += "rm -rf " + qtmp + " && mkdir -p " + qtmp + "\n";
-    if (a.ext == ".zip")
-      s += "unzip -q " + qarchive + " -d " + qtmp + " || { rm -rf " + qtmp + " " + qarchive + "; exit 1; }\n";
-    else
-      s += "tar xzf " + qarchive + " -C " + qtmp + " || { rm -rf " + qtmp + " " + qarchive + "; exit 1; }\n";
+    s += "ws_archive extract " + qarchive + " " + qtmp + " || exit 1\n";
     s += "src=$(find " + qtmp + " -mindepth 1 -maxdepth 1 -type d | head -n 1)\n";
     s += "if [ -n \"$src\" ]; then mv \"$src\" " + qdir + "; else mv " + qtmp + " " + qdir + "; fi\n";
     s += "rm -rf " + qtmp + " " + qarchive + "\n";

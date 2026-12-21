@@ -342,6 +342,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires);
 CREATE INDEX IF NOT EXISTS idx_dns_certs_status ON dns_certs(status);
 )SQL"},
     {15, "certificate-acme-ca", ""},
+    {16, "login-account-index", "CREATE INDEX IF NOT EXISTS idx_login_events_user ON login_events(user,ok,t)"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }

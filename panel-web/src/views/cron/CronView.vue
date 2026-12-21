@@ -54,20 +54,20 @@ function openEdit(row: CronJob) {
   editor.editing = row
   editor.name = row.name
   editor.expr = row.expr
-  editor.command = row.command
+  editor.command = row.command_masked ? '' : row.command
   editor.remark = row.remark || ''
   editor.enabled = row.enabled
   editor.show = true
 }
 
 async function save() {
-  if (!editor.name.trim() || !editor.command.trim()) {
+  if (!editor.name.trim() || (!editor.command.trim() && !editor.editing?.command_masked)) {
     message.warning('名称和命令不能为空')
     return
   }
   editor.saving = true
   try {
-    const body = { name: editor.name, expr: editor.expr, command: editor.command, remark: editor.remark, enabled: editor.enabled }
+    const body = { name: editor.name, expr: editor.expr, ...(editor.command.trim() ? { command: editor.command } : {}), remark: editor.remark, enabled: editor.enabled }
     if (editor.editing) await cronApi.update(editor.editing.id, body)
     else await cronApi.create(body)
     message.success('已保存并同步到系统 cron')
@@ -221,7 +221,7 @@ onMounted(() => jobs.run())
           <n-input v-model:value="editor.expr" class="ws-mono" placeholder="0 3 * * *" />
         </n-form-item>
         <n-form-item label="执行命令">
-          <n-input v-model:value="editor.command" type="textarea" :rows="4" placeholder="/bin/bash /www/backup.sh" />
+          <n-input v-model:value="editor.command" type="textarea" :rows="4"  :placeholder="editor.editing?.command_masked ? '命令已隐藏，留空保留原命令' : '/bin/bash /www/backup.sh'" />
         </n-form-item>
         <n-form-item label="备注（可选）">
           <n-input v-model:value="editor.remark" />

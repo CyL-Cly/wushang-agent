@@ -52,8 +52,7 @@ int64_t sessionIdle();
 // Router guard: validates the session, enforces CSRF header and role limits.
 bool guard(Request &req, Response &resp);
 bool isAdmin(const Request &req);
-// Paths a read-only account may never reach, regardless of method.
-bool readonlyDenied(const std::string &path);
+bool readonlyAllowed(const std::string &method, const std::string &path);
 
 // Applies the bind domain, authorized IP list and trusted proxy settings.
 // Returns false and fills `resp` with a featureless response when the request

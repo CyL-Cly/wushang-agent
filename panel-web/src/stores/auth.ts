@@ -38,16 +38,15 @@ export const useAuthStore = defineStore('auth', {
     applyStatus(st: { logged_in: boolean; panel_name?: string; version?: string; user?: UserInfo }) {
       this.loggedIn = !!st.logged_in
       this.user = st.logged_in && st.user ? st.user : null
-      if (st.panel_name) this.panelName = st.panel_name
-      if (st.version) this.version = st.version
+      this.panelName = st.logged_in && st.panel_name ? st.panel_name : 'Wushang 面板'
+      this.version = st.logged_in && st.version ? st.version : ''
       if (typeof document !== 'undefined') {
         document.title = this.panelName + ' · 服务器面板'
       }
     },
     async login(username: string, password: string) {
       const r = await api.login(username, password)
-      this.loggedIn = true
-      this.user = r.user
+      this.applyStatus({ ...r, logged_in: true })
       this.loaded = true
       return r
     },
@@ -57,12 +56,10 @@ export const useAuthStore = defineStore('auth', {
       } catch {
         // 会话可能已失效，忽略错误并清理本地状态
       }
-      this.loggedIn = false
-      this.user = null
+      this.applyStatus({ logged_in: false })
     },
     clearSession() {
-      this.loggedIn = false
-      this.user = null
+      this.applyStatus({ logged_in: false })
     },
   },
 })

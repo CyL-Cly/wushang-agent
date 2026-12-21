@@ -162,7 +162,8 @@ export const useTaskStore = defineStore('tasks', {
         this.timer = null
       }
       if (!pollingActive) return
-      const fast = this.activeCount > 0 || this.drawerOpen
+      // The task view may already be loading the first list when polling starts.
+      const fast = this.loading || this.activeCount > 0 || this.drawerOpen
       const delay = fast ? fastIntervalMs : IDLE_INTERVAL_MS
       this.timer = window.setTimeout(async () => {
         this.timer = null

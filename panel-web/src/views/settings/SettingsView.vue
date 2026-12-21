@@ -155,7 +155,7 @@ onMounted(load)
             <n-form-item label="监听端口">
               <n-input-number v-model:value="form.panel_port" :min="1" :max="65535" style="width: 180px" />
             </n-form-item>
-            <n-form-item label="启用 HTTPS">
+            <n-form-item label="启用 HTTPS" feedback="关闭后仅允许本机通过 127.0.0.1 或 ::1 访问">
               <n-switch :value="form.panel_https === '1'" @update:value="(v: boolean) => (form.panel_https = v ? '1' : '0')" />
             </n-form-item>
             <n-form-item label="启用 IPv6 监听">

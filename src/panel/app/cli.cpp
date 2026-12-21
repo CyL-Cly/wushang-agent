@@ -40,7 +40,8 @@ int cmdHealth() {
   const auto entry = auth::entry();
   if (!auth::isValidEntry(entry)) return 1;
   std::string host = getSetting("panel_bind", "0.0.0.0");
-  if (host.empty() || host == "0.0.0.0" || host == "::") host = "127.0.0.1";
+  if (host.empty() || host == "0.0.0.0" || host == "::" ||
+      (getSetting("panel_https", "1") == "0" && host != "::1")) host = "127.0.0.1";
   in6_addr ip6{};
   in_addr ip4{};
   if (inet_pton(AF_INET6, host.c_str(), &ip6) == 1) host = "[" + host + "]";
@@ -148,6 +149,7 @@ int cmdResetEntry(const std::string &root) {
 
 int cmdResetNetwork(const std::string &root) {
   (void)root;
+  setSetting("panel_https", "1");
   setSetting("panel_bind", "0.0.0.0");
   const int port = ensurePanelPort("0.0.0.0");
   setSetting("panel_ipv6", "1");

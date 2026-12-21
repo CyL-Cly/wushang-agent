@@ -177,6 +177,7 @@ router.beforeEach(async (to) => {
   if (!auth.loggedIn) {
     return { name: 'login', query: { redirect: to.fullPath } }
   }
+  if (!auth.isAdmin && to.name !== 'dashboard' && to.name !== 'monitor') return { name: 'dashboard' }
   return true
 })
 

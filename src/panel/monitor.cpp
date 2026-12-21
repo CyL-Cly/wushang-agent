@@ -1,3 +1,4 @@
+#include "audit.hpp"
 #include "monitor.hpp"
 #include "agent.hpp"
 #include "api.hpp"
@@ -536,7 +537,7 @@ std::string readCmdlineFast(const char *pidStr) {
   if (n <= 0) return {};
   for (ssize_t i = 0; i < n; ++i)
     if (buf[i] == '\0') buf[i] = ' ';
-  return util::trim(std::string(buf, size_t(n)));
+  return redactSecrets(util::trim(std::string(buf, size_t(n))));
 }
 
 void collectRawProcs(std::vector<ProcEntry> &out, std::unordered_map<ProcKey, uint64_t, ProcKeyHash> &nextCpu,

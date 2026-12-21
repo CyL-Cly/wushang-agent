@@ -1,0 +1,4 @@
+#pragma once
+namespace panel {
+inline constexpr const char *kArchiveHelper = R"WSARCHIVE(@ARCHIVE_HELPER@)WSARCHIVE";
+}

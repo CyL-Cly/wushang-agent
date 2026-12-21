@@ -1,8 +1,11 @@
 #include "api.hpp"
 #include "audit.hpp"
+#include "auth.hpp"
 #include "sites/web.hpp"
+#include "store_signature.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <chrono>
 #include <curl/curl.h>
@@ -13,6 +16,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -541,13 +545,14 @@ Response softwareSetWebServer(Request &req) {
 }
 
 Response tasksList(Request &req) {
-  (void)req;
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   Json arr = Json::array();
   for (auto &x : listTasks()) arr.push(x);
   return Response::ok(arr);
 }
 
 Response taskDetail(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   Json j = taskDetailJson(req.param("id"));
   check(j.isObject(), "任务不存在", 404);
   return Response::ok(j);
@@ -602,7 +607,8 @@ std::string httpGet(const std::string &url, int timeoutSec = 15, long *status = 
   curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
   curl_easy_setopt(c, CURLOPT_TIMEOUT, long(timeoutSec));
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
   CURLcode rc = curl_easy_perform(c);
   if (status) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, status);
   curl_easy_cleanup(c);
@@ -887,6 +893,48 @@ constexpr size_t kMaxStoreCatalogBytes = 2u * 1024 * 1024;
 constexpr size_t kMaxStoreScriptBytes = 256u * 1024;
 constexpr int64_t kStoreCacheTtlSec = 300;
 
+// Filter the actual sockaddr libcurl is about to connect to. A separate
+// DNS preflight would be vulnerable to a different answer on the second lookup.
+curl_socket_t storeSocket(void *, curlsocktype purpose, struct curl_sockaddr *addr) {
+  if (purpose != CURLSOCKTYPE_IPCXN) return CURL_SOCKET_BAD;
+  if (addr->family == AF_INET) {
+    auto ip = ntohl(reinterpret_cast<const sockaddr_in *>(&addr->addr)->sin_addr.s_addr);
+    auto a = ip >> 24, b = (ip >> 16) & 255, c = (ip >> 8) & 255;
+    if (!a || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b <= 127) ||
+        (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) ||
+        (a == 192 && (b == 0 || b == 168 || (b == 88 && c == 99))) ||
+        (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) ||
+        (a == 203 && b == 0 && c == 113) || ip == 0xa83f8110) return CURL_SOCKET_BAD;
+  } else if (addr->family == AF_INET6) {
+    const auto *p = reinterpret_cast<const sockaddr_in6 *>(&addr->addr)->sin6_addr.s6_addr;
+    // Global unicast only, excluding special-purpose and transition prefixes.
+    if ((p[0] & 0xe0) != 0x20 || (p[0] == 0x20 && (p[1] == 2 ||
+        (p[1] == 1 && (p[2] < 2 || (p[2] == 0x0d && p[3] == 0xb8)))))) return CURL_SOCKET_BAD;
+  } else return CURL_SOCKET_BAD;
+  return ::socket(addr->family, addr->socktype | SOCK_CLOEXEC, addr->protocol);
+}
+
+size_t storeHeader(char *ptr, size_t size, size_t n, void *out) {
+  size_t len = size * n;
+  const std::string prefix = "x-wushang-signature:";
+  if (len >= prefix.size() && util::lower(std::string(ptr, prefix.size())) == prefix)
+    *static_cast<std::string *>(out) = util::trim(std::string(ptr + prefix.size(), len - prefix.size()));
+  return len;
+}
+
+std::string storePublicKey() {
+  return util::trim(util::readSmall("/etc/wushang/app-store.pub", 256));
+}
+
+// The cache includes the detached signature. Never load pre-upgrade unsigned
+// rows, even after a failed sync, a key change or a database restore.
+std::string verifiedCache(const Db::Row &row) {
+  auto raw = row.get("cached_json");
+  if (!validStoreSourceUrl(row.get("url")) || raw.size() < 130 || raw[128] != '\n') return {};
+  auto body = raw.substr(129);
+  return verifyCatalog(body, raw.substr(0, 128), storePublicKey()) ? body : "";
+}
+
 struct CurlLimitedBuf {
   std::string data;
   size_t limit = kMaxStoreCatalogBytes;
@@ -904,8 +952,8 @@ size_t curlWriteLimited(char *ptr, size_t size, size_t nmemb, void *userdata) {
   return bytes;
 }
 
-std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxBytes, long *status = nullptr,
-                           std::string *errOut = nullptr) {
+std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxBytes, long *status,
+                           std::string *errOut, std::string &signature) {
   CurlLimitedBuf buf;
   buf.limit = maxBytes;
   CURL *c = curl_easy_init();
@@ -920,8 +968,15 @@ std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxByt
   curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errBuf);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
   curl_easy_setopt(c, CURLOPT_TIMEOUT, long(timeoutSec));
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
+  if (curl_easy_setopt(c, CURLOPT_PROXY, "") != CURLE_OK ||
+      curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, storeSocket) != CURLE_OK ||
+      curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, storeHeader) != CURLE_OK ||
+      curl_easy_setopt(c, CURLOPT_HEADERDATA, &signature) != CURLE_OK) {
+    curl_easy_cleanup(c);
+    return {};
+  }
   curl_easy_setopt(c, CURLOPT_USERAGENT, "wushang-agent-appstore/1.0");
   CURLcode rc = curl_easy_perform(c);
   long code = 0;
@@ -972,13 +1027,17 @@ std::string syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
   auto markFailed = [&](const std::string &err) {
     errOut = err;
     db().insert("UPDATE app_store_sources SET last_error=?, last_sync=? WHERE id=?", {errOut, std::to_string(now), id});
-    return row.get("cached_json");
+    return verifiedCache(row);
   };
   if (!validStoreSourceUrl(url)) return markFailed("应用商店源地址无效");
   long status = 0;
-  std::string fetchErr;
-  std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr);
+  auto key = storePublicKey();
+  if (decodeStoreHex(key, 32).empty()) return markFailed("请先配置可信公钥 /etc/wushang/app-store.pub");
+  std::string fetchErr, signature;
+  std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr, signature);
   if (body.empty()) return markFailed(fetchErr.empty() ? "获取应用商店源失败" : fetchErr);
+  if (!verifyCatalog(body, signature, key)) return markFailed("应用商店目录签名无效");
+  if (Json::parseOr(body, Json::object()).at("schema_version").asInt() != 2) return markFailed("请使用签名目录 v2");
   Json apps;
   std::string storeName;
   std::string parseErr;
@@ -986,7 +1045,7 @@ std::string syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
     return markFailed(parseErr.empty() ? "应用商店 JSON 格式无效" : parseErr);
   errOut.clear();
   db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE id=?",
-              {body, std::to_string(now), id});
+              {signature + "\n" + body, std::to_string(now), id});
   return body;
 }
 
@@ -1014,13 +1073,12 @@ Json sourceRowToJson(const Db::Row &r) {
 
 struct ResolvedStoreApp {
   int64_t sourceId = 0;
-  std::string sourceName;
   std::string id;
   std::string name;
   std::string version;
   std::string installType;
   std::string installCommand;
-  std::string installScriptUrl;
+  std::string sourceUrl, installHash, uninstallHash;
   std::string uninstallCommand;
   std::string checkPath;
   std::string serviceName;
@@ -1034,10 +1092,17 @@ bool resolveStoreApp(const std::string &appId, int64_t sourceIdFilter, bool refr
                                      : db().query("SELECT * FROM app_store_sources WHERE enabled=1 ORDER BY builtin DESC, id ASC");
   int64_t now = util::nowSec();
   for (const auto &s : sources) {
-    std::string body = s.get("cached_json");
+    if (!s.getInt("enabled")) continue;
+    std::string body;
     if (storeSourceDue(s, now, refresh)) {
       std::string syncErr;
       body = syncStoreSourceRow(s, syncErr);
+      if (!syncErr.empty()) {
+        errOut = syncErr;
+        continue;
+      }
+    } else if (s.get("last_error").empty()) {
+      body = verifiedCache(s);
     }
     if (body.empty()) continue;
     Json apps;
@@ -1046,13 +1111,14 @@ bool resolveStoreApp(const std::string &appId, int64_t sourceIdFilter, bool refr
     for (const auto &a : apps.arr()) {
       if (a.at("id").str() != appId) continue;
       out.sourceId = s.getInt("id");
-      out.sourceName = s.get("name");
       out.id = a.at("id").str();
       out.name = a.at("name").str();
       out.version = a.at("version").str();
       out.installType = a.at("install_type").str("script");
       out.installCommand = a.at("install_command").str();
-      out.installScriptUrl = a.at("install_script_url").str();
+      out.sourceUrl = s.get("url");
+      out.installHash = a.at("install_sha256").str();
+      out.uninstallHash = a.at("uninstall_sha256").str();
       out.uninstallCommand = a.at("uninstall_command").str();
       out.checkPath = a.at("check_path").str();
       out.serviceName = a.at("service_name").str();
@@ -1060,7 +1126,7 @@ bool resolveStoreApp(const std::string &appId, int64_t sourceIdFilter, bool refr
       return true;
     }
   }
-  errOut = "在已启用的应用商店源中未找到软件：" + appId;
+  if (errOut.empty()) errOut = "在已启用的应用商店源中未找到软件：" + appId;
   return false;
 }
 
@@ -1082,7 +1148,7 @@ std::string normalizeScriptBody(std::string script) {
 }
 
 int runTempStoreScript(Task &t, const std::string &script, const std::string &label) {
-  std::string path = "/tmp/wushang-store-" + util::randomHex(12) + ".sh";
+  std::string path = dataDir() + "/store-" + util::randomHex(12) + ".sh";
   TempScriptGuard guard{path};
   std::string err;
   if (!util::writeFileAtomic(path, normalizeScriptBody(script), 0700, &err)) {
@@ -1111,7 +1177,7 @@ Response softwareStoreList(Request &req) {
   auto rows = db().query("SELECT * FROM app_store_sources ORDER BY builtin DESC, id ASC");
   for (const auto &r : rows) {
     bool enabled = r.getInt("enabled") == 1;
-    std::string cached = r.get("cached_json");
+    std::string cached = verifiedCache(r);
     int64_t lastSync = r.getInt("last_sync");
     std::string lastErr = r.get("last_error");
     if (enabled && storeSourceDue(r, now, refresh)) {
@@ -1141,20 +1207,18 @@ Response softwareStoreList(Request &req) {
       Json item = a;
       item["source_id"] = r.getInt("id");
       item["source_name"] = r.get("name");
+      item["source_url"] = r.get("url");
       item["arch_supported"] = isArchSupported(a.at("arch"), hostArch);
 
       std::string checkPath = a.at("check_path").str();
       std::string serviceName = a.at("service_name").str();
-      bool hasDbRecord = installedMap.count(appId) > 0;
+      bool hasDbRecord = installedMap.count(appId) > 0 && installedMap[appId].getInt("source_id") == r.getInt("id");
       std::string installedVer;
       if (hasDbRecord) {
         const auto &ir = installedMap[appId];
         installedVer = ir.get("version");
         if (checkPath.empty()) checkPath = ir.get("check_path");
         if (serviceName.empty()) serviceName = ir.get("service_name");
-        if (item.at("uninstall_command").str().empty() && !ir.get("uninstall_command").empty()) {
-          item["uninstall_command"] = ir.get("uninstall_command");
-        }
       }
       bool pathOk = !checkPath.empty() && pathExecutable(checkPath);
       bool installed = hasDbRecord || pathOk;
@@ -1222,7 +1286,7 @@ Response softwareStoreSourcesAdd(Request &req) {
   bool enabled = body.contains("enabled") ? body.at("enabled").asBool(true) : true;
   check(!name.empty() && name.size() <= 128, "请填写商店源名称（1-128 字节）");
   checkNoNewline(name, "商店源名称不能包含换行符");
-  check(validStoreSourceUrl(url), "商店源地址必须是有效的 http:// 或 https:// URL");
+  check(validStoreSourceUrl(url), "商店源地址必须是有效的公网 HTTPS 域名地址");
   check(db().query("SELECT id FROM app_store_sources WHERE url=?", {url}).empty(), "该商店源地址已存在");
   int64_t now = util::nowSec();
   int64_t id = db().insert("INSERT INTO app_store_sources(name,url,enabled,builtin,created) VALUES(?,?,?,0,?)",
@@ -1252,7 +1316,7 @@ Response softwareStoreSourcesUpdate(Request &req) {
   bool enabled = body.contains("enabled") ? body.at("enabled").asBool() : (rows[0].getInt("enabled") == 1);
   check(!name.empty() && name.size() <= 128, "请填写商店源名称（1-128 字节）");
   checkNoNewline(name, "商店源名称不能包含换行符");
-  check(validStoreSourceUrl(url), "商店源地址必须是有效的 http:// 或 https:// URL");
+  check(validStoreSourceUrl(url), "商店源地址必须是有效的公网 HTTPS 域名地址");
   auto dup = db().query("SELECT id FROM app_store_sources WHERE url=? AND id<>?", {url, std::to_string(id)});
   check(dup.empty(), "该商店源地址已被其他源使用");
   bool urlChanged = url != rows[0].get("url");
@@ -1290,28 +1354,41 @@ Response softwareStoreSourcesDelete(Request &req) {
   return Response::ok(j);
 }
 
+void logStoreResult(const std::string &action, const ResolvedStoreApp &app, const Task &task,
+                    const std::string &hash, int rc) {
+  // Group the public digest so credential redaction does not remove it.
+  auto fingerprint = hash.substr(0, 16) + ":" + hash.substr(16, 16) + ":" + hash.substr(32, 16) + ":" + hash.substr(48);
+  Request actor;
+  actor.user = task.user;
+  auditLog("software.store." + action + ".result", app.id, rc == 0 ? "ok" : "error",
+           "sha256=" + fingerprint + " " + app.sourceUrl, &actor);
+}
+
+// Version 2 signs complete inline scripts. No execution path downloads
+// a second URL or trusts the uninstall command stored by older versions.
+std::string approvedScript(const Json &body, const std::string &script, const std::string &hash) {
+  check(!script.empty() && script.size() <= kMaxStoreScriptBytes && script.find('\0') == std::string::npos,
+        "商店脚本缺失或无效");
+  check(normalizeScriptBody(script) == script && util::sha256Hex(script) == hash, "脚本摘要校验失败");
+  check(body.at("sha256").str() == hash, "脚本已变化，请刷新并重新确认", 409);
+  return script;
+}
+
 Response softwareStoreInstall(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string appId = util::trim(body.at("id").str());
   int64_t sourceId = body.contains("source_id") ? body.at("source_id").asInt(0) : 0;
   check(validStoreAppId(appId), "软件标识无效");
+  check(sourceId > 0, "请选择已签名的商店源");
 
   ResolvedStoreApp app;
   std::string err;
-  if (!resolveStoreApp(appId, sourceId, false, app, err)) fail(err, 404);
+  if (!resolveStoreApp(appId, sourceId, true, app, err)) fail(err, 404);
   std::string hostArch = currentHostArch();
   check(isArchSupported(app.arch, hostArch), "当前系统架构（" + hostArch + "）不在该软件支持范围内");
 
-  std::string script = app.installCommand;
-  if (script.empty() && !app.installScriptUrl.empty()) {
-    check(validStoreSourceUrl(app.installScriptUrl), "安装脚本 URL 无效");
-    long status = 0;
-    std::string fetchErr;
-    script = httpGetLimited(app.installScriptUrl, 20, kMaxStoreScriptBytes, &status, &fetchErr);
-    check(!script.empty(), "获取远程安装脚本失败：" + fetchErr);
-  }
-  check(!script.empty(), "该软件未提供安装脚本或命令");
-  check(script.size() <= kMaxStoreScriptBytes, "安装脚本过大");
+  std::string script = approvedScript(body, app.installCommand, app.installHash);
 
   TaskOptions opt;
   opt.lockKey = "store:" + app.id;
@@ -1319,6 +1396,7 @@ Response softwareStoreInstall(Request &req) {
   auto task = startTask("安装 " + app.name + " v" + app.version, "install",
                         [app, script](Task &t) {
                           int rc = runTempStoreScript(t, script, "安装");
+                          logStoreResult("install", app, t, app.installHash, rc);
                           if (rc == 0) {
                             int64_t now = util::nowSec();
                             db().insert(
@@ -1335,39 +1413,33 @@ Response softwareStoreInstall(Request &req) {
                         },
                         opt);
   check(task != nullptr, "该软件已有安装任务正在执行，请等待其完成");
-  auditLog("software.store.install", app.id, "ok", "v" + app.version, &req);
+  auditLog("software.store.install", app.id, "queued", app.sourceUrl, &req);
   return Response::ok(taskToJson(*task));
 }
 
 Response softwareStoreUninstall(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string appId = util::trim(body.at("id").str());
   check(validStoreAppId(appId), "软件标识无效");
 
-  std::string appName = appId;
-  std::string uninstallCmd;
-  auto installedRows = db().query("SELECT * FROM app_store_installed WHERE app_id=?", {appId});
-  if (!installedRows.empty()) {
-    appName = installedRows[0].get("name", appId);
-    uninstallCmd = installedRows[0].get("uninstall_command");
-  }
-  if (uninstallCmd.empty()) {
-    ResolvedStoreApp app;
-    std::string err;
-    if (resolveStoreApp(appId, 0, false, app, err)) {
-      appName = app.name;
-      uninstallCmd = app.uninstallCommand;
-    }
-  }
-  check(!uninstallCmd.empty(), "该软件未提供卸载脚本或命令");
-  check(uninstallCmd.size() <= kMaxStoreScriptBytes, "卸载脚本过大");
+  auto sourceId = body.at("source_id").asInt();
+  check(sourceId > 0, "请选择已签名的商店源");
+  auto installed = db().query("SELECT source_id FROM app_store_installed WHERE app_id=?", {appId});
+  check(installed.empty() || installed.front().getInt("source_id") == sourceId, "卸载来源与安装来源不一致");
+  ResolvedStoreApp app;
+  std::string err;
+  if (!resolveStoreApp(appId, sourceId, true, app, err)) fail(err, 404);
+  auto appName = app.name;
+  auto uninstallCmd = approvedScript(body, app.uninstallCommand, app.uninstallHash);
 
   TaskOptions opt;
   opt.lockKey = "store:" + appId;
   opt.user = req.user;
   auto task = startTask("卸载 " + appName, "uninstall",
-                        [appId, uninstallCmd](Task &t) {
+                        [appId, app, uninstallCmd](Task &t) {
                           int rc = runTempStoreScript(t, uninstallCmd, "卸载");
+                          logStoreResult("uninstall", app, t, app.uninstallHash, rc);
                           if (rc == 0) {
                             db().insert("DELETE FROM app_store_installed WHERE app_id=?", {appId});
                           }
@@ -1375,11 +1447,12 @@ Response softwareStoreUninstall(Request &req) {
                         },
                         opt);
   check(task != nullptr, "该软件已有任务正在执行，请等待其完成");
-  auditLog("software.store.uninstall", appId, "ok", "", &req);
+  auditLog("software.store.uninstall", appId, "queued", app.sourceUrl, &req);
   return Response::ok(taskToJson(*task));
 }
 
 Response softwareStoreAction(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string appId = util::trim(body.at("id").str());
   std::string action = util::trim(body.at("action").str());
@@ -1455,14 +1528,12 @@ std::string currentManagedNodeVersion(const std::string &symlinkPath, const std:
 
 bool validStoreSourceUrl(const std::string &url) {
   if (url.empty() || url.size() > 512) return false;
-  if (!(util::startsWith(url, "https://") || util::startsWith(url, "http://"))) return false;
-  for (unsigned char c : url) {
-    if (c <= 0x20 || c == 0x7f) return false;
-  }
-  size_t schemeEnd = url.find("://") + 3;
-  size_t hostEnd = url.find_first_of("/?#", schemeEnd);
-  std::string host = hostEnd == std::string::npos ? url.substr(schemeEnd) : url.substr(schemeEnd, hostEnd - schemeEnd);
-  return !host.empty();
+  if (!util::startsWith(url, "https://")) return false;
+  for (unsigned char c : url)
+    if (c <= 0x20 || c >= 0x7f || c == '\\' || c == '#') return false;
+  const std::string host = url.substr(8, url.find_first_of("/?", 8) - 8);
+  static const std::regex domain(R"(^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}(:[0-9]{1,5})?$)");
+  return std::regex_match(host, domain);
 }
 
 bool validStoreAppId(const std::string &id) {
@@ -1566,6 +1637,8 @@ bool parseAppStoreCatalog(const std::string &body, Json &appsOut, std::string &s
     item["arch"] = arch;
     item["install_type"] = installType;
     item["install_command"] = installCmd;
+    item["install_sha256"] = raw.at("install_sha256").str();
+    item["uninstall_sha256"] = raw.at("uninstall_sha256").str();
     item["install_script_url"] = validStoreSourceUrl(scriptUrl) ? scriptUrl : "";
     item["uninstall_command"] = raw.at("uninstall_command").str();
     item["check_path"] = checkPath;

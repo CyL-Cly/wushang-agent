@@ -77,10 +77,13 @@ check "未登录访问 API" "$(code "$BASE/$ENTRY/api/overview")" "401"
 check "无斜杠入口跳转" "$(code "$BASE/$ENTRY")" "302"
 check "错误入口不能读取资源" "$(code "$BASE/bad/app.js")" "404"
 echo "== 登录 =="
-LOGIN="$(body -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+LOGIN="$(body -c "$DIR/admin.cookies" -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d "{\"username\":\"$USERNAME\",\"password\":\"$PASSWORD\"}" "$BASE/$ENTRY/api/auth/login")"
-TOKEN="$(printf '%s' "$LOGIN" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-[ -n "$TOKEN" ] && ok "登录返回令牌" || bad "登录失败: $LOGIN"
+TOKEN="$(awk '$6=="ws_panel" {print $7}' "$DIR/admin.cookies")"
+[ -n "$TOKEN" ] && ok "登录设置 Cookie" || bad "登录失败"
+if printf '%s' "$LOGIN" | grep -q '"token"'; then bad "登录响应含明文令牌"; else ok "响应不含令牌"; fi
+if printf '%s' "$HOME_HDRS" | grep -qi '^strict-transport-security:'; then ok "启用 HSTS"; else bad "缺少 HSTS"; fi
+if body "$BASE/$ENTRY/api/auth/status" | grep -Eq '"(version|panel_name)"'; then bad "未登录泄露信息"; else ok "未登录隐藏信息"; fi
 check "携带令牌访问 API" "$(code -H "Authorization: Bearer $TOKEN" "$BASE/$ENTRY/api/overview")" "200"
 check "写操作缺少防跨站头" \
   "$(code -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' \
@@ -107,10 +110,13 @@ body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
   -d '{"ip":"127.0.0.1"}' "$BASE/$ENTRY/api/access/unban" >/dev/null
 body -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d '{"username":"viewer","password":"Viewer-Pass-123","role":"readonly"}' "$BASE/$ENTRY/api/users" >/dev/null
-RLOGIN="$(body -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
+RLOGIN="$(body -c "$DIR/readonly.cookies" -X POST -H 'Content-Type: application/json' -H 'X-Wushang: 1' \
   -d '{"username":"viewer","password":"Viewer-Pass-123"}' "$BASE/$ENTRY/api/auth/login")"
-RTOKEN="$(printf '%s' "$RLOGIN" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-[ -n "$RTOKEN" ] && ok "只读账号登录" || bad "只读账号登录失败: $RLOGIN"
+RTOKEN="$(awk '$6=="ws_panel" {print $7}' "$DIR/readonly.cookies")"
+[ -n "$RTOKEN" ] && ok "只读账号登录" || bad "只读账号登录失败"
+for endpoint in sessions sessions/login-events logs logs/tail logs/dmesg cron tasks monitor/processes docker/containers/demo/inspect settings users; do
+  check "只读账号禁止读取 $endpoint" "$(code -b "$DIR/readonly.cookies" "$BASE/$ENTRY/api/$endpoint")" "403"
+done
 check "只读账号读取概览" "$(code -H "Authorization: Bearer $RTOKEN" "$BASE/$ENTRY/api/overview")" "200"
 check "只读账号访问文件接口" "$(code -H "Authorization: Bearer $RTOKEN" "$BASE/$ENTRY/api/files?path=/")" "403"
 check "只读账号执行写操作" \

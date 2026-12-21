@@ -15,6 +15,7 @@ namespace panel {
 
 struct Request {
   std::string method, target, path, query, remote_ip, body;
+  bool tls = false;
   std::string body_file; // populated for streamed uploads; cleaned up by HttpServer if still present
   std::map<std::string, std::string> headers, params, q;
   std::string user, role, session_token;
