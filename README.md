@@ -16,6 +16,154 @@
 
 ## 无伤 Linux 服务器管理面板
 
+### 功能预览
+
+[跳到安装与首次登录](#安装与首次登录) · [查看使用指南](docs/linux-panel.md)
+
+![无伤 Linux 服务器管理面板首页，显示主机负载、磁盘空间、网站、容器与实时流量](docs/screenshots/home.png)
+
+首页汇总单台主机的资源、网站和服务状态。所有截图均使用模拟数据，展开下方分组可查看各功能界面。
+
+<details>
+<summary>主机监控、文件与终端</summary>
+
+**主机监控**　对照 CPU、内存、网络和磁盘曲线，查看进程占用。
+
+![主机监控界面](docs/screenshots/monitor.png)
+
+**文件管理**　浏览站点目录，查看文件权限、属主和修改时间。
+
+![文件管理界面](docs/screenshots/files.png)
+
+**终端**　在浏览器中查看磁盘容量和服务状态。
+
+![终端界面](docs/screenshots/terminal.png)
+
+</details>
+
+<details>
+<summary>网站、Web 服务器与 WAF</summary>
+
+**网站列表**　按类型和运行状态筛选站点，检查 HTTPS 和 WAF 的启用情况。
+
+![网站列表界面](docs/screenshots/sites.png)
+
+**新建站点**　填写域名和网站目录，可同时为托管域名创建解析记录。
+
+![新建站点界面](docs/screenshots/create.png)
+
+**Web 服务器**　查看 Nginx 的连接数、运行版本和可回退版本。
+
+![Web 服务器界面](docs/screenshots/webserver.png)
+
+**网站防护**　在 OpenResty 上配置拦截规则、CC 限速和 IP 黑白名单，查看拦截日志。
+
+![网站防护界面](docs/screenshots/waf.png)
+
+</details>
+
+<details>
+<summary>DNS 账号、托管域名与解析记录</summary>
+
+**DNS 账号**　查看服务商、账号用途和最近同步时间。
+
+![DNS 账号界面](docs/screenshots/dns.png)
+
+**托管域名**　检查权威解析状态、记录数和证书签发状态。
+
+![托管域名界面](docs/screenshots/zones.png)
+
+**DNS 解析**　查看各主机记录的类型、目标和 TTL。
+
+![DNS 解析界面](docs/screenshots/records.png)
+
+</details>
+
+<details>
+<summary>动态解析、健康检查与故障切换</summary>
+
+**动态域名解析**　查看 IPv4 和 IPv6 更新规则、最近地址与执行结果。
+
+![动态域名解析界面](docs/screenshots/ddns.png)
+
+**解析监控**　按策略核对探测目标、响应时间和 HTTP 状态码。
+
+![解析监控界面](docs/screenshots/health.png)
+
+**故障切换**　对照主备地址与当前生效地址，查看健康状态和切换方式。
+
+![故障切换界面](docs/screenshots/failover.png)
+
+</details>
+
+<details>
+<summary>SSL 证书申请、部署与续期</summary>
+
+**申请证书**　选择 DNS 账号、域名、证书颁发机构和密钥类型。
+
+![申请证书界面](docs/screenshots/issue.png)
+
+**证书列表**　查看到期时间、已部署站点数和自动续期状态。
+
+![证书列表界面](docs/screenshots/ssl.png)
+
+</details>
+
+<details>
+<summary>软件商店、Docker 与系统服务</summary>
+
+**软件商店**　浏览托管应用和运行环境，查看当前安装版本。
+
+![软件商店界面](docs/screenshots/software.png)
+
+**Docker 容器**　核对镜像、端口映射和网络，打开容器日志。
+
+![Docker 容器界面](docs/screenshots/docker.png)
+
+**系统服务**　检查 systemd 服务的运行状态和开机自启设置。
+
+![系统服务界面](docs/screenshots/services.png)
+
+</details>
+
+<details>
+<summary>计划任务、后台任务、日志与备份</summary>
+
+**计划任务**　查看定时表达式和上次执行结果。
+
+![计划任务界面](docs/screenshots/cron.png)
+
+**后台任务**　按任务查看安装、签发和备份进度。
+
+![后台任务界面](docs/screenshots/tasks.png)
+
+**日志查看**　选择站点访问日志，按关键字过滤请求记录。
+
+![日志查看界面](docs/screenshots/logs.png)
+
+**备份恢复**　按时间选择面板备份，下载或恢复指定版本。
+
+![备份恢复界面](docs/screenshots/backup.png)
+
+</details>
+
+<details>
+<summary>安全、账号与面板设置</summary>
+
+**主机安全**　查看防火墙放行规则、SSH 登录策略和 Fail2Ban 状态。
+
+![主机安全界面](docs/screenshots/security.png)
+
+**账号管理**　区分管理员和只读账号，查看最近登录时间。
+
+![账号管理界面](docs/screenshots/accounts.png)
+
+**面板设置**　配置面板名称、监听地址、端口和 HTTPS。
+
+![面板设置界面](docs/screenshots/settings.png)
+
+</details>
+
 ### 安装与首次登录
 
 在使用 systemd 的 Linux x86_64 主机上准备 `curl`、`openssl`、`tar`、`sha256sum` 和 `awk`。面板默认监听 `0.0.0.0`，请先限制管理端口的访问来源。首次安装用 root 任选以下一种方式，无需配对码。
