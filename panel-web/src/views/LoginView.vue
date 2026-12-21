@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NAlert, NButton, NIcon, NInput, NTag } from 'naive-ui'
-import { LockKeyhole, Moon, Server, ShieldCheck, Sun, User } from 'lucide-vue-next'
+import { LockKeyhole, Moon, ShieldCheck, Sun, User } from 'lucide-vue-next'
 import { useAuthStore } from '../stores/auth'
 import { useThemeStore } from '../stores/theme'
 import { errorMessage } from '../api/client'
@@ -63,9 +63,7 @@ async function submit() {
 
     <div class="login-card ws-card">
       <div class="login-brand">
-        <div class="login-logo" :style="{ background: theme.palette.gradient }">
-          <n-icon :component="Server" :size="24" />
-        </div>
+        <img class="login-logo" src="../assets/logo.svg" alt="" />
         <div class="login-brand-text">
           <div class="login-title">{{ panelName }}</div>
           <div class="login-sub ws-muted">服务器管理面板{{ version ? ` · v${version}` : '' }}</div>
@@ -170,13 +168,7 @@ async function submit() {
 .login-logo {
   width: 46px;
   height: 46px;
-  border-radius: 12px;
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
 }
 .login-title {
   font-size: 20px;

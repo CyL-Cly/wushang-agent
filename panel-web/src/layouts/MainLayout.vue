@@ -458,9 +458,7 @@ onBeforeUnmount(() => {
     <!-- 桌面端侧栏（宝塔经典深炭灰） -->
     <aside v-if="!isMobile" class="sider" :class="{ collapsed }">
       <div class="sider-brand" @click="router.push('/')">
-        <div class="brand-logo" :style="{ background: theme.palette.gradient }">
-          <n-icon :component="Server" :size="18" />
-        </div>
+        <img class="brand-logo" src="../assets/logo.svg" alt="" />
         <div v-if="!collapsed" class="brand-text">
           <div class="brand-name">{{ auth.panelName }}</div>
           <div class="brand-ver">
@@ -495,9 +493,7 @@ onBeforeUnmount(() => {
     <n-drawer v-model:show="mobileNav" placement="left" :width="240" display-directive="show">
       <n-drawer-content body-content-style="padding: 0" :native-scrollbar="false">
         <div class="sider-brand drawer-brand">
-          <div class="brand-logo" :style="{ background: theme.palette.gradient }">
-            <n-icon :component="Server" :size="18" />
-          </div>
+          <img class="brand-logo" src="../assets/logo.svg" alt="" />
           <div class="brand-text">
             <div class="brand-name">{{ auth.panelName }}</div>
             <div class="brand-ver">
@@ -782,13 +778,7 @@ onBeforeUnmount(() => {
 .sider-brand .brand-logo {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
 }
 .brand-text {
   min-width: 0;
