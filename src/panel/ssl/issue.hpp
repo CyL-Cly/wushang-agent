@@ -12,23 +12,33 @@ struct IssueOptions {
   std::string domain;    // apex domain; the certificate covers domain + *.domain
   std::string accountId; // DNS account used for the DNS-01 challenge
   std::string email;
+  std::string ca = "letsencrypt";
   std::string keyType = "ec-256"; // ec-256 | rsa2048 | rsa4096
   bool staging = false;
   bool force = false;     // explicit re-issuance; never set by the automatic paths
   bool applySites = true; // deploy to matching sites after a successful issuance
+
+  std::string contactEmail() const { return email.empty() ? "admin@" + domain : email; }
 };
+
+std::string issueOptionsError(const IssueOptions &opt);
+bool isAcmeRateLimit(const std::string &line);
+Json issuePayload(const IssueOptions &opt);
+IssueOptions issueFromPayload(const Json &payload);
 
 // acme.sh locations. Staging and production use separate homes so a test
 // certificate can never end up in the production store.
 std::string acmeHome(bool staging);
 std::string acmeBin(bool staging);
+std::string acmeConfigHome(bool staging, const std::string &ca);
 // Version the panel pins; installed acme.sh must match it.
 std::string pinnedAcmeVersion();
 bool acmeInstalled(bool staging);
 
 // Renewal time acme.sh recorded for a certificate (the window recommended by
 // the CA), or 0 when it is unknown.
-int64_t acmeNextRenew(const std::string &domain, bool staging);
+int64_t acmeNextRenew(const std::string &domain, bool staging, const std::string &ca = "letsencrypt",
+                      bool ecc = false);
 
 // True when a certificate is due for renewal: the CA window when known,
 // otherwise the last third of its lifetime.

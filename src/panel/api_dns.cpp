@@ -854,6 +854,7 @@ Json certJson(const Db::Row &r) {
   o["status"] = r.get("status");
   o["message"] = r.get("message");
   o["staging"] = r.getInt("staging") == 1;
+  o["acme_ca"] = r.get("provider") == "manual" ? "" : r.get("acme_ca");
   o["auto_renew"] = r.getInt("auto_renew") == 1;
   o["last_renew"] = r.getInt("last_renew");
   o["last_renew_result"] = r.get("last_renew_result");
@@ -943,17 +944,11 @@ bool certBusy(const std::vector<std::string> &domains, std::string &conflict) {
 std::shared_ptr<Task> startCertTask(const std::string &name, const ssl::IssueOptions &opt, const Request &req) {
   std::string conflict;
   check(!certBusy({opt.domain}, conflict), "域名 " + conflict + " 已有签发任务正在执行");
-  Json payload = Json::object();
-  payload["domain"] = opt.domain;
-  payload["account_id"] = opt.accountId;
-  payload["email"] = opt.email;
-  payload["key_type"] = opt.keyType;
-  payload["staging"] = opt.staging;
-  payload["force"] = opt.force;
-  payload["apply_sites"] = opt.applySites;
+  auto error = ssl::issueOptionsError(opt);
+  check(error.empty(), error);
   TaskOptions topt;
   topt.lockKey = "cert:" + opt.domain;
-  topt.payload = payload.dump();
+  topt.payload = ssl::issuePayload(opt).dump();
   topt.resumable = true;
   topt.user = req.user;
   topt.maxAttempts = 4;
@@ -972,18 +967,21 @@ Response dnsCertsIssue(Request &req) {
   std::string email = util::trim(body.at("email").str());
   if (!email.empty()) {
     auto at = email.find('@');
-    check(at != std::string::npos && at > 0 && email.find('.', at) != std::string::npos && email.size() < 128,
+    check(at != std::string::npos && at > 0 && email.find('.', at) != std::string::npos && email.size() < 128 &&
+              email.find_first_of(" \t\r\n") == std::string::npos,
           "邮箱格式无效");
     check(!util::contains(util::lower(email), "example.com"),
-          "Let's Encrypt 不接受 example.com 邮箱，请填写真实邮箱或留空");
-    setSetting("dns_acme_email", email);
+          "请填写真实邮箱或留空使用 admin@域名");
   }
   ssl::IssueOptions base;
   base.accountId = accountId;
   base.email = email;
+  if (body.contains("ca")) base.ca = body.at("ca").str();
   base.keyType = body.at("key_type").str("ec-256");
   check(base.keyType == "ec-256" || base.keyType == "rsa2048" || base.keyType == "rsa4096", "不支持的密钥类型");
   base.staging = body.at("staging").asBool();
+  auto error = ssl::issueOptionsError(base);
+  check(error.empty(), error);
   // --force is never implied; it only happens when the operator asks for it.
   base.force = body.contains("force") && body.at("force").asBool();
   base.applySites = body.contains("apply_sites") ? body.at("apply_sites").asBool() : true;
@@ -1032,7 +1030,7 @@ Response dnsCertsRenew(Request &req) {
     opt.domain = rows[0].get("domain");
     opt.accountId = rows[0].get("account_id");
     check(!opt.accountId.empty() && opt.accountId != "0", "证书 " + opt.domain + " 没有关联的 DNS 账号");
-    opt.email = getSetting("dns_acme_email", "");
+    opt.ca = body.contains("ca") ? body.at("ca").str() : rows[0].get("acme_ca", "letsencrypt");
     opt.keyType = keyType;
     opt.staging = body.contains("staging") ? body.at("staging").asBool() : rows[0].getInt("staging") == 1;
     opt.force = body.contains("force") && body.at("force").asBool();
@@ -1210,7 +1208,9 @@ Response dnsCertDel(Request &req) {
   bool staging = rows[0].getInt("staging") == 1;
   if (ssl::acmeInstalled(staging))
     util::exec(util::shellEscapeArg(ssl::acmeBin(staging)) + " --remove -d " + util::shellEscapeArg(domain) +
-                   " --home " + util::shellEscapeArg(ssl::acmeHome(staging)),
+                   (util::startsWith(rows[0].get("algorithm"), "ec") ? " --ecc" : "") +
+                   " --home " + util::shellEscapeArg(ssl::acmeHome(staging)) + " --config-home " +
+                   util::shellEscapeArg(ssl::acmeConfigHome(staging, rows[0].get("acme_ca"))),
                60);
   std::string dir = ssl::domainDir(domain);
   std::string base = certsDir() + "/dns/";
@@ -1404,13 +1404,8 @@ void registerDnsTaskKinds() {
         }
         int failed = 0;
         for (auto &domain : domains) {
-          ssl::IssueOptions opt;
+          ssl::IssueOptions opt = ssl::issueFromPayload(p);
           opt.domain = domain;
-          opt.accountId = p.at("account_id").str();
-          opt.email = p.at("email").str();
-          opt.staging = p.at("staging").asBool();
-          opt.force = p.at("force").asBool();
-          opt.applySites = p.at("apply_sites").asBool(true);
           if (ssl::issueDomain(t, opt) != 0) failed++;
         }
         return failed == 0 ? 0 : 1;

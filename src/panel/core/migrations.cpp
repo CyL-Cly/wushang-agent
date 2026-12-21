@@ -341,6 +341,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires);
 CREATE INDEX IF NOT EXISTS idx_dns_certs_status ON dns_certs(status);
 )SQL"},
+    {15, "certificate-acme-ca", ""},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -453,6 +454,8 @@ void runMigrations() {
         db().insert("INSERT OR IGNORE INTO app_store_sources(name,url,enabled,builtin,created) VALUES(?,?,1,1,?)",
                     {"Wushang 官方应用商店", "https://wushang.dagongren.tech/app-store/apps.json",
                      std::to_string(util::nowSec())});
+      } else if (m.version == 15) {
+        addColumnIfMissing("dns_certs", "acme_ca", "TEXT NOT NULL DEFAULT 'letsencrypt'");
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

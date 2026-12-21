@@ -115,7 +115,8 @@ void appendAlert(const std::string &line) {
   if (out.good()) out << line << "\n";
 }
 
-void finishCertRow(const std::string &domain, const CertInfo &info, const std::string &version) {
+void finishCertRow(const IssueOptions &opt, const CertInfo &info, const std::string &version) {
+  const auto &domain = opt.domain;
   int64_t now = util::nowSec();
   int64_t lifetime = info.notAfter - info.notBefore;
   int64_t nextRenew = lifetime > 0 ? info.notAfter - lifetime / 3 : now + 86400;
@@ -124,9 +125,9 @@ void finishCertRow(const std::string &domain, const CertInfo &info, const std::s
     if (!san.empty()) san += ", ";
     san += s;
   }
-  db().insert("UPDATE dns_certs SET status='issued',message='',issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
+  db().insert("UPDATE dns_certs SET status='issued',message='',acme_ca=?,issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
               "algorithm=?,next_renew=?,last_renew=?,last_renew_result='success',last_alert=0 WHERE domain=?",
-              {std::to_string(now), std::to_string(info.notAfter), san, info.issuer, info.fingerprint, info.algorithm,
+              {opt.ca, std::to_string(now), std::to_string(info.notAfter), san, info.issuer, info.fingerprint, info.algorithm,
                std::to_string(nextRenew), std::to_string(now), domain});
   // The numeric version column is unique per certificate; the directory name is
   // kept next to it.
@@ -149,7 +150,7 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
                              const std::string &outDir) {
   std::string home = acmeHome(opt.staging);
   std::string version = pinnedAcmeVersion();
-  std::string emailArg = opt.email.empty() ? "" : (" --email " + util::shellEscapeArg(opt.email));
+  std::string emailArg = " --email " + util::shellEscapeArg(opt.contactEmail());
   std::string s;
   s += "set -e\n";
   s += "ACME_HOME=" + util::shellEscapeArg(home) + "\n";
@@ -181,7 +182,12 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   s += "\"$ACME_HOME/acme.sh\" --version 2>/dev/null | grep -q \"$PINNED\" || { echo \"acme.sh 版本与固定版本 $PINNED 不一致\"; exit 1; }\n";
   s += "ACME=\"$ACME_HOME/acme.sh\"\n";
   s += "export LE_WORKING_DIR=\"$ACME_HOME\"\n";
-  if (opt.email.empty()) s += "sed -i '/^ACCOUNT_EMAIL=/d' \"$ACME_HOME/account.conf\" 2>/dev/null || true\n";
+  // acme.sh skips a domain with a cached certificate even if --server changes.
+  // Keep account and domain state separate while sharing the pinned binary.
+  if (opt.ca == "zerossl") {
+    s += "export LE_CONFIG_HOME=" + util::shellEscapeArg(acmeConfigHome(false, opt.ca)) + "\n";
+    s += "mkdir -p -m 700 \"$LE_CONFIG_HOME\"\n";
+  }
   for (auto &[k, v] : dns::envFor(p, cred)) s += "export " + k + "=" + util::shellEscapeArg(v) + "\n";
   std::string plugin = dns::pluginFor(p, cred);
   // acme.sh exits with 2 when a valid certificate is already present and not
@@ -192,13 +198,15 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
        " -d " + util::shellEscapeArg("*." + opt.domain) + " --keylength " + util::shellEscapeArg(opt.keyType);
   // --force is only used when the operator explicitly asks for a re-issuance.
   if (opt.force) s += " --force";
-  if (!opt.email.empty()) s += " --accountemail " + util::shellEscapeArg(opt.email);
-  s += opt.staging ? " --server letsencrypt_test" : " --server letsencrypt";
+  s += " --accountemail " + util::shellEscapeArg(opt.contactEmail());
+  s += " --server " + util::shellEscapeArg(opt.staging ? "letsencrypt_test" : opt.ca);
   s += " --home \"$ACME_HOME\"\n";
   s += "ISSUE_RC=$?\n";
   s += "set -e\n";
   s += "[ \"$ISSUE_RC\" -eq 0 ] || [ \"$ISSUE_RC\" -eq 2 ] || exit \"$ISSUE_RC\"\n";
-  s += "\"$ACME\" --install-cert -d " + util::shellEscapeArg(opt.domain) + " --key-file " +
+  s += "\"$ACME\" --install-cert ";
+  if (opt.keyType == "ec-256") s += "--ecc ";
+  s += "-d " + util::shellEscapeArg(opt.domain) + " --key-file " +
        util::shellEscapeArg(outDir + "/privkey.pem") + " --fullchain-file " +
        util::shellEscapeArg(outDir + "/fullchain.pem") + " --reloadcmd " + util::shellEscapeArg(reloadCmd()) +
        " --home \"$ACME_HOME\"\n";
@@ -223,16 +231,19 @@ std::string acmeHome(bool staging) {
   return std::string(kServerDir) + (staging ? "/wushang/acme-staging" : "/wushang/acme");
 }
 std::string acmeBin(bool staging) { return acmeHome(staging) + "/acme.sh"; }
+std::string acmeConfigHome(bool staging, const std::string &ca) {
+  return acmeHome(staging) + (ca == "zerossl" ? "/zerossl" : "");
+}
 std::string pinnedAcmeVersion() { return getSetting("acme_version", "3.1.0"); }
 bool acmeInstalled(bool staging) { return util::exists(acmeBin(staging)); }
 
 // acme.sh records the renewal time the CA recommended for a certificate. When
 // it is available it wins over the generic "last third of the lifetime" rule.
-int64_t acmeNextRenew(const std::string &domain, bool staging) {
-  std::string conf = acmeHome(staging) + "/" + domain + "/" + domain + ".conf";
+int64_t acmeNextRenew(const std::string &domain, bool staging, const std::string &ca, bool ecc) {
+  std::string conf = acmeConfigHome(staging, ca) + "/" + domain + (ecc ? "_ecc/" : "/") + domain + ".conf";
   std::string text;
   if (!util::readFile(conf, text, 1u << 20)) return 0;
-  auto pos = text.find("Le_NextRenewTime");
+  auto pos = text.find("Le_NextRenewTime=");
   if (pos == std::string::npos) return 0;
   auto eq = text.find('=', pos);
   if (eq == std::string::npos) return 0;
@@ -255,12 +266,59 @@ bool dueForRenewal(const std::string &domain, const CertInfo &info, int64_t now)
   // A missing, expired or unreadable current certificate must be replaced even if
   // acme.sh's cached schedule still says the next renewal is in the future.
   if (!info.valid) return true;
-  int64_t next = acmeNextRenew(domain, false);
+  auto rows = db().query("SELECT acme_ca,staging FROM dns_certs WHERE domain=?", {domain});
+  if (rows.empty()) return needsRenewal(info, now);
+  int64_t next = acmeNextRenew(domain, rows[0].getInt("staging") == 1, rows[0].get("acme_ca"),
+                               util::startsWith(info.algorithm, "ec"));
   if (next > 0) return now >= next;
   return needsRenewal(info, now);
 }
 
-int issueDomain(Task &task, const IssueOptions &opt) {
+std::string issueOptionsError(const IssueOptions &opt) {
+  if (opt.ca != "letsencrypt" && opt.ca != "zerossl") return "不支持的 ACME 证书颁发机构";
+  if (opt.ca == "zerossl" && opt.staging) return "ZeroSSL 仅支持正式签发";
+  return {};
+}
+
+bool isAcmeRateLimit(const std::string &line) {
+  auto s = lowerStr(line);
+  return s.find("urn:ietf:params:acme:error:ratelimited") != std::string::npos ||
+         s.find("too many certificates already issued") != std::string::npos ||
+         s.find("too many certificates (") != std::string::npos;
+}
+
+Json issuePayload(const IssueOptions &opt) {
+  Json p = Json::object();
+  p["domain"] = opt.domain;
+  p["account_id"] = opt.accountId;
+  p["ca"] = opt.ca;
+  p["email"] = opt.contactEmail();
+  p["key_type"] = opt.keyType;
+  p["staging"] = opt.staging;
+  p["force"] = opt.force;
+  p["apply_sites"] = opt.applySites;
+  return p;
+}
+
+IssueOptions issueFromPayload(const Json &p) {
+  IssueOptions opt;
+  opt.domain = p.at("domain").str();
+  opt.accountId = p.at("account_id").str();
+  opt.ca = p.at("ca").str("letsencrypt");
+  opt.email = p.at("email").str();
+  opt.keyType = p.at("key_type").str("ec-256");
+  opt.staging = p.at("staging").asBool();
+  opt.force = p.at("force").asBool();
+  opt.applySites = p.at("apply_sites").asBool(true);
+  return opt;
+}
+
+int issueDomain(Task &task, const IssueOptions &requested) {
+  IssueOptions opt = requested;
+  if (auto error = issueOptionsError(opt); !error.empty()) {
+    task.append(error);
+    return 1;
+  }
   auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {opt.accountId});
   if (rows.empty()) {
     task.append("DNS 账号不存在");
@@ -288,13 +346,28 @@ int issueDomain(Task &task, const IssueOptions &opt) {
   util::mkdirp(outDir);
   std::string scriptPath = dataDir() + "/issue-" + opt.domain + ".sh";
   std::string err;
-  if (!util::writeFileAtomic(scriptPath, buildIssueScript(*p, cred, opt, outDir), 0700, &err)) {
-    task.append("无法写入签发脚本：" + err);
-    failCertRow(opt.domain, "无法写入签发脚本");
-    return 1;
+  bool limited = false;
+  auto attempt = [&]() {
+    task.append("[面板] ACME 签发服务：" + opt.ca + (opt.staging ? "（测试）" : ""));
+    if (!util::writeFileAtomic(scriptPath, buildIssueScript(*p, cred, opt, outDir), 0700, &err)) {
+      task.append("无法写入签发脚本：" + err);
+      return 1;
+    }
+    // Only inspect this attempt's output, never a previous task retry's log.
+    int rc = util::runStream("bash " + util::shellEscapeArg(scriptPath), [&](const std::string &line) {
+      if (isAcmeRateLimit(line)) limited = true;
+      task.append(line);
+    }, [&](pid_t pid) { task.pid->store(int(pid)); }, 1800, &task.cancel);
+    task.pid->store(0);
+    ::unlink(scriptPath.c_str());
+    return rc;
+  };
+  int rc = attempt();
+  if (rc != 0 && limited && !opt.staging && opt.ca == "letsencrypt" && !task.cancel && !task.pauseRequested) {
+    task.append("[面板] Let's Encrypt 已限流，改用 ZeroSSL");
+    opt.ca = "zerossl";
+    rc = attempt();
   }
-  int rc = taskRun(task, "bash " + util::shellEscapeArg(scriptPath), 1800);
-  ::unlink(scriptPath.c_str());
   std::error_code ec;
   bool issued = rc == 0 && util::exists(outDir + "/fullchain.pem") && util::exists(outDir + "/privkey.pem");
   if (!issued) {
@@ -331,7 +404,7 @@ int issueDomain(Task &task, const IssueOptions &opt) {
     return 1;
   }
   fs::remove_all(outDir, ec);
-  finishCertRow(opt.domain, info, version);
+  finishCertRow(opt, info, version);
   task.append("[面板] 证书已签发并切换到版本 " + version + "，到期时间 " + util::formatLocal(info.notAfter) +
               "，指纹 " + info.fingerprint);
   if (opt.applySites) {
@@ -539,8 +612,8 @@ bool deployToPanel(const std::string &domain, std::string &err) {
 
 int planAutoIssue(const std::string &accountId, const std::string &user, std::vector<std::string> *taskIds) {
   int created = 0;
-  auto rows = db().query("SELECT domain FROM dns_zones WHERE account_id=? AND lost=0 AND authoritative=1 AND "
-                         "auto_issue=1 ORDER BY domain",
+  auto rows = db().query("SELECT z.domain,c.acme_ca,c.staging FROM dns_zones z LEFT JOIN dns_certs c ON c.domain=z.domain "
+                         "WHERE z.account_id=? AND z.lost=0 AND z.authoritative=1 AND z.auto_issue=1 ORDER BY z.domain",
                          {accountId});
   for (auto &r : rows) {
     std::string domain = r.get("domain");
@@ -551,17 +624,11 @@ int planAutoIssue(const std::string &accountId, const std::string &user, std::ve
     IssueOptions opt;
     opt.domain = domain;
     opt.accountId = accountId;
-    opt.email = getSetting("dns_acme_email", "");
-    Json payload = Json::object();
-    payload["domain"] = opt.domain;
-    payload["account_id"] = opt.accountId;
-    payload["email"] = opt.email;
-    payload["staging"] = false;
-    payload["force"] = false;
-    payload["apply_sites"] = true;
+    opt.ca = r.get("acme_ca", "letsencrypt");
+    opt.staging = r.getInt("staging") == 1;
     TaskOptions topt;
     topt.lockKey = "cert:" + domain; // one issuance per domain at a time
-    topt.payload = payload.dump();
+    topt.payload = issuePayload(opt).dump();
     topt.resumable = true;
     topt.user = user;
     // The CA occasionally answers a freshly created order with a stale 404
@@ -588,14 +655,7 @@ void registerSslTaskKind() {
       "ssl-issue",
       [](Task &task, const std::string &payload) {
         Json p = Json::parseOr(payload, Json::object());
-        IssueOptions opt;
-        opt.domain = p.at("domain").str();
-        opt.accountId = p.at("account_id").str();
-        opt.email = p.at("email").str();
-        opt.keyType = p.at("key_type").str("ec-256");
-        opt.staging = p.at("staging").asBool();
-        opt.force = p.at("force").asBool();
-        opt.applySites = p.at("apply_sites").asBool(true);
+        IssueOptions opt = issueFromPayload(p);
         if (opt.domain.empty() || opt.accountId.empty()) {
           task.append("任务参数缺少域名或账号");
           return 1;
@@ -647,15 +707,11 @@ void runRenewalPass(int64_t &lastScan) {
         IssueOptions opt;
         opt.domain = domain;
         opt.accountId = accountId;
-        opt.email = getSetting("dns_acme_email", "");
-        Json payload = Json::object();
-        payload["domain"] = domain;
-        payload["account_id"] = accountId;
-        payload["email"] = opt.email;
-        payload["apply_sites"] = true;
+        opt.ca = row.get("acme_ca", "letsencrypt");
+        opt.staging = row.getInt("staging") == 1;
         TaskOptions topt;
         topt.lockKey = "cert:" + domain;
-        topt.payload = payload.dump();
+        topt.payload = issuePayload(opt).dump();
         topt.resumable = true;
         topt.user = "system";
         topt.maxAttempts = 4;
