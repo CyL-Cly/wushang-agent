@@ -3,7 +3,7 @@
 #
 # 与 packaging/sign-release.ps1 逻辑完全一致：
 #   * 私钥公钥必须与 src/app/update.cpp 内嵌公钥一致
-#   * 版本号必须与 CMakeLists.txt 的 project(... VERSION x.y.z ...) 一致
+#   * 版本号必须与 packaging/versions.json 的目标平台版本 一致
 #   * metadata = "wushang-v1 <platform> <version> <size> <sha256>\n"
 #   * manifest = 64 字节 Ed25519 签名 + metadata
 #
@@ -61,7 +61,7 @@ fi
 "$openssl_bin" pkey -in "$key_path" -pubout -out "$work/public.pem"
 public="$(sed -n '2p' "$work/public.pem")"
 grep -Fq "$public" "$repo/src/app/update.cpp" || { echo "signing key mismatch" >&2; exit 1; }
-grep -Fq "VERSION $version LANGUAGES" "$repo/CMakeLists.txt" || { echo "wrong project version" >&2; exit 1; }
+
 
 checksums=""
 IFS=',' read -r -a list <<< "$platforms"
@@ -71,6 +71,9 @@ for platform in "${list[@]}"; do
     windows-amd64) archive_ext="zip"; entry="wushang-agent.exe" ;;
     *) echo "unsupported platform: $platform" >&2; exit 2 ;;
   esac
+  [ "$(python3 "$repo/packaging/platform_versions.py" "$platform")" = "$version" ] || {
+    echo "wrong version for $platform" >&2; exit 1
+  }
   stem="$dir/wushang-agent-$platform"
   archive="$stem.$archive_ext"
   [ -f "$archive" ] || { echo "missing package: $archive" >&2; exit 1; }

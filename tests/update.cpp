@@ -42,6 +42,14 @@ TEST(Update, GlobalPolicyIsLocal) {
 TEST(Update, ReleaseUrlValidatesVersion) {
   EXPECT_EQ(releaseUrl("2.2.5"),
             "https://cnb.cool/runner_action/wushang-agent/-/releases/tag/v2.2.5");
+  EXPECT_TRUE(releaseUrl("2.2.6").ends_with("/tag/v2.2.6"));
+#if defined(_WIN32)
+  EXPECT_TRUE(releaseUrl("2.2.7").ends_with("/tag/windows-v2.2.7"));
+#elif defined(OPENWRT)
+  EXPECT_TRUE(releaseUrl("2.2.7").ends_with("/tag/openwrt-v2.2.7"));
+#else
+  EXPECT_TRUE(releaseUrl("2.2.7").ends_with("/tag/linux-v2.2.7"));
+#endif
   for (auto s : {"2.01.2", "v2.2.5", "2.2", "2.2.5/../evil"})
     EXPECT_THROW(releaseUrl(s), std::runtime_error);
 }

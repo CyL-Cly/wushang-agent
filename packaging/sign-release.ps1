@@ -15,8 +15,9 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot load release key' }
     $public = (Get-Content "$work\public.pem")[1]
     if (!(Select-String -LiteralPath "$repo\src\app\update.cpp" -SimpleMatch $public -Quiet)) { throw 'Signing key mismatch' }
-    if (!(Select-String -LiteralPath "$repo\CMakeLists.txt" -SimpleMatch "VERSION $Version LANGUAGES" -Quiet)) { throw 'Wrong project version' }
+    $versions = Get-Content -LiteralPath "$repo\packaging\versions.json" -Raw | ConvertFrom-Json
     $checksums = foreach ($platform in $Platforms) {
+        if ($versions.$platform -ne $Version) { throw "Wrong version for $platform" }
         $stem = "$dir\wushang-agent-$platform"
         $windows = $platform -eq 'windows-amd64'
         $archive = if ($windows) { "$stem.zip" } else { "$stem.tar.gz" }

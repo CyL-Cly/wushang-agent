@@ -1,27 +1,18 @@
 #!/usr/bin/env python3
-"""把 dist/v<版本>/ 下的产物发布到 cnb.cool 的 Release。
-
-设计目标是允许多条流水线（CNB 构建 Linux/OpenWrt、GitHub Actions 构建 Windows）
-各自上传自己那一端的产物，最后一条完成的流水线负责把 Release 发布为正式版：
-
-  * 按 tag 查找 Release，不存在则以草稿（draft）创建；
-  * 上传目录内所有文件，同名资产覆盖；
-  * SHA256SUMS 与远端已有内容合并（按文件名去重，本地条目优先）；
-  * 只有当 --expect 列出的平台都具备 归档 + .bin + .manifest 时，才把草稿发布为
-    正式版并标记为 latest；否则保持草稿并打印缺失项，退出码仍为 0。
-
-鉴权：环境变量 CNB_TOKEN（CNB 流水线内置）或 CNB_API_TOKEN，或 --token。
-仓库：--repo，默认取环境变量 CNB_REPO_SLUG，回退 runner_action/wushang-agent。
-"""
+"""Publish one platform and update only its slot in the shared CNB feed."""
 import argparse
+import hashlib
 import json
 import os
-import random
-import sys
+import re
+import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+from platform_versions import LAST_SHARED, PLATFORMS, parse_tag, version_key, versions
 
 API = os.environ.get("CNB_API", "https://api.cnb.cool")
 WEB = os.environ.get("CNB_WEB", "https://cnb.cool")
@@ -126,10 +117,10 @@ def asset_names(release):
     return {asset.get("name") for asset in release.get("assets") or []}
 
 
-def upload(repo, release_id, tag, path, name, token):
+def upload(repo, release_id, tag, path, name, token, overwrite=True):
     size = os.path.getsize(path)
     ticket = call("POST", f"{API}/{repo}/-/releases/{release_id}/asset-upload-url", token,
-                  data={"asset_name": name, "size": size, "overwrite": True, "ttl": 0})
+                  data={"asset_name": name, "size": size, "overwrite": overwrite, "ttl": 0})
     upload_url, verify_url = ticket.get("upload_url"), ticket.get("verify_url")
     if not upload_url or not verify_url:
         raise SystemExit(f"no upload ticket for {name}: {ticket}")
@@ -140,92 +131,137 @@ def upload(repo, release_id, tag, path, name, token):
     print(f"uploaded {name} ({size} bytes)", flush=True)
 
 
-def remote_checksums(repo, tag):
-    """读取远端 Release 里已有的 SHA256SUMS，返回 {文件名: sha256}。"""
-    entries = {}
-    remote_url = f"{WEB}/{repo}/-/releases/download/{tag}/SHA256SUMS"
-    try:
-        request = urllib.request.Request(remote_url, headers={"Accept": "*/*"})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            for line in response.read().decode("utf-8", "replace").splitlines():
-                parts = line.split()
-                if len(parts) == 2:
-                    entries[parts[1]] = parts[0]
-    except (urllib.error.HTTPError, urllib.error.URLError):
-        pass
-    return entries
+FEED = "stable"
 
 
-def local_checksums(path):
-    entries = {}
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.split()
-            if len(parts) == 2:
-                entries[parts[1]] = parts[0]
-    return entries
-
-
-def write_checksums(entries):
-    handle = tempfile.NamedTemporaryFile("w", encoding="ascii", newline="\n",
-                                         suffix=".sha256sums", delete=False)
-    with handle:
-        handle.write("".join(f"{entries[name]}  {name}\n" for name in sorted(entries)))
-    return handle.name
-
-
-def sync_checksums(repo, release_id, tag, path, token, attempts=5):
-    """把本地 SHA256SUMS 与远端合并后上传。
-
-    多条流水线（CNB 的 Linux / OpenWrt、GitHub Actions 的 Windows）会并行往同一个
-    Release 上传，如果双方都先读到旧的远端内容再覆盖，就会丢掉对方的条目。这里在
-    上传后重新读取远端内容，一旦发现上传前存在的条目消失就重新合并再上传。
-    """
-    local = local_checksums(path)
-    last_missing = {}
-    last_lost = []
-    for attempt in range(attempts):
-        before = remote_checksums(repo, tag)
-        merged = dict(before)
-        merged.update(local)
-        temporary = write_checksums(merged)
+def download(repo, tag, name):
+    url = f"{WEB}/{repo}/-/releases/download/{tag}/{name}"
+    for attempt in range(4):
         try:
-            upload(repo, release_id, tag, temporary, "SHA256SUMS", token)
-        finally:
-            os.unlink(temporary)
-        after = remote_checksums(repo, tag)
-        lost = [name for name in before if name not in after]
-        missing = {name: value for name, value in local.items() if after.get(name) != value}
-        if not lost and not missing:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
+
+
+def files_for(platform):
+    stem = "wushang-agent-" + platform
+    return (stem + "." + ARCHIVE_EXT.get(platform, "tar.gz"), stem + ".bin", stem + ".manifest")
+
+
+def check_package(directory, platform, version):
+    archive, binary, manifest = files_for(platform)
+    hashes = {}
+    for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        if line.strip():
+            digest, filename = line.split()
+            hashes[filename] = digest
+    for name in (archive, binary, manifest):
+        if hashes.get(name) != hashlib.sha256((directory / name).read_bytes()).hexdigest():
+            raise SystemExit(f"Invalid SHA256SUMS entry for {name}")
+    size = (directory / binary).stat().st_size
+    expected = f"wushang-v1 {platform} {version} {size} {hashes[binary]}\n"
+    if (directory / manifest).read_bytes()[64:] != expected.encode("ascii"):
+        raise SystemExit(f"Wrong platform, version or binary in {manifest}")
+
+
+def publish(repo, release, token, *, latest=False, prerelease=False, body=None):
+    data = {"draft": False, "prerelease": prerelease, "make_latest": "true" if latest else "false"}
+    if body:
+        data["body"] = body
+    call("PATCH", f"{API}/{repo}/-/releases/{release['id']}", token, data=data)
+
+
+def seed_feed(repo, feed, token, platform):
+    # Multiple platforms can finish their first build concurrently. Never replace
+    # a file that another job has already initialized with a newer version.
+    names = asset_names(feed)
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        base = "v" + LAST_SHARED
+        for other in PLATFORMS:
+            if other == platform or set(files_for(other)) <= names:
+                continue
+            for name in (*files_for(other), "SHA256SUMS"):
+                (directory / name).write_bytes(download(repo, base, name))
+            check_package(directory, other, LAST_SHARED)
+            for name in files_for(other):
+                if name in names:
+                    continue
+                try:
+                    upload(repo, feed["id"], FEED, directory / name, name, token, overwrite=False)
+                except ApiError as error:
+                    if error.status_code not in (400, 409, 422) or name not in asset_names(find_release(repo, FEED, token)):
+                        raise
+
+
+def asset_hashes(release, names):
+    hashes = {a["name"]: a["hash_value"].lower() for a in release["assets"]
+              if a["name"] in names and a.get("hash_algo") == "sha256"
+              and re.fullmatch("[a-fA-F0-9]{64}", a.get("hash_value", ""))}
+    if set(hashes) != set(names):
+        raise SystemExit("Missing assets or SHA256 metadata")
+    return hashes
+
+
+def sync_feed_index(repo, token, feed):
+    # A different platform can finish during our upload. Re-read after writing
+    # so the last writer always indexes all currently published packages.
+    names = [name for p in PLATFORMS for name in files_for(p)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "SHA256SUMS"
+        for _ in range(5):
+            hashes = asset_hashes(find_release(repo, FEED, token), names)
+            path.write_bytes("".join(f"{hashes[n]}  {n}\n" for n in sorted(names)).encode("ascii"))
+            upload(repo, feed["id"], FEED, path, path.name, token)
+            after = find_release(repo, FEED, token)
+            actual = asset_hashes(after, [path.name])[path.name]
+            if asset_hashes(after, names) == hashes and actual == hashlib.sha256(path.read_bytes()).hexdigest():
+                return
+            time.sleep(1)
+    raise SystemExit("Stable release changed during SHA256SUMS upload")
+
+
+def update_feed(repo, token, tag, directory, platform, version):
+    archive, binary, manifest = files_for(platform)
+    target = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    feed = ensure_release(repo, FEED, "Wushang Agent", "各平台最新正式版，版本号独立更新。", target, token)
+    if manifest in asset_names(feed):
+        previous = download(repo, FEED, manifest)
+        fields = previous[64:].decode("ascii").split()
+        if len(fields) != 5 or fields[:2] != ["wushang-v1", platform]:
+            raise SystemExit("Invalid current update manifest")
+        if version_key(fields[2]) > version_key(version):
+            print(f"Skipping superseded update {tag}")
             return
-        last_lost = lost
-        last_missing = missing
-        if attempt + 1 < attempts:
-            delay = 2.0 + random.uniform(0.5, 2.5)
-            print("checksums raced (lost: %s; missing: %s), retry %d in %.1fs"
-                  % (", ".join(lost) or "-", ", ".join(missing) or "-", attempt + 1, delay), flush=True)
-            time.sleep(delay)
-    if last_missing:
-        raise SystemExit(
-            "failed to sync SHA256SUMS after %d attempts (lost: %s; missing: %s)"
-            % (attempts, ", ".join(last_lost) or "-", ", ".join(last_missing) or "-")
-        )
 
+    # Clients up to 2.2.6 always fetch /download/vX.Y.Z/<platform>.bin.
+    # Two platforms can reach X.Y.Z at different commits. Only add the matching binary.
+    compat = "v" + version
+    legacy = ensure_release(repo, compat, f"Agent {compat} · 旧版更新兼容",
+                            "供旧版客户端自动更新使用。各平台安装包见对应平台的正式发布。", target, token,
+                            prerelease=True)
+    upload(repo, legacy["id"], compat, directory / binary, binary, token)
+    publish(repo, legacy, token, prerelease=True)
+    if download(repo, compat, binary) != (directory / binary).read_bytes():
+        raise SystemExit(f"Compatibility download mismatch for {binary}")
 
-def missing_platforms(expected, names):
-    missing = []
-    for platform in expected:
-        stem = f"wushang-agent-{platform}"
-        archive = f"{stem}.{ARCHIVE_EXT.get(platform, 'tar.gz')}"
-        for required in (archive, f"{stem}.bin", f"{stem}.manifest"):
-            if required not in names:
-                missing.append(required)
-    return missing
+    if download(repo, tag, binary) != (directory / binary).read_bytes():
+        raise SystemExit(f"Platform download mismatch for {binary}")
+    seed_feed(repo, feed, token, platform)
+    # Advertise the signed update only after the two versioned downloads exist.
+    for name in (archive, binary, manifest):
+        upload(repo, feed["id"], FEED, directory / name, name, token)
+    sync_feed_index(repo, token, feed)
+    publish(repo, feed, token, latest=True)
+    print(f"Updated {platform} to {version} in {FEED}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="例如 v2.1.6")
+    parser.add_argument("--tag", required=True, help="例如 linux-v2.2.7")
     parser.add_argument("--dir", required=True, help="产物目录，例如 dist/v2.1.6")
     parser.add_argument("--repo", default=os.environ.get("CNB_REPO_SLUG", "runner_action/wushang-agent"))
     parser.add_argument("--token", default=os.environ.get("CNB_API_TOKEN") or os.environ.get("CNB_TOKEN", ""))
@@ -233,7 +269,7 @@ def main():
     parser.add_argument("--body", help="Release 说明")
     parser.add_argument("--body-file", help="从文件读取 Release 说明")
     parser.add_argument("--target", help="创建 Release 时指向的 ref，默认 refs/tags/<tag>")
-    parser.add_argument("--expect", default="", help="逗号分隔的平台列表；全部齐全才发布为正式版")
+    parser.add_argument("--expect", default="", help="本次发布的目标平台")
     parser.add_argument("--draft", action="store_true",
                         help="始终保持草稿（上传 CI 日志等非发布内容时使用，避免抢占 latest）")
     parser.add_argument("--prerelease", action="store_true",
@@ -248,6 +284,19 @@ def main():
                    and not name.startswith(".") and not name.endswith(".merged"))
     if not files:
         raise SystemExit(f"no files under {args.dir}")
+
+    platform = None
+    directory = Path(args.dir)
+    if not (args.prerelease or args.draft):
+        platform, version = parse_tag(args.tag)
+        if not platform or args.expect != platform or versions()[platform] != version:
+            raise SystemExit("Tag, selected platform and version must agree")
+        if version_key(version) <= version_key(LAST_SHARED):
+            raise SystemExit("Refusing to overwrite a shared release")
+        files = [*files_for(platform), "SHA256SUMS"]
+        check_package(directory, platform, version)
+    elif args.tag == FEED or args.tag.startswith(("v", "windows-v", "linux-v", "openwrt-v")):
+        raise SystemExit("Reserved release tag")
 
     if args.dry_run:
         print(f"[dry-run] repo={args.repo} tag={args.tag}")
@@ -275,47 +324,22 @@ def main():
         raise SystemExit(f"cannot resolve release id: {release}")
 
     for filename in files:
-        path = os.path.join(args.dir, filename)
-        if filename == "SHA256SUMS":
-            sync_checksums(args.repo, release_id, args.tag, path, args.token)
-            continue
-        upload(args.repo, release_id, args.tag, path, filename, args.token)
-
+        upload(args.repo, release_id, args.tag, directory / filename, filename, args.token)
     if args.draft:
-        print(f"release {args.tag} kept as draft (--draft)", flush=True)
         return 0
-
-    release = find_release(args.repo, args.tag, args.token) or {}
-    names = asset_names(release)
-    if args.prerelease:
-        patch_data = {"name": name, "draft": False, "prerelease": True, "make_latest": "false"}
-        existing_body = (release.get("body") or "").strip()
-        if custom_body:
-            patch_data["body"] = custom_body
-        elif not existing_body:
-            patch_data["body"] = default_body
-        call("PATCH", f"{API}/{args.repo}/-/releases/{release_id}", args.token, data=patch_data)
-        print(f"published {args.tag} as prerelease with {len(names)} assets", flush=True)
-        print(f"download base: {WEB}/{args.repo}/-/releases/download/{args.tag}/", flush=True)
-        return 0
-
-    expected = [item.strip() for item in args.expect.split(",") if item.strip()]
-    missing = missing_platforms(expected, names)
-    if missing:
-        print("release kept as draft; missing assets: " + ", ".join(missing), flush=True)
-        return 0
-
-    patch_data = {"name": name, "draft": False, "prerelease": False, "make_latest": "true"}
-    existing_body = (release.get("body") or "").strip()
-    if custom_body:
-        patch_data["body"] = custom_body
-    elif not existing_body:
-        patch_data["body"] = default_body
-
-    call("PATCH", f"{API}/{args.repo}/-/releases/{release_id}", args.token, data=patch_data)
-    print(f"published {args.tag} as latest with {len(names)} assets", flush=True)
+    remote = find_release(args.repo, args.tag, args.token)
+    if not remote or not set(files) <= asset_names(remote):
+        raise SystemExit("Incomplete release")
+    if platform:
+        hashes = asset_hashes(remote, files)
+        for name in files:
+            if hashlib.sha256((directory / name).read_bytes()).hexdigest() != hashes[name]:
+                raise SystemExit(f"Published checksum mismatch for {name}")
+    publish(args.repo, remote, args.token, prerelease=args.prerelease, body=custom_body)
+    if platform:
+        update_feed(args.repo, args.token, args.tag, directory, platform, version)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -43,11 +43,7 @@
           --body-file "$body_file" \
           --prerelease
 
-# 发布流水线（CNB 侧）：构建 Linux 包 → 签名 → 上传到 CNB Release。
-# Windows 包由 GitHub Actions 构建后调用同一个 packaging/cnb-release.py 上传；
-# 两侧产物齐全（packaging/release-platforms.txt）后，由最后完成的一方把草稿
-# Release 发布为正式版，因此任意一端失败都不会产生"半截" Release。
-#
+# 正式发布由平台标签独立触发。Windows 在 GitHub Actions 构建。
 # 签名私钥来自密钥仓库 runner_action/key 的 wushang-agent.yml：
 #   RELEASE_ED25519_KEY: <.signature/update-ed25519.pem 的 base64>
 .release-linux: &release-linux
@@ -62,7 +58,7 @@
     - name: preflight
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
+        version="$(sh packaging/release-version.sh linux-amd64)"
         echo "resolved release version: $version"
         if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
           echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
@@ -79,29 +75,23 @@
       script: |
         set -e
         JOBS="$(nproc)" sh build.sh
-        version="$(sh packaging/release-version.sh)"
+        version="$(sh packaging/release-version.sh linux-amd64)"
         mkdir -p "dist/v$version"
         cp dist/wushang-agent-linux-amd64.tar.gz "dist/v$version/"
         ls -l "dist/v$version"
     - name: sign
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
-        sh packaging/sign-release.sh --version "$version" --platforms linux-amd64
+        version="$(sh packaging/release-version.sh linux-amd64)"
+        bash packaging/sign-release.sh --version "$version" --platforms linux-amd64
     - name: publish
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
-        command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 1; }
-        git tag -l --format='%(contents)' "v$version" > /tmp/release-body.md 2>/dev/null || true
-        if [ -s /tmp/release-body.md ] && [ -n "$(tr -d '[:space:]' < /tmp/release-body.md)" ]; then
-          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-            --expect "$(cat packaging/release-platforms.txt)" \
-            --body-file /tmp/release-body.md
-        else
-          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-            --expect "$(cat packaging/release-platforms.txt)"
-        fi
+        version="$(sh packaging/release-version.sh linux-amd64)"
+        tag="linux-v$version"
+        git tag -l --format='%(contents)' "$tag" > /tmp/release-body.md
+        python3 packaging/cnb-release.py --tag "$tag" --dir "dist/v$version" \
+          --expect linux-amd64 --body-file /tmp/release-body.md
 
 # 发布流水线（CNB 侧）：OpenWrt aarch64 包。
 # 镜像 .ide/Dockerfile.openwrt 内含 OpenWrt SDK 25.12.6（armsr/armv8）与全部依赖，
@@ -119,7 +109,7 @@
     - name: preflight
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
+        version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
         echo "resolved release version: $version"
         if [ -z "${RELEASE_ED25519_KEY:-}" ]; then
           echo "RELEASE_ED25519_KEY is missing: check imports from the secret repo" >&2
@@ -136,28 +126,23 @@
           exit 1
         }
         tail -n 20 /tmp/openwrt-build.log
-        version="$(sh packaging/release-version.sh)"
+        version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
         mkdir -p "dist/v$version"
         cp dist/wushang-agent-openwrt-25.12-arm64.tar.gz "dist/v$version/"
         ls -l "dist/v$version"
     - name: sign
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
-        sh packaging/sign-release.sh --version "$version" --platforms openwrt-25.12-arm64
+        version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
+        bash packaging/sign-release.sh --version "$version" --platforms openwrt-25.12-arm64
     - name: publish
       script: |
         set -e
-        version="$(sh packaging/release-version.sh)"
-        git tag -l --format='%(contents)' "v$version" > /tmp/release-body.md 2>/dev/null || true
-        if [ -s /tmp/release-body.md ] && [ -n "$(tr -d '[:space:]' < /tmp/release-body.md)" ]; then
-          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-            --expect "$(cat packaging/release-platforms.txt)" \
-            --body-file /tmp/release-body.md
-        else
-          python3 packaging/cnb-release.py --tag "v$version" --dir "dist/v$version" \
-            --expect "$(cat packaging/release-platforms.txt)"
-        fi
+        version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
+        tag="openwrt-v$version"
+        git tag -l --format='%(contents)' "$tag" > /tmp/release-body.md
+        python3 packaging/cnb-release.py --tag "$tag" --dir "dist/v$version" \
+          --expect openwrt-25.12-arm64 --body-file /tmp/release-body.md
   # 构建失败时也能拿到完整日志（匿名看不到阶段日志，日志推送到 ci/logs 分支）。
   endStages:
     - name: publish build log
@@ -277,17 +262,18 @@ main:
   push:
     - *openwrt-image
 
-# v<major>.<minor>.<patch> 标签触发发布；其它标签不触发。
-"v*":
+"linux-v*":
   tag_push:
     - *release-linux
+  api_trigger:
+    - *release-linux
+
+"openwrt-v*":
+  tag_push:
+    - *release-openwrt
+  api_trigger:
     - *release-openwrt
 
 $:
   vscode:
     - *wushang-dev
-  # 手动重跑发布（例如补传某一端产物）：POST /-/build/start
-  # 注意不要把 .openwrt-image 放在这里：镜像重建很贵，只通过推送 ci/openwrt-image 分支触发。
-  api_trigger:
-    - *release-linux
-    - *release-openwrt

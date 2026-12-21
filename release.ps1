@@ -2,6 +2,8 @@
 param(
     [Parameter(Position = 0)]
     [string]$Version,
+    [ValidateSet('linux','windows','openwrt','linux-amd64','windows-amd64','openwrt-25.12-arm64','all')]
+    [string]$Platform,
     [switch]$Yes,
     [switch]$DryRun,
     [switch]$NoWait,
@@ -46,6 +48,7 @@ if ($Help) {
     $pyArgs += '--help'
 } else {
     if ($Version) { $pyArgs += $Version }
+    if ($Platform) { $pyArgs += @('--platform', $Platform.ToLowerInvariant()) }
     if ($Yes) { $pyArgs += '--yes' }
     if ($DryRun) { $pyArgs += '--dry-run' }
     if ($NoWait) { $pyArgs += '--no-wait' }

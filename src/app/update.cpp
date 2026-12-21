@@ -120,19 +120,23 @@ Release latest(long timeout) {
   const auto path = string("latest/download/wushang-agent-") + platform + ".manifest";
   return verify(get(path, 512, timeout), platform);
 }
+static string releaseTag(const string &version) {
+  if (!newer(version, "2.2.6"))
+    return "v" + version;
+  const string name = platform;
+  return name.substr(0, name.find('-')) + "-v" + version;
+}
 string download(const Release &release, long timeout) {
   if (!*platform)
     throw std::runtime_error("unsupported update platform");
-  parse(release.version);
   const auto stem = string("wushang-agent-") + platform;
-  const auto data = get("download/v" + release.version + "/" + stem + ".bin", release.size, timeout);
+  const auto data = get("download/" + releaseTag(release.version) + "/" + stem + ".bin", release.size, timeout);
   if (!matches(release, data))
     throw std::runtime_error("update checksum mismatch");
   return data;
 }
 string releaseUrl(const string &version) {
-  parse(version);
-  return string(base) + "tag/v" + version;
+  return string(base) + "tag/" + releaseTag(version);
 }
 std::future<UpdateCheckResult> request(const string &id) {
   // One device-wide cooldown across reconnects and all paired panels.

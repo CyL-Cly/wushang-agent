@@ -1,23 +1,12 @@
 name: release
 
-# 打 v* 标签（或手动指定 tag）时构建 Windows 安装包并发布。
-#
-# Linux / OpenWrt 包由 CNB 流水线（.cnb.yml 的 v* tag_push）构建；本工作流只负责
-# Windows 这一端：
-#   1. 校验版本与密钥（fail-fast，避免构建 30 分钟后才失败）
-#   2. 构建 Windows 包（使用 vcpkg 二进制缓存，不构建 Windows 用不到的 panel-web）
-#   3. 签名（secrets.RELEASE_ED25519_KEY，.signature/update-ed25519.pem 的 base64）
-#   4. 发布到 GitHub Release
-#   5. 调用 packaging/cnb-release.py 同步到 CNB Release（secrets.CNB_TOKEN）
-# CNB Release 由两侧共同完成：packaging/release-platforms.txt 列出的平台全部齐全后，
-# 由最后完成的一方把草稿发布为正式版。
 on:
   push:
-    tags: ['v*']
+    tags: ['windows-v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 要发布的 tag（例如 v2.2.0）
+        description: 要发布的 tag（例如 windows-v2.2.7）
         required: true
         type: string
 
@@ -39,16 +28,18 @@ jobs:
       - name: resolve version and require secrets
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          $ref = '${{ github.event.inputs.tag }}'
-          if (-not $ref) { $ref = '${{ github.ref_name }}' }
-          $version = $ref -replace '^v', ''
+          $ref = $env:RELEASE_TAG
+          if ($ref -cnotmatch '^windows-v') { throw "Expected windows-vX.Y.Z" }
+          $version = $ref.Substring(9)
           if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
             throw "unexpected version: $version (from ref: $ref)"
           }
           if (-not $env:SIGNING_KEY) { throw 'secret RELEASE_ED25519_KEY is not configured' }
           if (-not $env:CNB_API_TOKEN) { throw 'secret CNB_TOKEN is not configured' }
-          $tag = "v$version"
+          $tag = "windows-v$version"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "resolved tag: $tag (version: $version)"
@@ -57,15 +48,24 @@ jobs:
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
-      - name: verify CMakeLists version matches tag
+      - name: verify Windows version matches tag
+        id: mode
         shell: pwsh
         run: |
           $version = '${{ steps.meta.outputs.version }}'
-          if (-not (Select-String -LiteralPath 'CMakeLists.txt' -SimpleMatch "VERSION $version LANGUAGES" -Quiet)) {
-            throw "CMakeLists.txt version does not match tag v$version"
+          $versions = Get-Content packaging/versions.json -Raw | ConvertFrom-Json
+          if ($versions.'windows-amd64' -ne $version) {
+            throw "Windows version does not match tag windows-v$version"
+          }
+
+          $tag = "windows-v$version"
+          $notes = git tag -l --format='%(contents)' $tag
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $notes -contains 'Wushang-Builder: local-windows') {
+            "local=true" >> $env:GITHUB_OUTPUT
           }
 
       - name: cache vcpkg binaries
+        if: steps.mode.outputs.local != 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
@@ -74,6 +74,7 @@ jobs:
             vcpkg-x64-windows-static-${{ runner.os }}-
 
       - name: build windows package
+        if: steps.mode.outputs.local != 'true'
         shell: pwsh
         run: |
           $version = '${{ steps.meta.outputs.version }}'
@@ -88,6 +89,7 @@ jobs:
           Copy-Item -LiteralPath 'dist/wushang-agent-windows-amd64.zip' -Destination "$outDir/" -Force
 
       - name: sign release
+        if: steps.mode.outputs.local != 'true'
         shell: pwsh
         run: |
           $version = '${{ steps.meta.outputs.version }}'
@@ -102,10 +104,12 @@ jobs:
           }
 
       - name: verify assets
+        if: steps.mode.outputs.local != 'true'
         shell: pwsh
         run: Get-ChildItem "dist/v${{ steps.meta.outputs.version }}" -File | Select-Object Name, Length
 
       - name: publish github release
+        if: steps.mode.outputs.local != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -115,14 +119,15 @@ jobs:
           generate_release_notes: true
 
       - name: publish cnb release
+        if: steps.mode.outputs.local != 'true'
         shell: pwsh
         run: |
           $version = '${{ steps.meta.outputs.version }}'
-          $tag = "v$version"
+          $tag = "windows-v$version"
           $py = (Get-Command python -ErrorAction SilentlyContinue).Source
           if (-not $py) { $py = (Get-Command py -ErrorAction SilentlyContinue).Source }
           if (-not $py) { throw 'python not found on runner' }
-          $expect = (Get-Content packaging/release-platforms.txt -Raw).Trim()
+          $expect = 'windows-amd64'
           $argsList = @('packaging/cnb-release.py', '--tag', $tag, '--dir', "dist/v$version", '--expect', $expect)
           $tagBody = (git tag -l --format='%(contents)' $tag) -join "`n"
           if ($tagBody -and $tagBody.Trim()) {

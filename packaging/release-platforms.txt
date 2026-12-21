@@ -1,1 +1,0 @@
-windows-amd64,linux-amd64,openwrt-25.12-arm64
