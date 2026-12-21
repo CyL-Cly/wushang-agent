@@ -4,7 +4,9 @@
 
 ## 构建分工与发布机制
 
-当前发布流水线由 CNB 与 GitHub Actions 协同完成，产物同时汇总到 CNB Release：
+为缩短编译时间，先区分两个项目。**[Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译**，包括 Linux 和 Windows 包。Linux 服务器管理面板随本仓库的 Linux Agent 一起在 CNB 编译。
+
+Agent 按下表选择编译平台。三个平台的成品都会上传到 CNB Release，不能根据下载地址判断编译平台。
 
 | 平台 | 构建方 | 配置文件 / 作业 | 产物 | 发布去向 |
 | --- | --- | --- | --- | --- |
@@ -39,7 +41,7 @@
 
 [发布脚本](../packaging/release.py) 检查工作区、远端和标签，只提交所选平台的版本变更，从该平台上次发布生成更新说明，再把主线和平台标签推送到两个远端。只有匹配平台的正式发布任务会启动。推送主线仍按常规触发测试和 Linux 预发布。`-NoWait` 可在推送后返回，`-NotesFile` 可指定 UTF-8 更新说明。
 
-如需在本机签名和上传 Windows 包，使用 `.\release.ps1 patch -Platform Windows -LocalWindows`。本地发布会跳过该标签的 GitHub 自动构建，避免两份包互相覆盖。
+**发布 Windows Agent 时不要加 `-LocalWindows`**。该参数会跳过 GitHub Actions，改在本机编译、签名和上传。
 
 ## 自动更新和兼容性
 

@@ -2,9 +2,11 @@
 
 [安装与使用](../README.md) · [CI 与发布](release.md) · [Linux 验证记录](linux-validation.md) · [OpenWrt 验证记录](openwrt-validation.md)
 
-以下命令在仓库根目录执行。Linux 版内嵌 `panel-web`，Windows 与 OpenWrt 只构建监控客户端。
+**编译发布包请先看[发布指南](release.md)**。Linux（含内嵌的 `panel-web`）和 OpenWrt 用 CNB，Windows 用 GitHub Actions。独立的 [Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。
 
 ## 从源码构建
+
+以下命令仅用于本地开发和测试，在 Agent 仓库根目录执行。Windows 与 OpenWrt 只构建监控客户端。
 
 首次构建会下载并校验 TinyXML2 11.0.0。Windows 和 OpenWrt 另静态编译 SQLite 3.50.4，Linux 需要带 JSON 支持的 SQLite 3 开发包（Debian 系为 libsqlite3-dev）。
 
@@ -99,4 +101,4 @@ v2 协议源文件为 [`protocol/wushang.proto`](../protocol/wushang.proto)。�
 
 ## 发布
 
-发布流水线由 CNB（构建 `linux-amd64` 与 `openwrt-25.12-arm64`）和 GitHub Actions（构建 `windows-amd64`）协同完成，仓库根目录提供 `.\release.ps1` 一键发布脚本。详细流程、密钥配置、镜像重建与维护约束见 [CI 与发布指南](release.md)，配置文件见 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 与 [`.cnb.yml`](../.cnb.yml)。
+在仓库根目录运行 `.\release.ps1`，用 `-Platform` 指定目标平台。单平台命令、密钥配置和镜像维护见 [CI 与发布指南](release.md)。

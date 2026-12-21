@@ -8,6 +8,7 @@
 | 将设备状态上报到[无伤监控面板](https://github.com/CyL-Cly/wushang-panel) | [配对并运行监控客户端](#接入无伤监控面板)（Linux 仅监控模式） |
 | 维护已有实例 | [面板维护与恢复](docs/linux-panel.md#维护与故障恢复) · [DNS 自动化](docs/dns-automation.md) · [Agent 更新](#agent-更新) |
 | 参与开发 | [构建、测试与协议](docs/development.md) · [安全说明](SECURITY.md) |
+| [编译发布包](docs/release.md) | Linux（含服务器管理面板）和 OpenWrt 用 CNB，Windows 用 GitHub Actions。[Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。 |
 
 如果解压包中没有 `docs/` 目录，可在[源码仓库](https://github.com/CyL-Cly/wushang-agent)查看完整文档。
 
