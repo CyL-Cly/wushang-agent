@@ -12,20 +12,29 @@
 
 如果解压包中没有 `docs/` 目录，可在[源码仓库](https://github.com/CyL-Cly/wushang-agent)查看完整文档。
 
-从受信来源获取与平台匹配的完整包，解压到只有管理员可写的目录，核对 `SHA256SUMS`。以下安装命令均在解压目录执行。
+手动安装时，请从受信来源获取与平台匹配的完整包，核对 `SHA256SUMS`，解压到只有管理员可写的目录。
 
 ## 无伤 Linux 服务器管理面板
 
 ### 安装与首次登录
 
-在使用 systemd 的 Linux x86_64 主机上准备 `curl`、`openssl` 和 `tar`。默认监听 `0.0.0.0`，请先限制管理端口的访问来源。用 root 执行以下命令。
+在使用 systemd 的 Linux x86_64 主机上准备 `curl`、`openssl`、`tar`、`sha256sum` 和 `awk`。面板默认监听 `0.0.0.0`，请先限制管理端口的访问来源。首次安装用 root 任选以下一种方式，无需配对码。
+
+**在线安装**（在只有管理员可写的目录执行）
+
+```sh
+curl -fsSL https://cnb.cool/runner_action/agent/-/git/raw/main/packaging/install-panel.sh -o install-panel.sh && sh install-panel.sh
+```
+
+[独立安装脚本](packaging/install-panel.sh) 会下载 CNB 最新正式版，校验安装包的 SHA-256 后安装面板。已有 Agent 或面板时脚本会退出，升级请参阅[面板维护与恢复](docs/linux-panel.md#维护与故障恢复)。
+
+**离线安装**（在 Linux 完整包解压目录执行）
 
 ```sh
 sh install.sh --panel
-wushang-agent info
 ```
 
-1. 安装脚本启动 `wushang-agent.service`，检查健康状态并打印登录信息。首次启动默认启用 HTTPS，生成随机安全入口、管理员用户名和密码，端口从 10000–32000 的空闲端口中随机选取，跳过 10080。
+1. 安装脚本启动 `wushang-agent.service`，检查健康状态并打印登录信息。可用 `wushang-agent info` 再次查看登录地址。首次启动默认启用 HTTPS，生成随机安全入口、管理员用户名和密码，端口从 10000–32000 的空闲端口中随机选取，跳过 10080。
 2. 使用包含安全入口的完整地址登录。初始账号和密码保存在 `/var/lib/wushang/panel/data/initial-password.txt`。首次登录后立即改密，确认初始密码文件已移除。忘记密码可执行 `wushang-agent reset-password`。
 3. 在「设置 → 面板设置」核对监听地址、端口、名称和会话超时。默认使用自签名证书，可在设置中填入受信的 PEM 证书和私钥。证书内容会保存到数据目录。
 
