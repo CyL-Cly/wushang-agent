@@ -20,6 +20,22 @@
 
 ## 维护与故障恢复
 
+### 在线检查与升级（标准安装）
+
+在面板顶部栏点击「检查更新」（或按 `Ctrl+K` 选择「检查面板更新」），面板会从 CNB Release 获取并校验 Ed25519 签名清单，与当前版本比较。
+
+满足以下标准安装条件时，可直接在浏览器一键在线升级：
+
+- 以 `root` 身份运行，程序位于 `/usr/local/bin/wushang-agent`，数据目录为 `/var/lib/wushang/panel`；
+- 存在 `/etc/wushang/update.sh`，`/etc/systemd/system/wushang-agent.service` 为标准面板单元（`ExecStart=/usr/local/bin/wushang-agent`）；
+- 系统提供 `systemd-run` 且 `wushang-agent.service` 处于运行状态。
+
+点击升级后，面板会下载新版二进制、校验 SHA-256 并执行 `version` 与 `--help` 自检，再通过 `systemd-run` 调用 `/etc/wushang/update.sh panel-upgrade`。升级脚本停服后会将 `panel.db`（含 WAL/SHM）和面板证书快照到 `/var/lib/wushang/panel/data/upgrade.tgz`，替换程序并重启，最后检查 `wushang-agent health`，失败则自动回滚。
+
+非标准安装（非 root、自定义 `--data-dir` / 安装路径或无 systemd 容器）会给出原因提示，需手动升级。**在线升级仅替换可执行文件**；若需更新 `install.sh`、`update.sh` 或 systemd 服务单元，仍需在新版完整包目录执行 `sh install.sh upgrade`。
+
+### 命令行维护
+
 下表适用于以 root 安装的默认实例。自行指定数据目录时，管理命令也要附加相同的 `--data-dir` 参数。
 
 | 需要做什么 | 命令与影响 |
@@ -37,7 +53,8 @@
 
 | 模块 | 常用操作 |
 | --- | --- |
-| 网站 | 管理域名、重写规则、反向代理和自定义配置，查看访问统计、访问日志与错误日志 |
+| 首页 | 展示服务器状态与公网 IP（自动过滤回环地址，悬停列表可逐个复制） |
+| 网站 | 管理域名、重写规则、反向代理和自定义配置，识别并接管宝塔站点，查看访问统计、访问日志与错误日志 |
 | Web 服务器 | 编译安装 OpenResty 或 Nginx，选择版本和模块，切换默认服务并迁移站点配置 |
 | 域名与 SSL 证书 | 管理解析记录，通过 acme.sh DNS-01 申请同时覆盖主域名和泛域名的证书，配置续期并部署到站点 |
 | WAF | 在 OpenResty 上配置站点规则、自定义正则、CC 限流和 IP 黑白名单，查看拦截日志 |
@@ -45,8 +62,8 @@
 | 监控 | 查看 CPU、内存、磁盘、网络和 I/O 历史曲线，检查进程与 TCP 连接 |
 | 软件与服务 | 管理 Node.js 多版本、Node 项目、Redis、系统服务和 Docker 容器、镜像、网络、卷及 Compose 项目 |
 | 安全 | 检查登录记录，管理 UFW、SSH 配置和 Fail2ban 封禁 |
-| 计划任务与后台任务 | 管理 `/etc/cron.d/wushang-panel` 中的任务，跟踪编译、签发、同步等任务进度与日志 |
-| 面板管理 | 设置管理员和只读账号、SMTP 通知，执行备份与恢复。恢复后面板自动重启 |
+| 计划任务与后台任务 | 管理 `/etc/cron.d/wushang-panel` 中的任务，跟踪编译、签发、同步等任务进度与日志（任务完成后弹出 10 秒通知，可直达任务中心） |
+| 面板管理 | 设置管理员和只读账号、SMTP 通知，在线检查与升级标准安装的面板，执行备份与恢复（恢复后面板自动重启） |
 
 编译 Web 服务器时可选择 stream、http_v2、Brotli、VTS、缓存清理、静态资源合并和 RTMP 等模块。OpenResty 已内置 echo、headers-more 和 set-misc，只有 Nginx 提供这些选项。「添加模块」接受服务器上的源码目录绝对路径或可信的 `.tar.gz`、`.tgz`、`.zip` 地址，构建时会追加 `--add-module`。
 

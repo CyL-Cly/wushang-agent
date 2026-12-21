@@ -5,7 +5,7 @@
 | 使用场景 | 从这里开始 |
 | --- | --- |
 | 在浏览器管理本机的网站、证书、文件、终端和 Docker | [安装无伤 Linux 服务器管理面板](#无伤-linux-服务器管理面板)，无需先配对 |
-| 将设备状态上报到[无伤监控面板](https://github.com/CyL-Cly/wushang-panel) | [配对并运行监控客户端](#接入无伤监控面板)，Linux 仅监控安装使用 `sh install.sh --no-panel` |
+| 将设备状态上报到[无伤监控面板](https://github.com/CyL-Cly/wushang-panel) | [配对并运行监控客户端](#接入无伤监控面板)（Linux 仅监控模式） |
 | 维护已有实例 | [面板维护与恢复](docs/linux-panel.md#维护与故障恢复) · [DNS 自动化](docs/dns-automation.md) · [Agent 更新](#agent-更新) |
 | 参与开发 | [构建、测试与协议](docs/development.md) · [安全说明](SECURITY.md) |
 
@@ -34,7 +34,7 @@ wushang-agent info
 
 - Linux 无参数运行 `./wushang-agent` 会启动管理面板。临时仅在本机监听可用 `./wushang-agent --bind 127.0.0.1 --port 8888`。root 默认数据目录为 `/var/lib/wushang/panel`，普通用户为 `./wushang-panel-data`。系统管理操作需要 root 权限。
 - Linux 执行 `sh install.sh` 时，交互终端会询问是否启用面板。非交互安装默认启用，亦可显式指定 `WUSHANG_PANEL=1` 或 `WUSHANG_PANEL=0`。仅需监控时使用 `sh install.sh monitor` 或 `sh install.sh --no-panel`。
-- 两种模式共用同一个系统服务。面板启动时，如果 `/etc/wushang/config.toml` 中已有服务器且每台都已配对，会同时启动监控上报。已有服务升级使用 `sh install.sh upgrade`，原监控服务保留监控模式。
+- 两种模式共用同一个系统服务。面板启动时，如果 `/etc/wushang/config.toml` 中已有服务器且每台都已配对，会同时启动监控上报。标准安装的 Linux 面板可在浏览器顶部栏「检查更新」在线升级，离线或更新脚本/服务单元使用 `sh install.sh upgrade`（原监控服务保留监控模式），详见[面板维护与恢复](docs/linux-panel.md#维护与故障恢复)。
 
 ## 接入无伤监控面板
 
@@ -158,13 +158,13 @@ Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显�
 
 早于 2.1.0 的 v2 服务需要先手工升级一次。校验并解压新版完整包，在解压目录以管理员执行 Windows 的 `.\install.ps1 -Upgrade` 或 root 执行 Linux / OpenWrt 的 `sh install.sh upgrade`。保留原配置和配对凭据。只替换程序不会安装定时任务。
 
-仅监控模式按示例配置默认启用定时更新。Linux 面板模式首次安装且不存在配置文件时会写入 `auto_update = false`，即使定时器已启用也不会自动升级。Windows 计划任务在安装约 10 分钟后首次检查，此后每 6 小时一次。OpenWrt 更新服务启动 10 分钟后首次检查，之后每次检查结束再等 6 小时。Linux 的 systemd 定时器从开机 10 分钟起触发，之后每 6 小时检查，另有最多 15 分钟的随机延迟。停止服务或前台独立运行时不会自动安装更新。
+仅监控模式按示例配置默认启用定时更新。Linux 面板模式首次安装且不存在配置文件时会写入 `auto_update = false`，即使定时器已启用也不会自动升级；管理员仍可在面板顶部栏「检查更新」手动检查并执行签名升级（见[在线检查与升级](docs/linux-panel.md#在线检查与升级标准安装)）。Windows 计划任务在安装约 10 分钟后首次检查，此后每 6 小时一次。OpenWrt 更新服务启动 10 分钟后首次检查，之后每次检查结束再等 6 小时。Linux 的 systemd 定时器从开机 10 分钟起触发，之后每 6 小时检查，另有最多 15 分钟的随机延迟。停止服务或前台独立运行时不会自动安装更新。
 
 2.1.3 起，已配对面板的管理员也可以点击「检查更新」。所有面板共用每分钟一次的限制。检查独立于进程管理开关，发现更高版本时会请求本机更新服务执行升级。独立运行的程序仅提示可用版本。在 config.toml 顶层、任意表之前设置 `auto_update = false` 可同时关闭自动更新和面板发起的检查。运行 `wushang-agent version` 查看当前版本，`wushang-agent check-update` 只查询并验证最新版本。
 
 更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定版本、下载地址或执行参数。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件。更新安装脚本或服务单元需重新运行升级命令。
 
-2.1.x 的 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap 和 libsystemd。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
+Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap、zlib 和 libsystemd（若未静态链接 Argon2 还需 libargon2）。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
 
 ## SSH 登录采集
 

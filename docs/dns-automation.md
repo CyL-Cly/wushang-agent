@@ -1,5 +1,7 @@
 # DNS 解析、DDNS、解析监控与故障切换
 
+[面板使用指南](linux-panel.md) · [项目首页](../README.md)
+
 无伤 Linux 服务器管理面板支持 DNS 解析记录管理、批量操作、DDNS、解析健康检查与主备故障切换。所有操作都通过统一的 DNS 服务商适配层（Cloudflare、阿里云、腾讯云、华为云，以及兼容保留的旧版 DNSPod / GoDaddy）完成。
 
 ## 1. 解析记录管理
@@ -131,9 +133,7 @@
 6. `dns_public` / `http_public`（`verify_public=true` 时）：通过 Cloudflare / Google DoH 确认解析生效，再固定解析到目标 IP 访问 `http://域名/` 验证 200 与标记文本。
 7. `cleanup`（`keep=false` 时）：删除测试站点及本次创建的 DNS 记录；`keep=true` 时改为 `keep` 步骤并返回 `url`、`site_id`、`site_name`。
 
-响应字段：`ok`（全部已执行步骤是否通过）、`domain`、`ip`、`record_type`、`keep`、`kept`、`url`、`site_id`、`site_name`、`duration_ms`、`steps`。
-
-该接口已在 hktest（OpenResty 1.31.9.1 + Cloudflare API Token）上实机验证：`keep=true` 时创建的子域名站点可从公网访问（HTTP 200 + 标记文本）；`keep=false` 时临时站点与解析记录均被清理（DoH 返回 NXDOMAIN）。
+响应字段：`ok`（全部已执行步骤是否通过）、`domain`、`ip`、`record_type`、`keep`、`kept`、`url`、`site_id`、`site_name`、`duration_ms`、`steps`。`keep=true` 会保留测试站点和解析记录供公网排查，`keep=false` 会在验证结束后自动清理临时站点及本次创建的 DNS 记录。
 
 ## 6. 耗时操作的进度联动（任务中心）
 

@@ -1,6 +1,6 @@
 # 无伤 Linux 服务器管理面板与 Agent 开发指南
 
-[安装与使用](../README.md) · [Linux 验证记录](linux-validation.md) · [OpenWrt 验证记录](openwrt-validation.md)
+[安装与使用](../README.md) · [CI 与发布](release.md) · [Linux 验证记录](linux-validation.md) · [OpenWrt 验证记录](openwrt-validation.md)
 
 以下命令在仓库根目录执行。Linux 版内嵌 `panel-web`，Windows 与 OpenWrt 只构建监控客户端。
 
@@ -87,9 +87,16 @@ PYTHONPATH=build/linux python tests/process_control.py build/linux/wushang-agent
 
 v2 协议源文件为 [`protocol/wushang.proto`](../protocol/wushang.proto)。修改协议时，必须同步[无伤监控面板中的副本](https://github.com/CyL-Cly/wushang-panel/blob/master/protocol/wushang.proto)、重新生成两端代码、更新两端 `protocol/SHA256SUMS`，并验证 Hello 黄金样例 `0a020802`。
 
-## 发布与历史记录
+## 面板源码结构与测试
 
-- [CI 与发布交接](ci-release-handover.md)记录了发布流程的演变。当前构建配置见 [GitHub Actions](../.github/workflows/release.yml) 和 [CNB](../.cnb.yml)。
-- [开发计划](../PLAN.md)和[阶段交接](../HANDOFF.md)保留各阶段的范围、测试结果与当时的限制。部署时以当前版本的安装脚本和使用说明为准。
-- 手动签名时，将三端压缩包放入 `dist/v<版本>/`，运行 `.\packaging\sign-release.ps1 -Version <版本>`。发布时一并提供压缩包、bin、manifest 和 SHA256SUMS。
-- 发布签名私钥仅保存在本机受保护的 `.signature/`，单独安全备份。
+- **后端模块（`src/panel/`）**：按领域拆分为 `app/`（启动、CLI、内嵌前端资源）、`auth/`（安全入口、会话与权限）、`core/`（加密、迁移、审计、自签证书）、`tasks/`（持久化后台任务）、`dns/`（服务商适配、同步、记录、DDNS 与故障切换）、`ssl/`（证书解析与 ACME 签发部署）、`webserver/`（OpenResty / Nginx 版本管理与配置历史）、`sites/`（站点模型、设置、代理规则、渲染、WAF 与宝塔接管）以及 `api_*.cpp` 路由层。
+- **前端工程（`panel-web/`）**：Vue 3 + TypeScript + Vite + Naive UI + Pinia，构建产物通过 `cmake/embed_web.cmake` 内嵌进 Linux 二进制。
+- **数据库迁移**：位于 [`src/panel/core/migrations.cpp`](../src/panel/core/migrations.cpp)（`schema_migrations`，当前 v14）。向既有表新增列时必须使用 `addColumnIfMissing`，避免与历史建表语句冲突导致迁移事务回滚。
+- **面板测试**：
+  - C++ 单元测试：Linux 下随 `ctest --test-dir build/linux --output-on-failure` 执行（用例位于 `tests/panel.cpp`）；
+  - 接口冒烟测试：`bash tests/panel_smoke.sh ./build/linux/wushang-agent`（默认使用独立临时数据目录和 18999 端口）；
+  - 前端端到端测试：`npm --prefix panel-web test`（Playwright）。
+
+## 发布
+
+发布流水线由 CNB（构建 `linux-amd64` 与 `openwrt-25.12-arm64`）和 GitHub Actions（构建 `windows-amd64`）协同完成，仓库根目录提供 `.\release.ps1` 一键发布脚本。详细流程、密钥配置、镜像重建与维护约束见 [CI 与发布指南](release.md)，配置文件见 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 与 [`.cnb.yml`](../.cnb.yml)。
