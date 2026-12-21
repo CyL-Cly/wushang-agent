@@ -59,12 +59,18 @@ const statusOptions = [
 
 // ------------------------- 申请 -------------------------
 
+const caOptions = [
+  { label: "Let's Encrypt（正式签发限流时改用 ZeroSSL）", value: 'letsencrypt' },
+  { label: 'ZeroSSL', value: 'zerossl' },
+]
+
 const issuer = reactive({
   show: false,
   busy: false,
   accountId: null as number | null,
   domains: [] as string[],
   email: '',
+  ca: 'letsencrypt',
   keyType: 'ec-256',
   staging: false,
   force: false,
@@ -75,6 +81,10 @@ const issuer = reactive({
 function openIssue() {
   issuer.accountId = accounts.value[0]?.id ?? null
   issuer.domains = []
+  issuer.email = ''
+  issuer.ca = 'letsencrypt'
+  issuer.staging = false
+  issuer.force = false
   issuer.result = ''
   issuer.show = true
 }
@@ -94,7 +104,8 @@ async function submitIssue() {
     const r = await certApi.issue({
       account_id: issuer.accountId,
       domains: issuer.domains,
-      email: issuer.email,
+      ca: issuer.ca,
+      email: issuer.email.trim(),
       key_type: issuer.keyType,
       staging: issuer.staging,
       force: issuer.force,
@@ -489,8 +500,18 @@ onMounted(async () => {
             placeholder="选择已同步域名，或直接输入域名"
           />
         </n-form-item>
+        <n-form-item label="证书颁发机构">
+          <n-select
+            v-model:value="issuer.ca"
+            :options="caOptions"
+            @update:value="issuer.staging = false"
+          />
+        </n-form-item>
         <n-form-item label="ACME 联系邮箱（可选）">
-          <n-input v-model:value="issuer.email" placeholder="留空使用账号默认设置" />
+          <n-input
+            v-model:value="issuer.email"
+            :placeholder="issuer.domains.length === 1 ? 'admin@' + issuer.domains[0] : '默认按每个域名使用 admin@域名'"
+          />
         </n-form-item>
         <n-form-item label="密钥类型">
           <n-select
@@ -502,7 +523,7 @@ onMounted(async () => {
             ]"
           />
         </n-form-item>
-        <n-form-item label="使用 Let's Encrypt 测试环境">
+        <n-form-item v-if="issuer.ca === 'letsencrypt'" label="使用 Let's Encrypt 测试环境">
           <n-switch v-model:value="issuer.staging" />
         </n-form-item>
         <n-form-item label="强制重新签发（已有有效证书时也签发）">
