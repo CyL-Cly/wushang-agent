@@ -2,6 +2,7 @@
 #include "audit.hpp"
 #include "auth.hpp"
 #include "sites/web.hpp"
+#include "store_confirmation.hpp"
 #include "store_signature.hpp"
 #include "webserver/manager.hpp"
 #include <algorithm>
@@ -922,17 +923,20 @@ size_t storeHeader(char *ptr, size_t size, size_t n, void *out) {
   return len;
 }
 
-std::string storePublicKey() {
-  return util::trim(util::readSmall("/etc/wushang/app-store.pub", 256));
+std::string storePublicKey(const std::string &url) {
+  if (url == kDefaultAppStoreUrl) return kOfficialStorePublicKey;
+  constexpr auto path = "/etc/wushang/app-store.pub";
+  std::error_code ec;
+  if (!fs::exists(path, ec) && !ec) return {};
+  auto key = util::trim(util::readSmall(path, 256));
+  // An unreadable or malformed configured key must never disable verification.
+  return key.empty() ? "invalid" : key;
 }
 
-// The cache includes the detached signature. Never load pre-upgrade unsigned
-// rows, even after a failed sync, a key change or a database restore.
-std::string verifiedCache(const Db::Row &row) {
-  auto raw = row.get("cached_json");
-  if (!validStoreSourceUrl(row.get("url")) || raw.size() < 130 || raw[128] != '\n') return {};
-  auto body = raw.substr(129);
-  return verifyCatalog(body, raw.substr(0, 128), storePublicKey()) ? body : "";
+StoreCatalog storeCache(const Db::Row &row) {
+  auto url = row.get("url");
+  if (!validStoreSourceUrl(url)) return {};
+  return cachedStoreCatalog(row.get("cached_json"), storePublicKey(url));
 }
 
 struct CurlLimitedBuf {
@@ -1017,7 +1021,7 @@ bool isArchSupported(const Json &archArr, const std::string &hostArch) {
   return false;
 }
 
-std::string syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
+StoreCatalog syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
   std::string id = row.get("id");
   std::string url = row.get("url");
   int64_t now = util::nowSec();
@@ -1026,34 +1030,35 @@ std::string syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
   // the HTTP timeout until the cache TTL expires.
   auto markFailed = [&](const std::string &err) {
     errOut = err;
-    db().insert("UPDATE app_store_sources SET last_error=?, last_sync=? WHERE id=?", {errOut, std::to_string(now), id});
-    return verifiedCache(row);
+    db().insert("UPDATE app_store_sources SET last_error=?, last_sync=? WHERE id=? AND url=?", {errOut, std::to_string(now), id, url});
+    return storeCache(row);
   };
   if (!validStoreSourceUrl(url)) return markFailed("应用商店源地址无效");
   long status = 0;
-  auto key = storePublicKey();
-  if (decodeStoreHex(key, 32).empty()) return markFailed("请先配置可信公钥 /etc/wushang/app-store.pub");
+  auto key = storePublicKey(url);
+  if (!key.empty() && decodeStoreHex(key, 32).empty()) return markFailed("商店公钥无效，请检查 /etc/wushang/app-store.pub");
   std::string fetchErr, signature;
   std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr, signature);
   if (body.empty()) return markFailed(fetchErr.empty() ? "获取应用商店源失败" : fetchErr);
-  if (!verifyCatalog(body, signature, key)) return markFailed("应用商店目录签名无效");
-  if (Json::parseOr(body, Json::object()).at("schema_version").asInt() != 2) return markFailed("请使用签名目录 v2");
   Json apps;
   std::string storeName;
   std::string parseErr;
-  if (!parseAppStoreCatalog(body, apps, storeName, parseErr))
+  auto catalog = checkStoreCatalog(std::move(body), signature, key, parseErr);
+  if (catalog.body.empty()) return markFailed(parseErr);
+  if (!parseAppStoreCatalog(catalog.body, apps, storeName, parseErr))
     return markFailed(parseErr.empty() ? "应用商店 JSON 格式无效" : parseErr);
   errOut.clear();
-  db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE id=?",
-              {signature + "\n" + body, std::to_string(now), id});
-  return body;
+  if (decodeStoreHex(signature, 64).empty()) signature = "unverified";
+  db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE id=? AND url=?",
+              {signature + "\n" + catalog.body, std::to_string(now), id, url});
+  return catalog;
 }
 
 // True when a source is due for a refresh: never synced, or the cache TTL has
 // expired. A failed attempt counts as an attempt, so an unreachable source is
 // retried on the TTL instead of on every request.
 bool storeSourceDue(const Db::Row &row, int64_t now, bool refresh) {
-  if (refresh) return true;
+  if (refresh || row.get("last_error") == "请先配置可信公钥 /etc/wushang/app-store.pub") return true;
   int64_t lastSync = row.getInt("last_sync");
   return lastSync <= 0 || now - lastSync >= kStoreCacheTtlSec;
 }
@@ -1072,6 +1077,7 @@ Json sourceRowToJson(const Db::Row &r) {
 }
 
 struct ResolvedStoreApp {
+  bool trusted = false;
   int64_t sourceId = 0;
   std::string id;
   std::string name;
@@ -1093,23 +1099,24 @@ bool resolveStoreApp(const std::string &appId, int64_t sourceIdFilter, bool refr
   int64_t now = util::nowSec();
   for (const auto &s : sources) {
     if (!s.getInt("enabled")) continue;
-    std::string body;
+    StoreCatalog catalog;
     if (storeSourceDue(s, now, refresh)) {
       std::string syncErr;
-      body = syncStoreSourceRow(s, syncErr);
+      catalog = syncStoreSourceRow(s, syncErr);
       if (!syncErr.empty()) {
         errOut = syncErr;
         continue;
       }
     } else if (s.get("last_error").empty()) {
-      body = verifiedCache(s);
+      catalog = storeCache(s);
     }
-    if (body.empty()) continue;
+    if (catalog.body.empty() || (!sourceIdFilter && !catalog.trusted)) continue;
     Json apps;
     std::string storeName, parseErr;
-    if (!parseAppStoreCatalog(body, apps, storeName, parseErr)) continue;
+    if (!parseAppStoreCatalog(catalog.body, apps, storeName, parseErr)) continue;
     for (const auto &a : apps.arr()) {
       if (a.at("id").str() != appId) continue;
+      out.trusted = catalog.trusted;
       out.sourceId = s.getInt("id");
       out.id = a.at("id").str();
       out.name = a.at("name").str();
@@ -1177,7 +1184,7 @@ Response softwareStoreList(Request &req) {
   auto rows = db().query("SELECT * FROM app_store_sources ORDER BY builtin DESC, id ASC");
   for (const auto &r : rows) {
     bool enabled = r.getInt("enabled") == 1;
-    std::string cached = verifiedCache(r);
+    StoreCatalog cached;
     int64_t lastSync = r.getInt("last_sync");
     std::string lastErr = r.get("last_error");
     if (enabled && storeSourceDue(r, now, refresh)) {
@@ -1187,16 +1194,19 @@ Response softwareStoreList(Request &req) {
         lastSync = updated[0].getInt("last_sync");
         lastErr = updated[0].get("last_error");
       }
+    } else if (enabled) {
+      cached = storeCache(r);
     }
     Json sj = sourceRowToJson(r);
+    sj["trusted"] = cached.trusted;
     sj["last_sync"] = lastSync;
     sj["last_error"] = lastErr;
     sourcesOut.push(sj);
 
-    if (!enabled || cached.empty()) continue;
+    if (!enabled || cached.body.empty()) continue;
     Json parsedApps;
     std::string storeName, parseErr;
-    if (!parseAppStoreCatalog(cached, parsedApps, storeName, parseErr)) continue;
+    if (!parseAppStoreCatalog(cached.body, parsedApps, storeName, parseErr)) continue;
 
     for (auto &a : parsedApps.arr()) {
       std::string appId = a.at("id").str();
@@ -1208,10 +1218,17 @@ Response softwareStoreList(Request &req) {
       item["source_id"] = r.getInt("id");
       item["source_name"] = r.get("name");
       item["source_url"] = r.get("url");
+      item["trusted"] = cached.trusted;
+      // Bind review to the bytes displayed, not a digest chosen by an unverified publisher.
+      if (!cached.trusted) {
+        item["install_sha256"] = util::sha256Hex(a.at("install_command").str());
+        item["uninstall_sha256"] = util::sha256Hex(a.at("uninstall_command").str());
+      }
       item["arch_supported"] = isArchSupported(a.at("arch"), hostArch);
 
-      std::string checkPath = a.at("check_path").str();
-      std::string serviceName = a.at("service_name").str();
+      // Unverified metadata must not probe host paths or select a systemd unit.
+      std::string checkPath = cached.trusted ? a.at("check_path").str() : "";
+      std::string serviceName = cached.trusted ? a.at("service_name").str() : "";
       bool hasDbRecord = installedMap.count(appId) > 0 && installedMap[appId].getInt("source_id") == r.getInt("id");
       std::string installedVer;
       if (hasDbRecord) {
@@ -1364,7 +1381,7 @@ void logStoreResult(const std::string &action, const ResolvedStoreApp &app, cons
            "sha256=" + fingerprint + " " + app.sourceUrl, &actor);
 }
 
-// Version 2 signs complete inline scripts. No execution path downloads
+// Version 2 supplies complete inline scripts. No execution path downloads
 // a second URL or trusts the uninstall command stored by older versions.
 std::string approvedScript(const Json &body, const std::string &script, const std::string &hash) {
   check(!script.empty() && script.size() <= kMaxStoreScriptBytes && script.find('\0') == std::string::npos,
@@ -1374,13 +1391,41 @@ std::string approvedScript(const Json &body, const std::string &script, const st
   return script;
 }
 
+StoreConfirmations storeConfirmations;
+
+Response softwareStoreReview(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可访问", 403);
+  auto body = req.json();
+  StoreConfirmations::Review review{auth::tokenHash(req.session_token), body.at("action").str(), body.at("id").str(),
+                                    body.at("source_url").str(), body.at("sha256").str(), body.at("source_id").asInt()};
+  check(review.action == "install" || review.action == "uninstall", "未知商店操作");
+  check(validStoreAppId(review.appId) && review.sourceId > 0 && validStoreSourceUrl(review.sourceUrl) &&
+            !decodeStoreHex(review.sha256, 32).empty(), "商店来源或脚本摘要无效");
+  auto token = util::randomHex(24);
+  check(storeConfirmations.issue(token, review), "待确认的商店操作过多，请稍后重试", 429);
+  Json out = Json::object();
+  out["token"] = token;
+  return Response::ok(out);
+}
+
+void confirmStoreRisk(const Request &req, const Json &body, const ResolvedStoreApp &app, const std::string &action,
+                      StoreConfirmations::Clock::time_point submitted) {
+  if (app.trusted) return;
+  StoreConfirmations::Review review{auth::tokenHash(req.session_token), action, app.id, app.sourceUrl,
+                                    body.at("sha256").str(), app.sourceId};
+  check(storeConfirmations.consume(body.at("risk_token").str(), review, submitted),
+        "商店源未经验证，请重新核对来源和脚本，等待 5 秒后确认风险", 409);
+  auditLog("software.store." + action + ".risk", app.id, "confirmed", app.sourceUrl, &req);
+}
+
 Response softwareStoreInstall(Request &req) {
+  auto submitted = StoreConfirmations::Clock::now();
   check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string appId = util::trim(body.at("id").str());
   int64_t sourceId = body.contains("source_id") ? body.at("source_id").asInt(0) : 0;
   check(validStoreAppId(appId), "软件标识无效");
-  check(sourceId > 0, "请选择已签名的商店源");
+  check(sourceId > 0, "请选择商店源");
 
   ResolvedStoreApp app;
   std::string err;
@@ -1389,6 +1434,7 @@ Response softwareStoreInstall(Request &req) {
   check(isArchSupported(app.arch, hostArch), "当前系统架构（" + hostArch + "）不在该软件支持范围内");
 
   std::string script = approvedScript(body, app.installCommand, app.installHash);
+  confirmStoreRisk(req, body, app, "install", submitted);
 
   TaskOptions opt;
   opt.lockKey = "store:" + app.id;
@@ -1418,13 +1464,14 @@ Response softwareStoreInstall(Request &req) {
 }
 
 Response softwareStoreUninstall(Request &req) {
+  auto submitted = StoreConfirmations::Clock::now();
   check(auth::isAdmin(req), "仅管理员可访问", 403);
   auto body = req.json();
   std::string appId = util::trim(body.at("id").str());
   check(validStoreAppId(appId), "软件标识无效");
 
   auto sourceId = body.at("source_id").asInt();
-  check(sourceId > 0, "请选择已签名的商店源");
+  check(sourceId > 0, "请选择商店源");
   auto installed = db().query("SELECT source_id FROM app_store_installed WHERE app_id=?", {appId});
   check(installed.empty() || installed.front().getInt("source_id") == sourceId, "卸载来源与安装来源不一致");
   ResolvedStoreApp app;
@@ -1432,6 +1479,7 @@ Response softwareStoreUninstall(Request &req) {
   if (!resolveStoreApp(appId, sourceId, true, app, err)) fail(err, 404);
   auto appName = app.name;
   auto uninstallCmd = approvedScript(body, app.uninstallCommand, app.uninstallHash);
+  confirmStoreRisk(req, body, app, "uninstall", submitted);
 
   TaskOptions opt;
   opt.lockKey = "store:" + appId;
@@ -1671,6 +1719,7 @@ void registerSoftwareRoutes() {
   r.add("POST", "/api/software/store/sources", softwareStoreSourcesAdd);
   r.add("POST", "/api/software/store/sources/:id", softwareStoreSourcesUpdate);
   r.add("DELETE", "/api/software/store/sources/:id", softwareStoreSourcesDelete);
+  r.add("POST", "/api/software/store/review", softwareStoreReview);
   r.add("POST", "/api/software/store/install", softwareStoreInstall);
   r.add("POST", "/api/software/store/uninstall", softwareStoreUninstall);
   r.add("POST", "/api/software/store/action", softwareStoreAction);

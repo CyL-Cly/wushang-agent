@@ -182,6 +182,8 @@ const storeInstallModal = reactive({
   app: null as AppStoreItem | null,
   uninstall: false,
   busy: false,
+  remaining: 0,
+  riskToken: undefined as string | undefined,
 })
 
 const scriptModal = reactive({
@@ -318,6 +320,39 @@ const filteredStoreApps = computed(() => {
 })
 
 const failedSources = computed(() => storeSources.value.filter((s) => s.enabled && s.last_error))
+const unverifiedSources = computed(() => storeSources.value.filter((s) => s.enabled && !s.last_error && s.trusted === false))
+const storeActionLabel = computed(() => storeInstallModal.uninstall ? '卸载' : storeInstallModal.app?.update_available ? '更新' : '安装')
+const storeRiskPending = computed(() => !storeInstallModal.app?.trusted && (!storeInstallModal.riskToken || storeInstallModal.remaining > 0))
+
+watch(() => storeInstallModal.show, async (show, _, onCleanup) => {
+  storeInstallModal.riskToken = undefined
+  storeInstallModal.remaining = 0
+  const app = storeInstallModal.app
+  if (!show || !app || app.trusted) return
+
+  let cancelled = false
+  let timer: number | undefined
+  onCleanup(() => {
+    cancelled = true
+    window.clearInterval(timer)
+  })
+  storeInstallModal.remaining = 5
+  try {
+    const { token } = await softwareStoreApi.review(app, storeInstallModal.uninstall)
+    if (cancelled) return
+    if (!token) throw new Error('获取风险确认凭据失败，请重试')
+    storeInstallModal.riskToken = token
+    const deadline = performance.now() + 5000
+    timer = window.setInterval(() => {
+      storeInstallModal.remaining = Math.max(0, Math.ceil((deadline - performance.now()) / 1000))
+      if (!storeInstallModal.remaining) window.clearInterval(timer)
+    }, 100)
+  } catch (e) {
+    if (cancelled) return
+    storeInstallModal.show = false
+    message.error(errorMessage(e))
+  }
+}, { flush: 'sync' })
 
 function openStoreInstall(app: AppStoreItem, uninstall = false) {
   storeInstallModal.uninstall = uninstall
@@ -326,16 +361,18 @@ function openStoreInstall(app: AppStoreItem, uninstall = false) {
 }
 
 async function confirmStoreInstall() {
-  if (!storeInstallModal.app) return
+  if (!storeInstallModal.app || storeInstallModal.busy || storeRiskPending.value) return
   storeInstallModal.busy = true
   try {
     const r = storeInstallModal.uninstall
-      ? await softwareStoreApi.uninstall(storeInstallModal.app)
-      : await softwareStoreApi.install(storeInstallModal.app)
+      ? await softwareStoreApi.uninstall(storeInstallModal.app, storeInstallModal.riskToken)
+      : await softwareStoreApi.install(storeInstallModal.app, storeInstallModal.riskToken)
     storeInstallModal.show = false
-    message.success(`已创建 ${storeInstallModal.app.name} ${storeInstallModal.uninstall ? '卸载' : '安装'}任务`)
+    message.success(`已创建 ${storeInstallModal.app.name} ${storeActionLabel.value}任务`)
     tasks.openTaskCenter(r)
   } catch (e) {
+    storeInstallModal.show = false
+    void loadStore()
     message.error(errorMessage(e))
   } finally {
     storeInstallModal.busy = false
@@ -577,6 +614,7 @@ const sourceColumns = computed<DataTableColumns<AppStoreSource>>(() => [
       h(NSpace, { align: 'center', size: 6 }, () => [
         h('span', r.name),
         r.builtin ? h(NTag, { size: 'tiny', bordered: false, type: 'info' }, () => '默认') : null,
+        r.enabled && !r.last_error && r.trusted === false ? h(NTag, { size: 'tiny', type: 'warning' }, () => '未验证') : null,
       ]),
   },
   {
@@ -675,8 +713,11 @@ onMounted(refreshAll)
       </template>
 
       <n-alert v-if="failedSources.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
-        部分商店源同步异常。缓存仅供查看，执行前会重新验签。
+        部分商店源同步异常。缓存仅供查看，执行前会重新同步并校验脚本。
         {{ failedSources.map((s) => `${s.name}: ${s.last_error}`).join('；') }}
+      </n-alert>
+      <n-alert v-if="unverifiedSources.length" type="warning" style="margin-bottom: 12px">
+        {{ unverifiedSources.map((s) => s.name).join('、') }} 未配置可信公钥，无法验证应用来源。执行脚本前请仔细核对，等待 5 秒后再确认。
       </n-alert>
 
       <div v-if="filteredStoreApps.length" class="svc-grid">
@@ -702,6 +743,7 @@ onMounted(refreshAll)
           <div class="app-desc ws-muted">{{ app.description || '暂无简介' }}</div>
 
           <n-space :size="4" wrap style="margin-top: 8px">
+            <n-tag v-if="!app.trusted" size="tiny" type="warning">来源未验证</n-tag>
             <n-tag v-if="app.category" size="tiny" :bordered="false">{{ app.category }}</n-tag>
             <n-tag v-if="app.arch?.length" size="tiny" :bordered="false" :type="app.arch_supported ? 'default' : 'error'">
               {{ app.arch.join(', ') }}
@@ -1013,12 +1055,19 @@ onMounted(refreshAll)
     <n-modal
       v-model:show="storeInstallModal.show"
       preset="card"
-      :title="`${storeInstallModal.uninstall ? '卸载' : '安装'} ${storeInstallModal.app?.name || ''} v${storeInstallModal.app?.version || ''}`"
+      :title="`${storeActionLabel} ${storeInstallModal.app?.name || ''} v${storeInstallModal.app?.version || ''}`"
+      :closable="!storeInstallModal.busy"
+      :mask-closable="!storeInstallModal.busy"
+      :close-on-esc="!storeInstallModal.busy"
       style="width: min(680px, 94vw)"
     >
       <template v-if="storeInstallModal.app">
-        <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
-          脚本将以 root 身份运行，请核对来源和内容。
+        <n-alert :type="storeInstallModal.app.trusted ? 'info' : 'warning'" :show-icon="true" style="margin-bottom: 10px">
+          <template v-if="storeInstallModal.app.trusted">脚本将以 root 身份运行，请核对来源和内容。</template>
+          <template v-else>
+            <strong>来源未验证，执行有风险</strong>
+            <div>此商店源没有可信公钥，脚本可能被篡改。脚本将以 root 身份运行，可修改系统或删除数据。请核对以下地址和脚本。</div>
+          </template>
           <div style="overflow-wrap: anywhere">{{ storeInstallModal.app.source_url }}</div>
           <div class="ws-mono" style="overflow-wrap: anywhere">SHA-256 {{ storeInstallModal.uninstall ? storeInstallModal.app.uninstall_sha256 : storeInstallModal.app.install_sha256 }}</div>
         </n-alert>
@@ -1026,8 +1075,15 @@ onMounted(refreshAll)
       </template>
       <template #footer>
         <n-space justify="end">
-          <n-button quaternary @click="storeInstallModal.show = false">取消</n-button>
-          <n-button type="primary" :loading="storeInstallModal.busy" @click="confirmStoreInstall">确认并开始{{ storeInstallModal.uninstall ? '卸载' : '安装' }}</n-button>
+          <n-button quaternary :disabled="storeInstallModal.busy" @click="storeInstallModal.show = false">取消</n-button>
+          <n-button
+            :type="storeInstallModal.app?.trusted ? 'primary' : 'warning'"
+            :disabled="storeRiskPending"
+            :loading="storeInstallModal.busy"
+            @click="confirmStoreInstall"
+          >
+            {{ storeInstallModal.app?.trusted ? '确认并开始' : '我已了解风险，继续' }}{{ storeActionLabel }}{{ storeInstallModal.remaining ? `（${storeInstallModal.remaining} 秒）` : '' }}
+          </n-button>
         </n-space>
       </template>
     </n-modal>

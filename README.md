@@ -322,7 +322,7 @@ Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显�
 
 更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定版本、下载地址或执行参数。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件。更新安装脚本或服务单元需重新运行升级命令。
 
-Linux 面板的文件解压和远程自定义模块需要 `/usr/bin/python3` 及其标准库。解压仅创建普通文件和目录，不覆盖已有文件。应用商店需要[配置签名公钥](docs/linux-panel.md#添加软件源)。
+Linux 面板的文件解压和远程自定义模块需要 `/usr/bin/python3` 及其标准库。解压仅创建普通文件和目录，不覆盖已有文件。官方应用商店已内置签名公钥。自建源的验签与风险确认详见[添加软件源](docs/linux-panel.md#添加软件源)。
 
 Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libcap、zlib 和 libsystemd（若未静态链接 Argon2 还需 libargon2）。OpenWrt ARM64 包针对 25.12.2，需要匹配的 libubus、libubox、libblobmsg-json、libjson-c、libcurl、OpenSSL 3 和 CA 证书。
 

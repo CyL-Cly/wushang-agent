@@ -616,6 +616,7 @@ export const nodeApi = {
 }
 
 export interface AppStoreSource extends Row {
+  trusted?: boolean
   id: number
   name: string
   url: string
@@ -627,6 +628,7 @@ export interface AppStoreSource extends Row {
 }
 
 export interface AppStoreItem extends Row {
+  trusted: boolean
   id: string
   name: string
   version: string
@@ -664,10 +666,15 @@ export const softwareStoreApi = {
   updateSource: (id: number | string, body: { name?: string; url?: string; enabled?: boolean }) =>
     post<AppStoreSource>(`/api/software/store/sources/${id}`, body),
   deleteSource: (id: number | string) => del<Row>(`/api/software/store/sources/${id}`),
-  install: (app: AppStoreItem) =>
-    post<Row>('/api/software/store/install', { id: app.id, source_id: app.source_id, sha256: app.install_sha256 }),
-  uninstall: (app: AppStoreItem) =>
-    post<Row>('/api/software/store/uninstall', { id: app.id, source_id: app.source_id, sha256: app.uninstall_sha256 }),
+  review: (app: AppStoreItem, uninstall: boolean) =>
+    post<{ token: string }>('/api/software/store/review', {
+      id: app.id, source_id: app.source_id, source_url: app.source_url, action: uninstall ? 'uninstall' : 'install',
+      sha256: uninstall ? app.uninstall_sha256 : app.install_sha256,
+    }),
+  install: (app: AppStoreItem, risk_token?: string) =>
+    post<Row>('/api/software/store/install', { id: app.id, source_id: app.source_id, sha256: app.install_sha256, risk_token }),
+  uninstall: (app: AppStoreItem, risk_token?: string) =>
+    post<Row>('/api/software/store/uninstall', { id: app.id, source_id: app.source_id, sha256: app.uninstall_sha256, risk_token }),
   action: (id: string, action: string) => post<{ output: string; ok: boolean }>('/api/software/store/action', { id, action }),
 }
 

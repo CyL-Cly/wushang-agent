@@ -24,9 +24,14 @@
 
 ## 添加软件源
 
-所有商店源只接受同一把受信 Ed25519 密钥签发的 v2 目录。通过独立可信渠道向发布方获取公钥，核对后将 64 位十六进制文本保存到 `/etc/wushang/app-store.pub`（root 所有，普通用户不可写）。未配置公钥时，商店安装和卸载不可用。
+面板已内置官方应用商店的 Ed25519 公钥，仅用于 `https://wushang.dagongren.tech/app-store/apps.json`。修改默认源的地址后，面板会按自定义源处理。
 
-在「软件商店 → 商店源」添加公网 HTTPS 域名地址，例如 `https://store.example.org/app-store/apps.json`。不支持 IP 字面量、内网地址或重定向。点击「同步商店」，执行前核对脚本和 SHA-256。同步失败时签名缓存只供查看。安装和卸载均会重新下载目录，验证签名和脚本摘要，拒绝旧版无签名缓存及本地历史卸载命令。自建源请参阅[托管应用商店](https://github.com/CyL-Cly/wushang-panel/blob/master/docs/usage.md#托管应用商店)。
+在「软件商店 → 商店源」添加 v2 目录的公网 HTTPS 地址，例如 `https://store.example.org/app-store/apps.json`，然后点击「同步商店」。不支持 IP 字面量、内网地址或重定向。
+
+- 自定义源共用 `/etc/wushang/app-store.pub`。请通过独立可信渠道向发布方获取公钥，核对后将 64 位十六进制文本保存到该文件，确保只有 root 可写。配置公钥后，签名缺失或验签失败会阻止执行。
+- 没有配置公钥时仍可浏览，应用会标记为「来源未验证」。安装、更新或卸载前，请核对来源地址、脚本和 SHA-256，等待 5 秒后手动确认。脚本将以 root 身份运行，有修改系统或删除数据的风险。
+
+同步失败时缓存仅供查看。执行前面板会重新下载目录，按上述规则验签并校验脚本摘要。脚本发生变化后需要重新确认。自建源请参阅[托管应用商店](https://github.com/CyL-Cly/wushang-panel/blob/master/docs/usage.md#托管应用商店)。
 
 ## 维护与故障恢复
 
