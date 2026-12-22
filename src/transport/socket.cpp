@@ -3,7 +3,9 @@
 #if defined(_WIN32) && defined(_M_X64)
 #include "qwenwork.hpp"
 #endif
+#ifdef WUSHANG_ACCESS_IP
 #include "access_ip.hpp"
+#endif
 #include "ssh.hpp"
 #include "openwrt.hpp"
 #include "wol.hpp"
@@ -22,7 +24,9 @@ struct Connection {
 #ifdef OPENWRT
   std::vector<std::unique_ptr<openwrt::WakeJob>> wakes;
 #endif
+#ifdef WUSHANG_ACCESS_IP
   std::shared_ptr<accessip::Channel> access;
+#endif
   std::unique_ptr<ssh::Channel> logins;
   std::shared_ptr<openwrt::Channel> lan;
   std::shared_ptr<void> online;
@@ -50,9 +54,12 @@ struct Connection {
   void schedule(lws *w) {
     auto deadline = std::min({collector.idleDeadline(), ping, received + 25s});
     auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now());
-    sleeping = delay > 100ms && !access && !logins && !lan && probes.empty() && !updateResult.valid();
+    sleeping = delay > 100ms && !logins && !lan && probes.empty() && !updateResult.valid();
 #if defined(_WIN32) && defined(_M_X64)
     sleeping = sleeping && !installResult.valid();
+#endif
+#ifdef WUSHANG_ACCESS_IP
+    sleeping = sleeping && !access;
 #endif
 #ifdef OPENWRT
     sleeping = sleeping && wakes.empty();
@@ -102,10 +109,12 @@ struct Connection {
       if (auto frame = logins->take())
         enqueue(*frame);
     }
+#ifdef WUSHANG_ACCESS_IP
     if (access && queue.empty()) {
       if (auto frame = access->take())
         enqueue(*frame);
     }
+#endif
     if (lan && queue.empty()) {
       if (auto frame = lan->take())
         enqueue(*frame);
@@ -195,11 +204,17 @@ struct Connection {
       if (f.ssh_settings().since() > 0 && !f.ssh_settings().revision().empty() &&
           f.ssh_settings().revision().size() <= 64)
         logins = std::make_unique<ssh::Channel>(f.ssh_settings());
+#ifdef WUSHANG_ACCESS_IP
     } else if (f.has_access_settings()) {
       access = accessip::connect(config, f.access_settings());
     } else if (f.has_access_ack()) {
       if (access)
         access->ack(f.access_ack());
+#else
+    } else if (f.has_access_settings() || f.has_access_ack()) {
+      // Ignore stale settings from older dashboards without dropping the session.
+      return 0;
+#endif
     } else if (f.has_openwrt_settings()) {
 #ifdef OPENWRT
       if (!pairedLan)
@@ -256,7 +271,9 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
 #endif
       for (auto &t : topics)
         h->add_capabilities(t);
+#ifdef WUSHANG_ACCESS_IP
       h->add_capabilities("access-ips-v1");
+#endif
       h->add_capabilities("ssh-logins-v1");
       h->add_capabilities("update-check-v1");
       s->enqueue(f);
@@ -414,14 +431,18 @@ void run(const std::vector<Config> &servers) {
   if (!lws_create_context(&info))
     throw std::runtime_error("TLS initialization failed");
   auto budget = std::make_shared<ProbeBudget>();
+#ifdef WUSHANG_ACCESS_IP
   std::jthread accessWorker(accessip::run);
+#endif
 #ifdef OPENWRT
   // One collection run is shared by every dashboard that enables the feature.
   std::jthread openwrtWorker(openwrt::run);
 #endif
   std::map<string, std::pair<Config, std::jthread>> workers;
   auto apply = [&](const std::vector<Config> &next) {
+#ifdef WUSHANG_ACCESS_IP
     accessip::configure(next);
+#endif
     std::erase_if(workers,
                   [&](const auto &item) { return std::ranges::find(next, item.second.first) == next.end(); });
     for (const auto &server : next) {

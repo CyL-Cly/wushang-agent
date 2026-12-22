@@ -77,7 +77,6 @@ struct Channel {
 void configure(const std::vector<Config> &);
 std::shared_ptr<Channel> connect(const Config &, const AccessSettings &);
 void run(std::stop_token);
-bool normalize(string &ip, bool &isLocal);
 string decodeRegion(sqlite3 *, const string &);
 string prettyRegion(const string &);
 using Progress = std::function<void(const string &)>;

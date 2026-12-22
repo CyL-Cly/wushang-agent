@@ -1,5 +1,4 @@
 #include "ssh.hpp"
-#include "access_ip.hpp"
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -53,7 +52,7 @@ std::optional<SSHLogin> parse(const string &message, int64_t at) {
            std::ranges::all_of(s, [](unsigned char c) { return c > 32 && c < 127; });
   };
   if (r.ec != std::errc{} || r.ptr != end || !n || n > 65535 || !valid(user) || !valid(method) ||
-      !accessip::normalize(ip, local))
+      !normalizeIp(ip, local))
     return {};
   SSHLogin login;
   login.set_at(at);

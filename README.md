@@ -336,6 +336,8 @@ Linux x64 包需要 glibc 2.38 及以上、libcurl、OpenSSL 3、SQLite 3、libc
 
 ## 网站访问 IP
 
+仅 Windows 和 Linux 版支持。OpenWrt 版忽略旧配置中的 `[access]`，不再扫描网站日志、读写 `access.sqlite` 或下载 IP 归属地库。升级不会删除已有统计文件。SSH 登录采集仍可单独启用。
+
 默认关闭。已配对的面板管理员可以在服务器详情的「访问 IP」直接开启功能，无需本地 management 权限。启用面板共享整机的 IP、累计次数、地区和访问时间。只有已启用且连接中的面板会接收结果。断线时保留该面板最近下发的设置，继续按小时处理，重连后补报。全部关闭或移除配对后停止处理，保留读取进度。面板无法指定读取路径，也不会收到原始日志。
 
 首次扫描现存未压缩访问日志，以后每小时处理新增完整行。自动发现常用 Nginx、Apache、宝塔目录及 IIS W3C 日志。配置解析支持静态文件路径、文件名通配符和简单的按空格分列格式，不执行配置脚本、动态路径或日志管道。没有可解析时间的记录按采集时间统计。反向代理应在 Web 服务器中配置可信上游并记录正确的客户端地址。
@@ -348,7 +350,7 @@ paths = ["/srv/www/*.log", "/opt/nginx/conf/nginx.conf"]
 # data_dir = "/mnt/storage/wushang"
 ```
 
-Windows 默认使用配置目录下的 access-data，Linux 和 OpenWrt 默认使用 /var/lib/wushang。systemd 安装需使用新版服务单元以允许状态目录写入。自选目录需保证服务可写、仅管理员可访问。OpenWrt 建议指定持久化外置存储，避免内存盘重启丢失或频繁写入闪存。
+Windows 默认使用配置目录下的 access-data，Linux 默认使用 /var/lib/wushang。systemd 安装需使用新版服务单元以允许状态目录写入。自选目录需保证服务可写、仅管理员可访问。
 
 在线模式向 AA1 发送待查公网 IP，每秒一次，每小时最多 1000 个。超过上限时整轮使用离线库，直到管理员手动切回。任何已启用面板选择离线时优先离线，即使该面板断线或 Agent 重启。离线库按需下载，国内优先 gh-proxy.com，国外优先 GitHub。支持手工将 ip2region v3.18.0 的 data/ip2region_v4.xdb 与 data/ip2region_v6.xdb 放到数据目录，两者合计约 46 MiB。校验失败保留统计，下次重试。
 

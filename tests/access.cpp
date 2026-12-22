@@ -156,7 +156,7 @@ TEST_F(Access, CopyTruncateAndPrivateAddresses) {
   for (string ip :
        {"::1", "::ffff:127.0.0.1", "fc00::1", "fe80::1", "100.64.0.1", "169.254.1.1", "2001:db8::1"}) {
     bool local = false;
-    EXPECT_TRUE(normalize(ip, local));
+    EXPECT_TRUE(normalizeIp(ip, local));
     EXPECT_TRUE(local);
   }
 }

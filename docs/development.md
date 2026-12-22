@@ -8,7 +8,7 @@
 
 以下命令仅用于本地开发和测试，在 Agent 仓库根目录执行。Windows 与 OpenWrt 只构建监控客户端。
 
-首次构建会下载并校验 TinyXML2 11.0.0。Windows 和 OpenWrt 另静态编译 SQLite 3.50.4，Linux 需要带 JSON 支持的 SQLite 3 开发包（Debian 系为 libsqlite3-dev）。
+Windows 和 Linux 首次构建会下载并校验 TinyXML2 11.0.0。Windows 静态编译 SQLite 3.50.4，Linux 需要带 JSON 支持的 SQLite 3 开发包（Debian 系为 libsqlite3-dev）。OpenWrt 不构建网站访问 IP 统计模块，无需 TinyXML2、SQLite 或 ip2region。
 
 ### Windows x64
 

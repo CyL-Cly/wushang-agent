@@ -25,8 +25,10 @@ struct Config {
   bool operator==(const Config &) const = default;
   int port = 443;
   bool management = false;
+#ifdef WUSHANG_ACCESS_IP
   string accessDir;
   std::set<string> accessPaths;
+#endif
   std::set<string> interfaces, disks, privateTargets;
 };
 // Each connection and its platform samplers run on one dedicated thread.
@@ -76,6 +78,7 @@ struct Sample {
   State state;
   Rows performance;
 };
+bool normalizeIp(string &ip, bool &isLocal);
 Sample systemSample(bool detailed);
 Rows processes();
 Rows connections();

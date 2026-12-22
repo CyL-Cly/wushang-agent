@@ -8,6 +8,7 @@ interfaces = []
 disks = []
 private_targets = []
 
+# Website IP statistics (Windows and Linux only, ignored on OpenWrt).
 # Global, optional local paths. The panel administrator controls activation.
 # [access]
 # paths = ["/srv/web/logs/*.log", "/opt/nginx/conf/nginx.conf"]
