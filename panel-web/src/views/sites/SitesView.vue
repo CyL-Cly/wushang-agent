@@ -24,7 +24,7 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
-import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck, ExternalLink, FolderOpen, Search } from 'lucide-vue-next'
+import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck, ExternalLink, FolderOpen, Search, Pencil } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type DnsZone, type Site, type SiteSelftestResult } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
@@ -83,9 +83,14 @@ const filteredSites = computed(() => {
 })
 
 function siteUrl(site: Site | null): string {
-  const d = site?.domains?.[0]
-  if (!d) return ''
-  return `${site?.ssl ? 'https' : 'http'}://${d}`
+  const primary = site?.domains?.[0]
+  return primary ? domainUrl(primary, !!site?.ssl) : ''
+}
+
+function domainUrl(domain: string, ssl: boolean) {
+  if (domain.startsWith('*.')) return ''
+  const scheme = domain.endsWith(':443') || (ssl && !domain.includes(':')) ? 'https' : 'http'
+  return scheme + '://' + domain.replace(/:(80|443)$/, '')
 }
 
 function openRootDir(site: Site | null) {
@@ -132,10 +137,10 @@ const dnsReady = computed(() => !creator.createDns || (!creator.dnsLoading && !!
 
 const detail = reactive({
   show: false,
-  tab: 'basic',
+  tab: 'domains',
   site: null as Site | null,
   loading: false,
-  form: { domains: '', root: '', proxyTarget: '', remark: '', forceHttps: false, waf: false },
+  form: { root: '', proxyTarget: '', remark: '', forceHttps: false, waf: false },
   config: { content: '', path: '', custom: false },
   configHistory: [] as ConfigRevision[],
   revision: { show: false, ts: 0, content: '' },
@@ -145,6 +150,128 @@ const detail = reactive({
   certs: [] as Certificate[],
   deployCertId: null as number | null,
 })
+
+const domainMgr = reactive({
+  addInput: '',
+  adding: false,
+  editingDomain: '',
+  editHost: '',
+  editPort: '80',
+  savingEdit: false,
+  deletingDomain: '',
+})
+
+const domainBusy = computed(() =>
+  detail.loading || domainMgr.adding || domainMgr.savingEdit || !!domainMgr.deletingDomain,
+)
+
+const detailDomainRows = computed(() => {
+  const site = detail.site
+  return (site?.domains || []).map((raw, index) => {
+    const [host, port] = raw.split(':')
+    const binding = site?.domain_details?.[index]
+    return {
+      raw,
+      host: binding?.host || host,
+      displayPort: binding?.port || Number(port) || 80,
+      primary: binding?.primary ?? index === 0,
+      url: domainUrl(raw, !!site?.ssl),
+    }
+  })
+})
+
+function applyUpdatedSite(updated: Site) {
+  // A request can finish after the user has opened a different site.
+  if (detail.site?.id === updated.id) {
+    detail.site = updated
+    domainMgr.editingDomain = ''
+    if (detail.tab === 'config') void loadTab('config')
+  }
+  if (sites.data.value) {
+    sites.data.value = sites.data.value.map((s) => s.id === updated.id ? { ...s, ...updated } : s)
+  }
+}
+
+async function addSiteDomains() {
+  if (!detail.site || domainBusy.value || domainMgr.editingDomain) return
+  const list = domainMgr.addInput
+    .split(/[\n,]+/)
+    .map((d) => d.trim())
+    .filter(Boolean)
+  if (!list.length) {
+    message.warning('请填写至少一个域名')
+    return
+  }
+  domainMgr.adding = true
+  try {
+    const updated = await siteApi.addDomains(detail.site.id, list)
+    if (detail.site?.id === updated.id) domainMgr.addInput = ''
+    applyUpdatedSite(updated)
+    message.success('域名已添加')
+  } catch (e) {
+    message.error('添加域名失败：' + errorMessage(e))
+  } finally {
+    domainMgr.adding = false
+  }
+}
+
+function startEditDomain(row: (typeof detailDomainRows.value)[number]) {
+  domainMgr.editingDomain = row.raw
+  domainMgr.editHost = row.host
+  domainMgr.editPort = String(row.displayPort)
+}
+
+function cancelEditDomain() {
+  domainMgr.editingDomain = ''
+  domainMgr.editHost = ''
+  domainMgr.editPort = '80'
+}
+
+async function saveEditDomain() {
+  if (!detail.site || !domainMgr.editingDomain || domainBusy.value) return
+  const host = domainMgr.editHost.trim()
+  if (!host) {
+    message.warning('请填写域名')
+    return
+  }
+  if (host.includes(':')) {
+    message.warning('请将端口填在右侧端口栏')
+    return
+  }
+  const portRaw = domainMgr.editPort.trim()
+  let nextDomain = host
+  if (portRaw && portRaw !== '80') {
+    if (!/^\d+$/.test(portRaw) || Number(portRaw) < 1 || Number(portRaw) > 65535) {
+      message.warning('端口须为 1–65535 之间的整数')
+      return
+    }
+    nextDomain = `${host}:${Number(portRaw)}`
+  }
+  domainMgr.savingEdit = true
+  try {
+    const updated = await siteApi.updateDomain(detail.site.id, domainMgr.editingDomain, nextDomain)
+    applyUpdatedSite(updated)
+    message.success('域名已修改')
+  } catch (e) {
+    message.error('修改域名失败：' + errorMessage(e))
+  } finally {
+    domainMgr.savingEdit = false
+  }
+}
+
+async function removeSiteDomain(raw: string) {
+  if (!detail.site || domainBusy.value || domainMgr.editingDomain) return
+  domainMgr.deletingDomain = raw
+  try {
+    const updated = await siteApi.deleteDomain(detail.site.id, raw)
+    applyUpdatedSite(updated)
+    message.success('域名已删除')
+  } catch (e) {
+    message.error('删除域名失败：' + errorMessage(e))
+  } finally {
+    domainMgr.deletingDomain = ''
+  }
+}
 
 async function loadWeb() {
   try {
@@ -297,13 +424,17 @@ async function runSelftest() {
   }
 }
 
-async function openDetail(row: Site, initialTab = 'basic') {
+async function openDetail(row: Site, initialTab = 'domains') {
   detail.show = true
   detail.tab = initialTab
   detail.site = row
   detail.loading = true
+  domainMgr.addInput = ''
+  domainMgr.editingDomain = ''
+  domainMgr.editHost = ''
+  domainMgr.editPort = '80'
+  detail.config = { content: '', path: '', custom: false }
   detail.form = {
-    domains: (row.domains || []).join('\n'),
     root: row.root || '',
     proxyTarget: row.proxy_target || '',
     remark: row.remark || '',
@@ -311,13 +442,15 @@ async function openDetail(row: Site, initialTab = 'basic') {
     waf: !!row.waf,
   }
   try {
-    detail.site = await siteApi.detail(row.id)
+    const loaded = await siteApi.detail(row.id)
+    if (detail.site?.id !== row.id) return
+    detail.site = loaded
   } catch (e) {
     message.error('加载站点失败：' + errorMessage(e))
   } finally {
-    detail.loading = false
+    if (detail.site?.id === row.id) detail.loading = false
   }
-  await loadTab(initialTab)
+  if (detail.site?.id === row.id) await loadTab(initialTab)
 }
 
 async function loadTab(tab: string) {
@@ -351,10 +484,6 @@ async function saveBasic() {
   if (!detail.site) return
   try {
     const updated = await siteApi.update(detail.site.id, {
-      domains: detail.form.domains
-        .split('\n')
-        .map((d) => d.trim())
-        .filter(Boolean),
       root: detail.form.root,
       proxy_target: detail.form.proxyTarget,
       remark: detail.form.remark,
@@ -526,8 +655,20 @@ const columns = computed<DataTableColumns<Site>>(() => [
     minWidth: 220,
     render: (row) => {
       const url = siteUrl(row)
+      const isManaged = row.source !== 'baota'
       return h('div', { class: 'site-domains-cell' }, [
-        h('span', { class: 'site-domains' }, (row.domains || []).join('、')),
+        h(
+          isManaged ? 'button' : 'span',
+          isManaged
+            ? {
+                type: 'button',
+                class: 'site-domains clickable-domains',
+                title: '点击管理站点域名',
+                onClick: () => openDetail(row, 'domains'),
+              }
+            : { class: 'site-domains' },
+          (row.domains || []).join('、'),
+        ),
         url
           ? h(
               'a',
@@ -601,7 +742,7 @@ const columns = computed<DataTableColumns<Site>>(() => [
       }, { default: () => '接管' }) :
       h(NSpace, { size: 4, wrap: false }, {
         default: () => [
-          h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetail(row, row.custom_config ? 'config' : 'basic') }, { icon: () => h(Settings2, { size: 13 }), default: () => '设置' }),
+          h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetail(row, 'domains') }, { icon: () => h(Settings2, { size: 13 }), default: () => '设置' }),
           h(NButton, { size: 'tiny', quaternary: true, onClick: () => act(row, row.enabled ? 'disable' : 'enable') }, {
             icon: () => h(Power, { size: 13 }),
             default: () => (row.enabled ? '停用' : '启用'),
@@ -880,7 +1021,7 @@ onBeforeUnmount(() => {
     </n-modal>
 
     <!-- 站点详情 -->
-    <n-drawer v-model:show="detail.show" placement="right" :width="900">
+    <n-drawer v-model:show="detail.show" placement="right" width="min(900px, 100vw)">
       <n-drawer-content :native-scrollbar="false">
         <template #header>
           <div class="drawer-head-row">
@@ -898,11 +1039,135 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <n-tabs v-model:value="detail.tab" type="line" :placement="isNarrow ? 'top' : 'left'" animated @update:value="loadTab">
+          <n-tab-pane name="domains" tab="域名管理">
+            <n-alert v-if="detail.site?.custom_config" type="info" :show-icon="true" style="margin-bottom: 12px">
+              当前站点使用自定义配置，增删改域名会自动同步更新配置文件中的 server_name 与自定义监听端口。
+            </n-alert>
+
+            <div class="domain-add-box">
+              <n-input
+                v-model:value="domainMgr.addInput"
+                type="textarea"
+                :rows="3"
+                :disabled="domainBusy"
+                placeholder="www.example.com&#10;app.example.com:8080&#10;*.example.com"
+              />
+              <div class="domain-add-foot">
+                <span class="ws-muted">每行一个域名，也可用英文逗号分隔。默认端口为 80，额外端口由本站所有域名共用。</span>
+                <n-button
+                  type="primary"
+                  size="small"
+                  :loading="domainMgr.adding"
+                  :disabled="domainBusy || !!domainMgr.editingDomain || !domainMgr.addInput.trim()"
+                  @click="addSiteDomains"
+                >
+                  <template #icon><Plus :size="14" /></template>
+                  添加
+                </n-button>
+              </div>
+            </div>
+
+            <div class="ws-muted meta-line">
+              {{ detail.site?.enabled ? '变更后自动测试并重载配置。' : '站点已停用，变更将在启用后生效。' }}
+              请单独核对 DNS 解析{{ detail.site?.ssl ? '和 HTTPS 证书覆盖范围' : '' }}。
+            </div>
+            <div class="section-title">已绑定域名（{{ detailDomainRows.length }}）</div>
+            <div class="domain-table">
+              <div class="domain-row domain-head">
+                <div class="domain-col-name">域名</div>
+                <div class="domain-col-port">端口</div>
+                <div class="domain-col-ops">操作</div>
+              </div>
+              <div v-for="row in detailDomainRows" :key="row.raw" class="domain-row">
+                <template v-if="domainMgr.editingDomain === row.raw">
+                  <div class="domain-col-name">
+                    <n-input
+                      v-model:value="domainMgr.editHost"
+                      size="small"
+                      placeholder="域名，如 www.example.com"
+                      :disabled="domainBusy"
+                      @keyup.enter="saveEditDomain"
+                      @keyup.esc="cancelEditDomain"
+                    />
+                  </div>
+                  <div class="domain-col-port">
+                    <n-input
+                      v-model:value="domainMgr.editPort"
+                      size="small"
+                      placeholder="80"
+                      style="width: 82px"
+                      :disabled="domainBusy"
+                      @keyup.enter="saveEditDomain"
+                      @keyup.esc="cancelEditDomain"
+                    />
+                  </div>
+                  <div class="domain-col-ops">
+                    <n-space :size="4" :wrap="false">
+                      <n-button size="tiny" type="primary" :loading="domainMgr.savingEdit" @click="saveEditDomain">保存</n-button>
+                      <n-button size="tiny" quaternary :disabled="domainMgr.savingEdit" @click="cancelEditDomain">取消</n-button>
+                    </n-space>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="domain-col-name">
+                    <span class="ws-mono domain-text">{{ row.host }}</span>
+                    <n-tag v-if="row.primary" size="tiny" :bordered="false" type="success" style="margin-left: 6px">主域名</n-tag>
+                    <a
+                      v-if="row.url"
+                      :href="row.url"
+                      target="_blank"
+                      rel="noreferrer"
+                      class="site-ext-link"
+                      :title="'访问 ' + row.url"
+                      style="margin-left: 6px"
+                    >
+                      <ExternalLink :size="12" />
+                    </a>
+                  </div>
+                  <div class="domain-col-port ws-mono">{{ row.displayPort }}</div>
+                  <div class="domain-col-ops">
+                    <n-space :size="4" :wrap="false">
+                      <n-button size="tiny" secondary :disabled="domainBusy || !!domainMgr.editingDomain" @click="startEditDomain(row)">
+                        <template #icon><Pencil :size="12" /></template>
+                        修改
+                      </n-button>
+                      <n-popconfirm
+                        :disabled="domainBusy || !!domainMgr.editingDomain || detailDomainRows.length <= 1"
+                        @positive-click="removeSiteDomain(row.raw)"
+                      >
+                        <template #trigger>
+                          <n-button
+                            size="tiny"
+                            quaternary
+                            type="error"
+                            :disabled="domainBusy || !!domainMgr.editingDomain || detailDomainRows.length <= 1"
+                            :loading="domainMgr.deletingDomain === row.raw"
+                            :title="detailDomainRows.length <= 1 ? '站点至少需要保留一个域名' : '删除域名 ' + row.raw"
+                          >
+                            <template #icon><Trash2 :size="12" /></template>
+                            删除
+                          </n-button>
+                        </template>
+                        确认从站点移除域名 {{ row.raw }}？{{ row.primary ? '下一个域名将成为主域名。' : '' }}
+                      </n-popconfirm>
+                    </n-space>
+                  </div>
+                </template>
+              </div>
+              <div v-if="!detailDomainRows.length" class="domain-empty ws-muted">暂无绑定域名</div>
+            </div>
+          </n-tab-pane>
+
           <n-tab-pane name="basic" tab="基本设置">
             <n-alert v-if="detail.site?.custom_config" type="info">当前使用自定义配置，请在「配置文件」中修改站点规则。</n-alert>
             <n-form v-else label-placement="top">
-              <n-form-item label="域名（每行一个）">
-                <n-input v-model:value="detail.form.domains" type="textarea" :rows="4" />
+              <n-form-item label="绑定域名">
+                <div class="basic-domains-row">
+                  <n-space :size="6" wrap>
+                    <n-tag v-for="d in detail.site?.domains || []" :key="d" size="small" :bordered="false">{{ d }}</n-tag>
+                  </n-space>
+                  <n-button size="tiny" secondary @click="detail.tab = 'domains'">管理域名</n-button>
+                </div>
               </n-form-item>
               <n-form-item v-if="detail.site?.type === 'static'" label="网站目录">
                 <n-input v-model:value="detail.form.root" />
@@ -1070,13 +1335,98 @@ onBeforeUnmount(() => {
 .site-sub {
   font-size: 12px;
 }
-.site-domains-cell {
+:deep(.site-domains-cell) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.site-domains {
+:deep(.site-domains) {
   word-break: break-all;
+}
+:deep(.clickable-domains) {
+  background: none;
+  padding: 0;
+  border: none;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+:deep(.clickable-domains:hover) {
+  color: var(--ws-primary);
+  text-decoration: underline;
+}
+.domain-add-box {
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--ws-bg-soft);
+}
+.domain-add-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.domain-table {
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.domain-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.domain-row:last-child {
+  border-bottom: none;
+}
+.domain-head {
+  background: var(--ws-bg-2);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ws-text-2);
+  padding: 7px 12px;
+}
+.domain-col-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.domain-text {
+  word-break: break-all;
+  font-size: 13px;
+}
+.domain-col-port {
+  width: 92px;
+  flex: none;
+  font-size: 13px;
+}
+.domain-col-ops {
+  width: 136px;
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+}
+.domain-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 13px;
+}
+.basic-domains-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  flex-wrap: wrap;
 }
 .site-ext-link {
   display: inline-flex;
@@ -1244,5 +1594,28 @@ onBeforeUnmount(() => {
   margin-top: 2px;
   word-break: break-all;
   line-height: 1.5;
+}
+@media (max-width: 600px) {
+  .drawer-head-row {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+  .domain-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 82px;
+    gap: 6px;
+    padding: 10px;
+  }
+  .domain-col-port {
+    width: 82px;
+    text-align: right;
+  }
+  .domain-col-ops {
+    grid-column: 1 / -1;
+    width: auto;
+  }
+  .domain-head .domain-col-ops {
+    display: none;
+  }
 }
 </style>

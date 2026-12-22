@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
@@ -619,7 +620,31 @@ Response sitesSelftest(Request &req) {
   return finish();
 }
 
+// Serialize site edits across the read/modify/reload sequence. Do not hold
+// the panel-wide SQLite lock while invoking nginx.
+std::mutex siteEditMutex;
+
+void checkDomainConflicts(const Site &s, const Json &previous = Json::array()) {
+  // All hosts in a generated server block share its listeners, including 80.
+  std::set<std::string> hosts;
+  auto hostOf = [](const Json &d) {
+    std::string host, port;
+    splitDomain(d.str(), host, port);
+    return util::lower(host);
+  };
+  for (const auto &d : previous.arr()) hosts.insert(hostOf(d));
+  for (const auto &d : s.domains.arr()) {
+    auto host = hostOf(d);
+    if (!hosts.insert(host).second) continue;
+    auto rows = db().query("SELECT s.name FROM site_domains d JOIN sites s ON s.id=d.site_id "
+                           "WHERE d.site_id<>? AND d.host=? COLLATE NOCASE LIMIT 1",
+                           {std::to_string(s.id), host});
+    if (!rows.empty()) fail("域名 " + host + " 已被站点 " + rows[0].get("name") + " 绑定", 409);
+  }
+}
+
 Response sitesCreate(Request &req) {
+  std::unique_lock lock(siteEditMutex);
   auto body = req.json();
   auto ws = detectWebServer();
   check(ws.installed, "请先在软件管理中编译安装 OpenResty 或 Nginx");
@@ -642,6 +667,7 @@ Response sitesCreate(Request &req) {
   s.name = name;
   if (!db().query("SELECT id FROM sites WHERE name=?", {name}).empty()) fail("站点名称已存在");
   fillFromBody(s, body);
+  checkDomainConflicts(s);
   util::mkdirp(s.root);
   if (s.type == "static" && !util::exists(s.root + "/index.html")) {
     util::writeFileAtomic(s.root + "/index.html",
@@ -656,6 +682,7 @@ Response sitesCreate(Request &req) {
   applySite(s, ws);
   invalidateSiteCountsCache();
   recordSiteHistory(ws, s, "create", req.user);
+  lock.unlock();
   Json j = siteJson(s);
   // Optional DNS linkage: create A / AAAA records for every site domain that
   // belongs to an authoritative hosted zone.
@@ -688,11 +715,116 @@ Response sitesDetail(Request &req) {
   return Response::ok(j);
 }
 
-Response sitesUpdate(Request &req) {
+void prepareDomainChange(Site &s, const Json &previous, const WebServer &ws) {
+  if (s.domains.dump() == previous.dump()) return;
+  checkDomainConflicts(s, previous);
+  if (!s.ssl) {
+    for (const auto &d : s.domains.arr())
+      if (d.str().ends_with(":443") && std::none_of(previous.arr().begin(), previous.arr().end(),
+                                                   [&](const Json &old) { return old.str() == d.str(); }))
+        fail("请先为站点启用 HTTPS，再使用 443 端口");
+  }
+  if (!s.customConfig) return;
+  // Prefer the active file: it may have been edited outside the panel.
+  const auto path = siteFile(ws, s.name);
+  if (s.enabled && util::exists(path)) {
+    check(util::readFile(path, s.customConf, (2 << 20) + 1) && s.customConf.size() <= (2 << 20),
+          "无法完整读取站点配置，请检查文件和大小");
+  }
+  s.customConf = syncCustomConfDomains(s.customConf, previous, s.domains);
+  check(s.customConf.size() <= (2 << 20), "站点配置过大");
+}
+
+std::string domainField(const Json &body, const std::string &key) {
+  auto value = util::trim(body.at(key).str());
+  check(!value.empty(), "域名不能为空");
+  const auto &port = body.at("port");
+  if (!port.isNull() && key != "old_domain") {
+    check(value.find(':') == std::string::npos && (port.isInt() || port.isString()), "请填写有效的端口");
+    value += ":" + (port.isInt() ? std::to_string(port.asInt()) : util::trim(port.str()));
+  }
+  return normalizeDomain(value);
+}
+
+enum class DomainAction { Add, Update, Delete };
+
+Response changeSiteDomains(Request &req, DomainAction action) {
+  std::lock_guard lock(siteEditMutex);
   auto s = loadSite(req.param("id"));
+  auto body = req.json();
+  const auto previous = s.domains;
+  auto &domains = s.domains.arr();
+  std::set<std::string> bound;
+  for (const auto &d : domains) bound.insert(normalizeDomain(d.str()));
+  std::string operation, detail;
+  if (action == DomainAction::Add) {
+    auto incoming = body.contains("domains") ? parseDomains(body) : Json::array({domainField(body, "domain")});
+    for (const auto &d : incoming.arr()) {
+      check(!bound.count(d.str()), "域名已存在：" + d.str(), 409);
+      s.domains.push(d);
+    }
+    operation = "site.domains.add";
+    detail = incoming.dump();
+  } else {
+    bool remove = action == DomainAction::Delete;
+    auto old = domainField(body, remove ? "domain" : "old_domain");
+    auto it = std::find_if(domains.begin(), domains.end(), [&](const Json &d) {
+      return normalizeDomain(d.str()) == old;
+    });
+    check(it != domains.end(), "原域名不存在，请刷新站点", 404);
+    if (remove) {
+      check(domains.size() > 1, "站点至少需要保留一个域名");
+      domains.erase(it);
+      operation = "site.domains.delete";
+      detail = old;
+    } else {
+      auto next = domainField(body, "new_domain");
+      if (next == old) return Response::ok(siteJson(s));
+      check(!bound.count(next), "域名已存在：" + next, 409);
+      *it = next;
+      operation = "site.domains.update";
+      detail = old + " -> " + next;
+    }
+  }
+
+  auto ws = detectWebServer();
+  const auto oldConf = s.customConf;
+  prepareDomainChange(s, previous, ws);
+  // Domain edits must not rewrite proxy rules, auth settings or the site name.
+  auto persist = [&] {
+    db().transaction([&] {
+      db().insert("UPDATE sites SET domains=?,custom_conf=? WHERE id=?",
+                  {s.domains.dump(), s.customConf, std::to_string(s.id)});
+      syncSiteDomains(s);
+    });
+  };
+  persist();
+  if (s.enabled) {
+    try {
+      applySite(s, ws);
+    } catch (...) {
+      s.domains = previous;
+      s.customConf = oldConf;
+      persist();
+      throw;
+    }
+    recordSiteHistory(ws, s, "domains", req.user);
+  } else {
+    recordSiteVersion(s, s.customConf, "domains", req.user);
+  }
+  invalidateSiteCountsCache();
+  auditLog(operation, s.name, "ok", detail, &req);
+  return Response::ok(siteJson(s));
+}
+
+Response sitesUpdate(Request &req) {
+  std::lock_guard lock(siteEditMutex);
+  auto s = loadSite(req.param("id"));
+  Site before = s;
   auto body = req.json();
   auto ws = detectWebServer();
   fillFromBody(s, body);
+  if (body.contains("domains")) prepareDomainChange(s, before.domains, ws);
   if (body.contains("name")) {
     std::string newName = util::sanitizeName(util::trim(body.at("name").str()));
     if (newName != s.name) {
@@ -709,13 +841,19 @@ Response sitesUpdate(Request &req) {
     }
   }
   updateSite(s);
-  applySite(s, ws);
+  try {
+    applySite(s, ws);
+  } catch (...) {
+    updateSite(before);
+    throw;
+  }
   invalidateSiteCountsCache();
   recordSiteHistory(ws, s, "update", req.user);
   return Response::ok(siteJson(s));
 }
 
 Response sitesAction(Request &req) {
+  std::lock_guard lock(siteEditMutex);
   auto s = loadSite(req.param("id"));
   auto body = req.json();
   auto ws = detectWebServer();
@@ -764,6 +902,7 @@ Response sitesConfigGet(Request &req) {
 }
 
 Response sitesConfigSet(Request &req) {
+  std::lock_guard lock(siteEditMutex);
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   auto body = req.json();
@@ -1403,6 +1542,15 @@ void registerSiteRoutes() {
   r.add("POST", "/api/sites/selftest", sitesSelftest);
   r.add("GET", "/api/sites/:id", sitesDetail);
   r.add("POST", "/api/sites/:id", sitesUpdate);
+  r.add("POST", "/api/sites/:id/domains", [](Request &req) {
+    return changeSiteDomains(req, DomainAction::Add);
+  });
+  r.add("POST", "/api/sites/:id/domains/update", [](Request &req) {
+    return changeSiteDomains(req, DomainAction::Update);
+  });
+  r.add("POST", "/api/sites/:id/domains/delete", [](Request &req) {
+    return changeSiteDomains(req, DomainAction::Delete);
+  });
   r.add("POST", "/api/sites/:id/action", sitesAction);
   r.add("GET", "/api/sites/:id/config", sitesConfigGet);
   r.add("POST", "/api/sites/:id/config", sitesConfigSet);

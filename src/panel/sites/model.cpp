@@ -19,12 +19,15 @@ std::string normalizeDomain(const std::string &in) {
     // At most 5 digits, so stoi cannot overflow or stop early.
     int p = std::stoi(port);
     if (!util::validPort(p)) fail("域名端口无效：" + in);
-    port = std::to_string(p);
+    port = p == 80 ? "" : std::to_string(p);
   }
   if (host.empty() || host.size() > 253) fail("域名格式无效：" + in);
   for (char c : host)
     if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '*' || c == '_')) fail("域名格式无效：" + in);
-  if (host.find("..") != std::string::npos) fail("域名格式无效：" + in);
+  if (host.front() == '.' || host.find("..") != std::string::npos) fail("域名格式无效：" + in);
+  if (host.back() == '.') host.pop_back();
+  for (const auto &label : util::split(host, '.'))
+    check(!label.empty() && label.size() <= 63 && label.front() != '-' && label.back() != '-', "域名格式无效：" + in);
   auto star = host.find('*');
   if (star != std::string::npos &&
       !(star == 0 && host.size() > 2 && host[1] == '.' && host.find('*', star + 1) == std::string::npos))

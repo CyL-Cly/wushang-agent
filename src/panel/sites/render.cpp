@@ -1,6 +1,9 @@
 #include "sites/render.hpp"
 #include "sites/settings.hpp"
 #include "sites/waf.hpp"
+#include <algorithm>
+#include <cctype>
+#include <set>
 #include <unistd.h>
 
 namespace panel::sites {
@@ -498,11 +501,12 @@ std::string renderConf(const Site &s, const WebServer &ws) { return renderConf(s
 
 std::string renderConf(const Site &s, const WebServer &ws, const WebCaps &caps) {
   std::vector<std::string> names, extraPorts;
+  std::set<std::string> seenNames, seenPorts;
   for (auto &d : s.domains.arr()) {
     std::string host, port;
     splitDomain(d.str(), host, port);
-    names.push_back(host);
-    if (!port.empty() && port != "80" && port != "443") extraPorts.push_back(port);
+    if (!host.empty() && seenNames.insert(host).second) names.push_back(host);
+    if (!port.empty() && port != "80" && port != "443" && seenPorts.insert(port).second) extraPorts.push_back(port);
   }
   check(!names.empty(), "站点缺少域名");
   std::string out = "# managed by wushang-panel site=" + s.name + ", regenerate will overwrite this file\n";
@@ -611,19 +615,192 @@ void applySite(const Site &s, const WebServer &ws, bool reload) {
   } else {
     ::unlink(htpasswd.c_str());
   }
-  std::string previous;
-  bool hadPrevious = util::readFile(file, previous, 4 << 20);
+  auto previous = util::backupFile(file);
   std::string content = s.customConfig ? s.customConf : renderConf(s, ws);
   check(util::writeFileAtomic(file, content, 0644), "无法写入站点配置");
   if (reload) {
-    std::string out;
-    if (!testWebOk(ws, out)) {
-      if (hadPrevious) util::writeFileAtomic(file, previous, 0644);
-      else ::unlink(file.c_str());
-      fail("配置测试失败：\n" + out);
+    try {
+      reloadWeb(ws); // Tests the configuration before reloading or starting.
+    } catch (...) {
+      util::restoreFile(file, previous, 0644);
+      throw;
     }
-    reloadWeb(ws);
   }
+}
+
+namespace {
+
+struct Directive {
+  size_t start, end;
+  std::vector<std::string> args;
+};
+struct ServerBlock {
+  std::vector<Directive> names, listeners;
+};
+
+// Keep source offsets so unrelated virtual hosts, location rules, comments and
+// quoted text survive edits. Only accept directives directly inside server {}.
+std::vector<ServerBlock> serverBlocks(const std::string &conf) {
+  std::vector<ServerBlock> blocks;
+  int depth = 0;
+  bool server = false;
+  size_t start = 0;
+  std::vector<std::string> words;
+  const std::string invalid = "无法解析自定义配置，请先检查「配置文件」";
+  for (size_t i = 0; i < conf.size();) {
+    char c = conf[i];
+    if (isspace((unsigned char)c)) {
+      ++i;
+    } else if (c == '#') {
+      i = conf.find('\n', i);
+    } else if (c == '{' || c == '}' || c == ';') {
+      if (c == '{') {
+        if (depth++ == 0) {
+          server = words.size() == 1 && words.front() == "server";
+          if (server) blocks.emplace_back();
+        }
+      } else if (c == '}') {
+        check(--depth >= 0, invalid);
+        if (!depth) server = false;
+      } else if (server && depth == 1 && words.size() > 1) {
+        if (words.front() == "server_name") blocks.back().names.push_back({start, i + 1, words});
+        if (words.front() == "listen") blocks.back().listeners.push_back({start, i + 1, words});
+      }
+      words.clear();
+      ++i;
+    } else {
+      if (words.empty()) start = i;
+      size_t begin = i;
+      char quote = 0;
+      while (i < conf.size()) {
+        char ch = conf[i];
+        if (ch == '\\' && i + 1 < conf.size()) {
+          i += 2;
+          continue;
+        }
+        if (quote) {
+          if (ch == quote) quote = 0;
+        } else if (ch == '"' || ch == '\'') {
+          quote = ch;
+        } else if (ch == '$' && i + 1 < conf.size() && conf[i + 1] == '{') {
+          i = conf.find('}', i + 2);
+          check(i != std::string::npos, invalid);
+        } else if (isspace((unsigned char)ch) || ch == ';' || ch == '{' || ch == '}') {
+          break;
+        }
+        ++i;
+      }
+      check(!quote, invalid);
+      words.push_back(conf.substr(begin, i - begin));
+    }
+  }
+  check(depth == 0, invalid);
+  return blocks;
+}
+
+std::string unquote(const std::string &word) {
+  if (word.size() >= 2 && (word.front() == '"' || word.front() == '\'') && word.front() == word.back())
+    return word.substr(1, word.size() - 2);
+  return word;
+}
+
+struct Bindings {
+  std::vector<std::string> hosts;
+  std::set<std::string> names, ports;
+
+  explicit Bindings(const Json &domains) {
+    for (const auto &d : domains.arr()) {
+      std::string host, port;
+      splitDomain(normalizeDomain(d.str()), host, port);
+      if (names.insert(host).second) hosts.push_back(host);
+      if (!port.empty() && port != "443") ports.insert(port);
+    }
+  }
+};
+
+} // namespace
+
+std::string syncCustomConfDomains(const std::string &conf, const Json &oldDomains, const Json &newDomains) {
+  Bindings before(oldDomains), after(newDomains);
+  check(!after.hosts.empty(), "站点缺少域名");
+  if (before.hosts == after.hosts && before.ports == after.ports) return conf;
+
+  struct Edit {
+    size_t start, end;
+    std::string text;
+  };
+  std::vector<Edit> edits;
+  std::set<std::string> existingPorts;
+  size_t insertAt = std::string::npos;
+  bool hasHttp = false;
+  for (const auto &block : serverBlocks(conf)) {
+    bool matched = false;
+    for (const auto &name : block.names) {
+      std::set<std::string> found;
+      bool hasNewHost = false;
+      std::vector<std::string> aliases;
+      for (size_t i = 1; i < name.args.size(); ++i) {
+        auto host = util::lower(unquote(name.args[i]));
+        if (host.ends_with('.')) host.pop_back();
+        if (before.names.count(host)) found.insert(host);
+        else if (after.names.count(host)) hasNewHost = true;
+        else aliases.push_back(name.args[i]);
+      }
+      if (found.empty()) {
+        check(!hasNewHost,
+              "新域名已在其他 server 块中使用，请核对「配置文件」");
+        continue;
+      }
+      check(found == before.names, "配置中的 server_name 与站点绑定不一致，请先核对「配置文件」");
+      matched = true;
+      if (before.hosts != after.hosts) {
+        auto names = after.hosts;
+        names.insert(names.end(), aliases.begin(), aliases.end());
+        edits.push_back({name.start, name.end, "server_name " + util::join(names, " ") + ";"});
+      }
+    }
+    if (!matched) continue;
+    bool http = block.listeners.empty();
+    for (const auto &listener : block.listeners) {
+      std::string addr = unquote(listener.args[1]);
+      auto port = addr.substr(addr.rfind(':') + 1);
+      if (port == "80") http = true;
+      existingPorts.insert(port);
+      if (before.ports.count(port) && !after.ports.count(port)) {
+        check(listener.args.size() == 2 && (addr == port || addr == "[::]:" + port || addr == "0.0.0.0:" + port),
+              "端口 " + port + " 使用特殊监听配置，请在「配置文件」中核对");
+        edits.push_back({listener.start, listener.end, ""});
+      }
+    }
+    // Prefer the HTTP block when a site has separate HTTP and TLS vhosts.
+    if (insertAt == std::string::npos || (http && !hasHttp)) {
+      insertAt = block.names.front().start;
+      hasHttp = http;
+    }
+  }
+  check(insertAt != std::string::npos, "自定义配置中没有匹配的 server_name，请核对「配置文件」");
+  const auto lineStart = conf.rfind('\n', insertAt) + 1;
+  auto indent = conf.substr(lineStart, insertAt - lineStart);
+  if (indent.find_first_not_of(" \t") != std::string::npos) indent = "    ";
+  std::string added;
+  for (const auto &port : after.ports) {
+    if (before.ports.count(port)) continue;
+    check(!existingPorts.count(port), "自定义配置已监听端口 " + port + "，请直接添加域名");
+    added += "listen " + port + ";\n" + indent;
+  }
+  if (!added.empty()) edits.push_back({insertAt, insertAt, added});
+
+  std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) {
+    return a.start == b.start ? a.end < b.end : a.start < b.start;
+  });
+  std::string out;
+  size_t pos = 0;
+  for (auto &edit : edits) {
+    out.append(conf, pos, edit.start - pos);
+    out += edit.text;
+    pos = edit.end;
+  }
+  return out.append(conf, pos);
 }
 
 } // namespace panel::sites

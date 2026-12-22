@@ -18,5 +18,8 @@ bool basicAuthEnabled(const Site &s);
 // `reload` the configuration is tested first and restored on failure before
 // the web server is reloaded.
 void applySite(const Site &s, const WebServer &ws, bool reload = true);
+// Syncs active `server_name` directives and custom listen ports in a custom
+// nginx configuration when site domains change.
+std::string syncCustomConfDomains(const std::string &conf, const Json &oldDomains, const Json &newDomains);
 
 } // namespace panel::sites

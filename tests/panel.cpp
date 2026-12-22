@@ -2131,6 +2131,7 @@ TEST(PanelSites, BaotaTakeoverRollsBackAndMovesOnlyConfirmedSite) {
 TEST(PanelSites, DomainNormalizationAndParsing) {
   using namespace panel::sites;
   EXPECT_EQ(normalizeDomain(" Example.COM "), "example.com");
+  EXPECT_EQ(normalizeDomain("Example.com:80"), "example.com");
   EXPECT_EQ(normalizeDomain("example.com:8080"), "example.com:8080");
   EXPECT_EQ(normalizeDomain("*.Example.com"), "*.example.com");
   EXPECT_THROW(normalizeDomain("http://a.com"), ApiError);
@@ -2150,6 +2151,62 @@ TEST(PanelSites, DomainNormalizationAndParsing) {
   splitDomain("b.com:8080", host, port);
   EXPECT_EQ(host, "b.com");
   EXPECT_EQ(port, "8080");
+}
+
+TEST(PanelSites, DomainRoutesPersistChangesAndRejectConflictsWhileDisabled) {
+  using namespace panel::sites;
+  ensureDb();
+  registerSiteRoutes();
+  Site site;
+  site.name = "binding-unit";
+  site.type = "proxy";
+  site.proxyTarget = "http://127.0.0.1:8080";
+  site.enabled = 0;
+  site.customConfig = 1;
+  site.customConf = "server { listen 80; server_name unit.test; location / { proxy_pass http://127.0.0.1:8080; } }";
+  site.domains = Json::array({"unit.test"});
+  site.settings = defaultSettings();
+  auto id = std::to_string(insertSite(site));
+  Site other;
+  other.name = "other-unit";
+  other.enabled = 0;
+  other.domains = Json::array({"taken.test:80"});
+  insertSite(other);
+  auto dispatch = [&](const std::string &suffix, const std::string &body) {
+    Request req;
+    req.method = "POST";
+    req.path = "/api/sites/" + id + "/domains" + suffix;
+    req.body = body;
+    req.user = "test-admin";
+    Response resp;
+    bool matched = false;
+    EXPECT_TRUE(router().dispatch(req, resp, matched));
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(resp.status, 200);
+  };
+  EXPECT_THROW(dispatch("", R"({"domains":["valid.test","taken.test"]})"), ApiError);
+  EXPECT_THROW(dispatch("", R"({"domains":["UNIT.test:80"]})"), ApiError);
+  EXPECT_THROW(dispatch("", R"({"domain":"valid.test","port":-1})"), ApiError);
+  EXPECT_THROW(dispatch("/delete", R"({"domain":"unit.test"})"), ApiError);
+  EXPECT_EQ(loadSite(id).domains.size(), 1u);
+  dispatch("", R"({"domains":["A.test","*.B.test:8081"]})");
+  EXPECT_EQ(loadSite(id).domains.dump(), R"(["unit.test","a.test","*.b.test:8081"])");
+  EXPECT_THROW(dispatch("/update", R"({"old_domain":"unit.test","new_domain":"a.test"})"), ApiError);
+  EXPECT_THROW(dispatch("/delete", R"({"domain":"missing.test"})"), ApiError);
+  dispatch("/update", R"({"old_domain":"unit.test","new_domain":"new.test"})");
+  dispatch("/delete", R"({"domain":"new.test"})");
+  auto saved = loadSite(id);
+  EXPECT_EQ(saved.domains.dump(), R"(["a.test","*.b.test:8081"])");
+  EXPECT_EQ(saved.enabled, 0);
+  EXPECT_EQ(saved.name, site.name);
+  EXPECT_NE(saved.customConf.find("server_name a.test *.b.test;"), std::string::npos);
+  EXPECT_NE(saved.customConf.find("listen 8081;"), std::string::npos);
+  EXPECT_NE(saved.customConf.find("proxy_pass http://127.0.0.1:8080;"), std::string::npos);
+  EXPECT_EQ(db().query("SELECT domains FROM sites WHERE id=?", {id}).front().get("domains"), saved.domains.dump());
+  EXPECT_EQ(db().query("SELECT host FROM site_domains WHERE site_id=? AND is_primary=1", {id}).front().get("host"),
+            "a.test");
+  deleteSite(site.id);
+  deleteSite(other.id);
 }
 
 TEST(PanelSites, SettingsDefaultsValidationAndMerge) {
@@ -2459,6 +2516,113 @@ TEST(PanelSites, RenderKeepsLegacyOutputAndSupportsNewRules) {
   evil.target = "/x;include /etc/passwd";
   bad.proxyRules = {evil};
   EXPECT_THROW(renderConf(bad, nginx), ApiError);
+}
+
+TEST(PanelSites, RenderDeduplicatesHostsAndPorts) {
+  using namespace panel::sites;
+  auto nginx = makeWebServer("nginx");
+  Site s;
+  s.name = "dedup-unit";
+  s.type = "static";
+  s.root = "/www/wwwroot/dedup-unit";
+  s.domains = Json::parse(R"(["a.example.com","a.example.com:8080","b.example.com:8080"])");
+  s.settings = defaultSettings();
+  s.enabled = 1;
+  auto conf = renderConf(s, nginx);
+  EXPECT_NE(conf.find("server_name a.example.com b.example.com;"), std::string::npos);
+  size_t first = conf.find("listen 8080;");
+  ASSERT_NE(first, std::string::npos);
+  EXPECT_EQ(conf.find("listen 8080;", first + 1), std::string::npos);
+}
+
+TEST(PanelSites, CustomDomainsPreserveOtherVhostsAndQuotedText) {
+  using namespace panel::sites;
+  std::string other = "server { listen 8080; server_name other.test; }\n";
+  std::string rules = R"(location / { return 200 "server_name foo; # $host"; })";
+  std::string conf = other + "server { listen 80; listen 8080; server_name 'A.test' alias.test; " + rules + " }";
+  auto changed = syncCustomConfDomains(conf, Json::array({"a.test:8080"}), Json::array({"new.test:9090"}));
+  EXPECT_TRUE(changed.starts_with(other));
+  EXPECT_NE(changed.find("server { listen 80;"), std::string::npos);
+  EXPECT_NE(changed.find("listen 9090;"), std::string::npos);
+  EXPECT_NE(changed.find("server_name new.test alias.test;"), std::string::npos);
+  EXPECT_NE(changed.find(rules), std::string::npos);
+  EXPECT_EQ(changed.find("listen 8080;", other.size()), std::string::npos);
+  EXPECT_THROW(syncCustomConfDomains(conf, Json::array({"missing.test"}), Json::array({"new.test"})), ApiError);
+  EXPECT_THROW(syncCustomConfDomains(conf, Json::array({"a.test", "missing.test"}), Json::array({"new.test"})), ApiError);
+}
+
+TEST(PanelSites, SyncCustomConfDomainsHandlesBaotaAndMultiBlockConfigs) {
+  using namespace panel::sites;
+  const std::string baotaConf =
+      "server {\n"
+      "    listen 80;\n"
+      "    listen 443 ssl http2;\n"
+      "    # server_name old.test;\n"
+      "    server_name_in_redirect off;\n"
+      "    server_name example.test u.example.test;\n"
+      "    root /www/wwwroot/example.test;\n"
+      "}\n";
+  auto addedHost = syncCustomConfDomains(
+      baotaConf,
+      Json::parse(R"(["example.test","u.example.test"])"),
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test"])"));
+  EXPECT_NE(addedHost.find("# server_name old.test;"), std::string::npos);
+  EXPECT_NE(addedHost.find("server_name_in_redirect off;"), std::string::npos);
+  EXPECT_NE(addedHost.find("server_name example.test u.example.test ucn.example.test;"), std::string::npos);
+
+  auto addedPort = syncCustomConfDomains(
+      addedHost,
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test"])"),
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test","api.example.test:8080"])"));
+  EXPECT_NE(addedPort.find("    listen 8080;\n    server_name example.test u.example.test ucn.example.test api.example.test;"),
+            std::string::npos);
+
+  auto modifiedPort = syncCustomConfDomains(
+      addedPort,
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test","api.example.test:8080"])"),
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test","api2.example.test:9090"])"));
+  EXPECT_EQ(modifiedPort.find("listen 8080;"), std::string::npos);
+  EXPECT_NE(modifiedPort.find("listen 9090;"), std::string::npos);
+  EXPECT_NE(modifiedPort.find("listen 80;"), std::string::npos);
+  EXPECT_NE(modifiedPort.find("listen 443 ssl http2;"), std::string::npos);
+  EXPECT_NE(modifiedPort.find("api2.example.test;"), std::string::npos);
+
+  auto deletedPort = syncCustomConfDomains(
+      modifiedPort,
+      Json::parse(R"(["example.test","u.example.test","ucn.example.test","api2.example.test:9090"])"),
+      Json::parse(R"(["example.test"])"));
+  EXPECT_EQ(deletedPort.find("listen 9090;"), std::string::npos);
+  EXPECT_NE(deletedPort.find("listen 80;"), std::string::npos);
+  EXPECT_NE(deletedPort.find("listen 443 ssl http2;"), std::string::npos);
+  EXPECT_NE(deletedPort.find("server_name example.test;"), std::string::npos);
+
+  const std::string multiBlock =
+      "server {\n"
+      "    listen 80;\n"
+      "    server_name\n"
+      "        a.test\n"
+      "        b.test;\n"
+      "    return 301 https://$host$request_uri;\n"
+      "}\n"
+      "server {\n"
+      "    listen 443 ssl;\n"
+      "    server_name a.test b.test;\n"
+      "    proxy_ssl_server_name on;\n"
+      "}\n";
+  auto syncedMulti = syncCustomConfDomains(
+      multiBlock,
+      Json::parse(R"(["a.test","b.test"])"),
+      Json::parse(R"(["a.test","c.test"])"));
+  EXPECT_NE(syncedMulti.find("proxy_ssl_server_name on;"), std::string::npos);
+  size_t m1 = syncedMulti.find("server_name a.test c.test;");
+  ASSERT_NE(m1, std::string::npos);
+  EXPECT_NE(syncedMulti.find("server_name a.test c.test;", m1 + 1), std::string::npos);
+
+  EXPECT_THROW(syncCustomConfDomains(
+      "server { listen 80; # server_name none.test;\n }",
+      Json::parse(R"(["none.test"])"),
+      Json::parse(R"(["new.test"])")),
+      ApiError);
 }
 
 // ------------------------- P7b step 2: site settings rendering -------------------------

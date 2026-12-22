@@ -269,12 +269,19 @@ export const certApi = {
 
 // ------------------------- sites & web server -------------------------
 
+export interface SiteDomainDetail {
+  host: string
+  port: number
+  primary: boolean
+}
+
 export interface Site extends Row {
   id: number
   source?: 'baota'
   name: string
   type: string
   domains: string[]
+  domain_details?: SiteDomainDetail[]
   root: string
   proxy_target: string
   proxy_opts: Row
@@ -325,6 +332,12 @@ export const siteApi = {
   selftest: (body: Row) => post<SiteSelftestResult>('/api/sites/selftest', body),
   detail: (id: number | string) => get<Site>(`/api/sites/${id}`),
   update: (id: number | string, body: Row) => post<Site>(`/api/sites/${id}`, body),
+  addDomains: (id: number | string, domains: string[] | string) =>
+    post<Site>(`/api/sites/${id}/domains`, { domains }),
+  updateDomain: (id: number | string, old_domain: string, new_domain: string) =>
+    post<Site>(`/api/sites/${id}/domains/update`, { old_domain, new_domain }),
+  deleteDomain: (id: number | string, domain: string) =>
+    post<Site>(`/api/sites/${id}/domains/delete`, { domain }),
   action: (id: number | string, action: string) => post<Row>(`/api/sites/${id}/action`, { action }),
   config: (id: number | string) => get<{ path: string; content: string; custom: boolean }>(`/api/sites/${id}/config`),
   saveConfig: (id: number | string, body: Row) => post<Row>(`/api/sites/${id}/config`, body),
