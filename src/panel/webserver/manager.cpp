@@ -21,7 +21,10 @@ const std::vector<ModuleInfo> &moduleCatalog() {
   static const std::vector<ModuleInfo> catalog = {
       {"http_ssl", "SSL/TLS", "--with-http_ssl_module", "HTTPS 站点与证书部署必需"},
       {"http_v2", "HTTP/2", "--with-http_v2_module", "HTTP/2 支持"},
+      {"http_v3", "HTTP/3", "--with-http_v3_module", "QUIC 与 HTTP/3，需 1.25.0 及以上版本"},
       {"stream", "Stream", "--with-stream --with-stream_ssl_module", "TCP/UDP 转发与四层代理"},
+      {"stream_ssl_preread", "TLS 预读", "--with-stream_ssl_preread_module", "在四层代理中读取 SNI 和 ALPN，自动启用 Stream"},
+      {"image_filter", "图片处理", "--with-http_image_filter_module", "通过 GD 缩放和裁剪图片"},
       {"realip", "真实 IP", "--with-http_realip_module", "从反向代理头还原客户端 IP"},
       {"gzip_static", "Gzip 静态", "--with-http_gzip_static_module", "直接发送预压缩文件"},
       {"stub_status", "状态页", "--with-http_stub_status_module", "连接数与请求统计"},
@@ -82,9 +85,11 @@ std::vector<std::string> defaultModules() {
   return {"http_ssl", "http_v2", "realip", "gzip_static", "stub_status", "sub"};
 }
 
-std::vector<std::string> fixedModules() {
+std::vector<std::string> fixedModules(const std::string &id) {
   auto m = defaultModules();
   m.push_back("stream");
+  if (id == "openresty")
+    m.insert(m.end(), {"stream_ssl_preread", "auth_request", "http_v3", "gunzip", "addition", "mp4", "dav", "image_filter"});
   return m;
 }
 
@@ -94,14 +99,14 @@ std::vector<std::string> fixedAddons(const std::string &id) {
   return {};
 }
 
-std::vector<std::string> sanitizeModules(const std::vector<std::string> &in) {
+std::vector<std::string> sanitizeModules(const std::vector<std::string> &in, const std::string &id) {
   std::vector<std::string> out;
   for (const auto &m : in) {
     if (!knownModule(m)) continue;
     if (std::find(out.begin(), out.end(), m) != out.end()) continue;
     out.push_back(m);
   }
-  if (out.empty()) out = fixedModules();
+  if (out.empty()) out = fixedModules(id);
   return out;
 }
 
@@ -699,21 +704,11 @@ std::string buildCustomModuleCmd(const std::vector<std::string> &customModules, 
 std::string buildFlags(const std::vector<std::string> &modules) {
   auto on = [&](const std::string &m) { return std::find(modules.begin(), modules.end(), m) != modules.end(); };
   std::string flags = "--with-threads --with-file-aio";
-  if (on("http_ssl")) flags += " --with-http_ssl_module";
-  if (on("http_v2")) flags += " --with-http_v2_module";
-  if (on("stream")) flags += " --with-stream --with-stream_ssl_module";
-  if (on("realip")) flags += " --with-http_realip_module";
-  if (on("gzip_static")) flags += " --with-http_gzip_static_module";
-  if (on("stub_status")) flags += " --with-http_stub_status_module";
-  if (on("sub")) flags += " --with-http_sub_module";
-  if (on("secure_link")) flags += " --with-http_secure_link_module";
-  if (on("mp4")) flags += " --with-http_mp4_module --with-http_flv_module";
-  if (on("dav")) flags += " --with-http_dav_module";
-  if (on("addition")) flags += " --with-http_addition_module";
-  if (on("gunzip")) flags += " --with-http_gunzip_module";
-  if (on("auth_request")) flags += " --with-http_auth_request_module";
-  if (on("random_index")) flags += " --with-http_random_index_module";
-  if (on("slice")) flags += " --with-http_slice_module";
+  for (const auto &m : moduleCatalog()) {
+    std::string id = m.id;
+    if (on(id) || (id == "stream" && on("stream_ssl_preread")) || (id == "http_ssl" && on("http_v3")))
+      flags += std::string(" ") + m.flag;
+  }
   flags += " --with-compat";
   return flags;
 }
@@ -739,12 +734,18 @@ std::string buildStagingScript(const std::string &id, const std::string &version
     if (addonAvailable(id, a)) usableAddons.push_back(a);
   std::string addCmd = buildAddonCmd(usableAddons, addLine);
   addCmd += buildCustomModuleCmd(customModules, addLine);
-  std::string flags = buildFlags(modules);
+  auto selected = modules;
+  if (compareVersions(version, "1.25.0") < 0)
+    selected.erase(std::remove(selected.begin(), selected.end(), "http_v3"), selected.end());
+  std::string flags = buildFlags(selected);
   std::string script;
   script += "set -e\nexport DEBIAN_FRONTEND=noninteractive\n";
   // PCRE2 is what current releases build against; the legacy PCRE package is
   // only available on older distributions and is therefore best effort.
-  script += "need=\"\"\nfor p in build-essential libssl-dev zlib1g-dev libpcre2-dev perl curl wget unzip; do dpkg -s $p >/dev/null 2>&1 || need=\"$need $p\"; done\n";
+  if (selected.size() != modules.size()) script += "echo '[面板] 版本低于 1.25.0，跳过 HTTP/3'\n";
+  script += "need=\"\"\nfor p in build-essential libssl-dev zlib1g-dev libpcre2-dev perl curl wget unzip";
+  if (flags.find("--with-http_image_filter_module") != std::string::npos) script += " libgd-dev";
+  script += "; do dpkg -s $p >/dev/null 2>&1 || need=\"$need $p\"; done\n";
   script += "[ -z \"$need\" ] || (exec 9>/var/lock/wushang-apt.lock; flock 9; apt-get -o DPkg::Lock::Timeout=300 update -qq && apt-get -o DPkg::Lock::Timeout=300 install -y -qq $need)\n";
   script += "(exec 9>/var/lock/wushang-apt.lock; flock 9; apt-get -o DPkg::Lock::Timeout=300 install -y -qq libpcre3-dev >/dev/null 2>&1 || true)\n";
   script += "mkdir -p /www/server/src\ncd /www/server/src\n";
@@ -762,6 +763,41 @@ std::string buildStagingScript(const std::string &id, const std::string &version
   script += "make -j$(nproc)\nmake install DESTDIR=" + stagingPrefix + "\n";
   script += "test -x " + stagedRoot + (isOr ? "/nginx/sbin/nginx" : "/sbin/nginx") + "\n";
   script += stagedRoot + (isOr ? "/nginx/sbin/nginx" : "/sbin/nginx") + " -v\n";
+  if (isOr) {
+    // Only a fresh install copies staged conf/. Upgrades retain operator policy.
+    const std::string nginx = stagedRoot + "/nginx";
+    const std::string http = nginx + "/conf/wushang/http";
+    const bool rejectSni = compareVersions(version, "1.19.4") >= 0 &&
+                           flags.find("--with-http_ssl_module") != std::string::npos;
+    script += "mkdir -p " + http + "\n";
+    if (rejectSni) {
+      script += "cat > " + http + "/0.sni_reject.conf <<'SNI'\n"
+                "server {\n"
+                "    listen 443 ssl default_server;\n"
+                "    server_name _;\n"
+                "    ssl_protocols TLSv1.2 TLSv1.3;\n"
+                "    ssl_reject_handshake on;\n"
+                "    return 444;\n"
+                "}\nSNI\n";
+    }
+    // Check actual directives before replacing the running binary. Resolve
+    // LuaJIT and resty.core from this build even on the first installation.
+    script += "cat > " + nginx + "/waf-test.conf <<'WAF'\n"
+              "events {}\nhttp {\n"
+              "    lua_package_path '" + stagedRoot + "/lualib/?.lua;" + stagedRoot + "/lualib/?/init.lua;;';\n"
+              "    lua_package_cpath '" + stagedRoot + "/lualib/?.so;;';\n"
+              "    lua_shared_dict wushang_waf 10m;\n"
+              "    include " + http + "/*.conf;\n"
+              "    server {\n"
+              "        listen 127.0.0.1:8080;\n"
+              "        access_by_lua_block { return }\n"
+              "        log_by_lua_block { return }\n";
+    if (flags.find("--with-http_auth_request_module") != std::string::npos)
+      script += "        auth_request /auth_check;\n";
+    script += "    }\n}\nWAF\n"
+              "LD_LIBRARY_PATH=" + stagedRoot + "/luajit/lib " + nginx + "/sbin/nginx -t -p " + nginx +
+              "/ -c waf-test.conf\n";
+  }
   return script;
 }
 

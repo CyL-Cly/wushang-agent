@@ -152,7 +152,8 @@ bool activate(const std::string &id, const std::string &version, const std::stri
     if (!util::exists(confFileOf(id))) {
       for (const auto &rel : {confRel, logsRel, htmlRel}) {
         std::error_code ec;
-        if (fs::exists(sourceRoot + "/" + rel, ec)) copyTree(sourceRoot + "/" + rel, prefixOf(id) + "/" + rel, err);
+        if (fs::exists(sourceRoot + "/" + rel, ec) && !copyTree(sourceRoot + "/" + rel, prefixOf(id) + "/" + rel, err))
+          return false;
       }
     } else if (!util::exists(confDirOf(id) + "/mime.types") &&
                util::exists(sourceRoot + "/" + confRel + "/mime.types")) {
@@ -318,12 +319,16 @@ Response webModules(Request &req) {
   Json defs = Json::array();
   for (const auto &m : fixedModules()) defs.push(m);
   j["defaults"] = defs;
-  Json addonDefaults = Json::object();
+  Json moduleDefaults = Json::object(), addonDefaults = Json::object();
   for (const char *sid : {"openresty", "nginx"}) {
+    Json modules = Json::array();
+    for (const auto &m : fixedModules(sid)) modules.push(m);
+    moduleDefaults[sid] = modules;
     Json list = Json::array();
     for (const auto &a : fixedAddons(sid)) list.push(a);
     addonDefaults[sid] = list;
   }
+  j["module_defaults"] = moduleDefaults;
   j["addon_defaults"] = addonDefaults;
   return Response::ok(j);
 }
@@ -599,7 +604,7 @@ std::shared_ptr<Task> startWebServerInstall(const std::string &id, const std::st
     version = versions.front();
   }
   check(validVersion(version), "版本号无效");
-  auto modules = sanitizeModules(modulesIn);
+  auto modules = sanitizeModules(modulesIn, id);
   auto addons = sanitizeAddons(id, addonsIn);
   std::vector<std::string> customModules;
   std::string customErr;

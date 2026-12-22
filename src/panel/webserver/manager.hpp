@@ -40,11 +40,11 @@ bool addonAvailable(const std::string &serverId, const std::string &addonId);
 
 std::vector<std::string> defaultModules();
 // Fixed configuration used when the caller does not pick modules explicitly.
-std::vector<std::string> fixedModules();
+std::vector<std::string> fixedModules(const std::string &id = "nginx");
 std::vector<std::string> fixedAddons(const std::string &id);
 // Keeps known ids only, removes duplicates, falls back to the defaults when
 // nothing valid is left.
-std::vector<std::string> sanitizeModules(const std::vector<std::string> &in);
+std::vector<std::string> sanitizeModules(const std::vector<std::string> &in, const std::string &id = "nginx");
 std::vector<std::string> sanitizeAddons(const std::string &id, const std::vector<std::string> &in);
 
 // Custom modules ("添加模块"): either a source directory that already exists on

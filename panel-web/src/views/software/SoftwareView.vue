@@ -485,7 +485,7 @@ async function loadWebInstaller(id: string) {
   if (installer.id !== id) return
   if (catRes.status === 'fulfilled') {
     installer.wsCatalog = catRes.value
-    installer.modules = [...catRes.value.defaults]
+    installer.modules = [...(catRes.value.module_defaults?.[id] ?? catRes.value.defaults)]
     installer.addons = [...(catRes.value.addon_defaults?.[id] || [])]
   } else {
     message.error('读取模块目录失败：' + errorMessage(catRes.reason))
@@ -1002,7 +1002,7 @@ onMounted(refreshAll)
           <n-form-item :label="`常用扩展模块（${installer.title}）`">
             <div style="width: 100%">
               <div v-if="isOpenRestyInstaller" class="ws-muted" style="font-size: 12px; margin-bottom: 4px">
-                OpenResty 已内置 echo / headers-more / set-misc，以下为可额外编译的常用第三方模块。
+                OpenResty 内置 Lua、echo、headers-more 和 set-misc。默认新装时，443 端口会拒绝未携带 SNI 或域名未匹配的 TLS 握手。
               </div>
               <n-checkbox-group v-model:value="installer.addons">
                 <div class="mod-grid">

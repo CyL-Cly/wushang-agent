@@ -33,6 +33,7 @@ struct WebCaps {
   bool brotli = false;       // ngx_brotli (third party module)
   bool http2Directive = true; // "http2 on;" (nginx >= 1.25.1)
   bool http3 = false;        // --with-http_v3_module + "http3 on;" (nginx >= 1.25)
+  bool sniRejectDefault = false; // managed TLS fallback already owns 443 default_server
   bool authBasic = true;     // ngx_http_auth_basic_module
   bool access = true;        // ngx_http_access_module (allow / deny)
   bool referer = true;       // ngx_http_referer_module (valid_referers)

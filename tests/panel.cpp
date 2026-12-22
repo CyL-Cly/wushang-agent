@@ -1911,6 +1911,33 @@ TEST(PanelWebServer, LayoutAndParsing) {
   EXPECT_FALSE(parseHistoryName("nope.conf", ts, note));
 }
 
+TEST(PanelWebServer, OpenRestyWafDefaults) {
+  using namespace panel::webserver;
+  const auto modules = sanitizeModules({}, "openresty");
+  EXPECT_EQ(modules, fixedModules("openresty"));
+  auto script = buildStagingScript("openresty", "1.31.1.1", modules, {}, "/tmp/stage");
+  for (auto flag : {"--with-http_ssl_module", "--with-http_v2_module", "--with-http_v3_module",
+                    "--with-stream_ssl_preread_module", "--with-http_realip_module", "--with-http_auth_request_module",
+                    "--with-http_image_filter_module", "libgd-dev", "lua_shared_dict wushang_waf",
+                    "access_by_lua_block", "log_by_lua_block", "auth_request /auth_check;",
+                    "listen 443 ssl default_server;", "ssl_reject_handshake on;", "-c waf-test.conf"})
+    EXPECT_NE(script.find(flag), std::string::npos) << flag;
+  EXPECT_NE(script.find("/tmp/stage/www/server/openresty/nginx/conf/wushang/http/0.sni_reject.conf"),
+            std::string::npos);
+  EXPECT_EQ(script.find("cat > /www/server/openresty/"), std::string::npos);
+  auto legacy = buildStagingScript("openresty", "1.17.8.2", modules, {}, "/tmp/stage");
+  EXPECT_EQ(legacy.find("ssl_reject_handshake"), std::string::npos);
+  EXPECT_EQ(legacy.find("--with-http_v3_module"), std::string::npos);
+  auto minimal = buildStagingScript("openresty", "1.31.1.1", {"realip"}, {}, "/tmp/stage");
+  EXPECT_EQ(minimal.find("ssl_reject_handshake"), std::string::npos);
+  EXPECT_EQ(minimal.find("libgd-dev"), std::string::npos);
+  EXPECT_EQ(minimal.find("auth_request /auth_check;"), std::string::npos);
+  auto plain = buildStagingScript("nginx", "1.31.1", sanitizeModules({}, "nginx"), {}, "/tmp/stage");
+  EXPECT_EQ(plain.find("ssl_reject_handshake"), std::string::npos);
+  EXPECT_EQ(plain.find("--with-http_v3_module"), std::string::npos);
+  EXPECT_EQ(plain.find("lua_shared_dict"), std::string::npos);
+}
+
 TEST(PanelWebServer, InstallScriptTargetsStaging) {
   using namespace panel::webserver;
   auto script = buildStagingScript("nginx", "1.26.3", fixedModules(), fixedAddons("nginx"),
@@ -2746,6 +2773,17 @@ TEST(PanelSites, BasicAuthStoresOnlyHashes) {
   EXPECT_TRUE(basicAuthEnabled(s));
   s.settings = defaultSettings();
   EXPECT_FALSE(basicAuthEnabled(s));
+}
+
+TEST(PanelSites, SniRejectOwnsOnlyTheDefaultTlsListener) {
+  using namespace panel::sites;
+  WebCaps caps;
+  caps.sniRejectDefault = true;
+  auto ws = makeWebServer("openresty");
+  auto conf = renderConf(fullSite(), ws, caps);
+  EXPECT_NE(conf.find("listen 80 default_server;"), std::string::npos);
+  EXPECT_NE(conf.find("listen 443 ssl;"), std::string::npos);
+  EXPECT_EQ(conf.find("listen 443 ssl default_server;"), std::string::npos);
 }
 
 TEST(PanelSites, RenderCoversEverySetting) {

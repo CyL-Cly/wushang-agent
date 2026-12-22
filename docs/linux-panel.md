@@ -90,4 +90,8 @@
 
 编译 Web 服务器时可选择 stream、http_v2、Brotli、VTS、缓存清理、静态资源合并和 RTMP 等模块。OpenResty 已内置 echo、headers-more 和 set-misc，只有 Nginx 提供这些选项。「添加模块」接受服务器上的源码目录绝对路径或可信的 `.tar.gz`、`.tgz`、`.zip` 地址，构建时会追加 `--add-module`。
 
+新装 OpenResty 默认编译 SSL、HTTP/2、HTTP/3、真实 IP、Stream TLS 预读、鉴权子请求、图片处理等模块。低于 1.25.0 的版本跳过 HTTP/3。安装脚本在切换版本前先用暂存目录中的二进制执行 `nginx -t`，检查 Lua 共享字典、访问和日志阶段的 Lua 指令以及所选的鉴权、TLS 配置。
+
+首次安装启用 SSL 且内核版本不低于 1.19.4 时，面板在 `nginx/conf/wushang/http/0.sni_reject.conf` 写入 [`ssl_reject_handshake`](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#ssl_reject_handshake) 规则。IPv4 TCP 443 上没有 SNI 或未匹配站点域名的连接会在握手阶段被拒绝。默认站点仍可接收 HTTP 请求，HTTPS 健康检查需发送匹配站点的 SNI。自定义站点配置不要再声明 `listen 443 ssl default_server;`。升级保留原配置，站点的 Lua WAF 仍需在全局和站点设置中开启。
+
 面板不提供 PHP、MySQL、FTP 或 WordPress 一键部署，邮件功能仅用于 SMTP 通知。

@@ -74,7 +74,7 @@ const serverAddons = computed(() => (catalog.value?.addons || []).filter((a) => 
 
 function applyCatalogDefaults() {
   if (!catalog.value) return
-  install.modules = [...catalog.value.defaults]
+  install.modules = [...(catalog.value.module_defaults?.[currentId.value] ?? catalog.value.defaults)]
   install.addons = [...(catalog.value.addon_defaults?.[currentId.value] || [])]
 }
 
@@ -458,7 +458,7 @@ onMounted(async () => {
         <div>
           <div class="ws-muted field-label">常用扩展模块（{{ isOpenResty ? 'OpenResty' : 'Nginx' }}）</div>
           <div v-if="isOpenResty" class="ws-muted" style="font-size: 12px; margin-bottom: 4px">
-            OpenResty 已内置 echo / headers-more / set-misc，以下为可额外编译的常用第三方模块。
+            OpenResty 内置 Lua、echo、headers-more 和 set-misc。默认新装时，443 端口会拒绝未携带 SNI 或域名未匹配的 TLS 握手。
           </div>
           <n-checkbox-group v-model:value="install.addons">
             <div class="mod-grid">

@@ -372,6 +372,7 @@ export interface WebServerAddon extends Row {
 export interface WebServerModuleCatalog {
   modules: WebServerModule[]
   addons: WebServerAddon[]
+  module_defaults?: Record<string, string[]>
   addon_defaults: Record<string, string[]>
   defaults: string[]
 }

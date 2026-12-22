@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <unistd.h>
 
@@ -17,6 +18,19 @@ namespace {
 std::string firstLine(const std::string &s) {
   auto eol = s.find('\n');
   return eol == std::string::npos ? s : s.substr(0, eol);
+}
+
+bool includesSniFallback(const std::string &main, const std::string &http) {
+  std::istringstream input(main);
+  std::string line;
+  while (std::getline(input, line)) {
+    std::istringstream tokens(line.substr(0, line.find('#')));
+    std::string directive, path;
+    if (tokens >> directive >> path && directive == "include" &&
+        (path == http + "/*.conf;" || path == http + "/0.sni_reject.conf;"))
+      return true;
+  }
+  return false;
 }
 
 } // namespace
@@ -83,7 +97,11 @@ WebCaps detectWebCaps(const WebServer &ws) {
   WebCaps c;
   if (!ws.installed) return c;
   auto r = util::execArgs({ws.bin, "-V"}, 10);
-  return capsFromOutput(r.out);
+  c = capsFromOutput(r.out);
+  const auto http = ws.confDir + "/wushang/http";
+  c.sniRejectDefault = ws.isOpenResty && util::exists(http + "/0.sni_reject.conf") &&
+                       includesSniFallback(util::readSmall(ws.confPath, 4 << 20), http);
+  return c;
 }
 
 std::string htpasswdDir(const WebServer &ws) {
@@ -206,14 +224,20 @@ void ensureWebConfigs(const WebServer &ws) {
     auto backup = ws.confPath + ".before-wushang";
     if (!util::exists(backup)) util::writeFileAtomic(backup, content, 0644);
     std::string snippet = "\n    # wushang-panel begin\n";
-    if (ws.isOpenResty) snippet += "    lua_shared_dict wushang_waf 10m;\n";
+    if (ws.isOpenResty) {
+      snippet += "    lua_shared_dict wushang_waf 10m;\n";
+      const auto http = ws.confDir + "/wushang/http";
+      if (ws.prefix == webserver::prefixOf("openresty") && util::exists(http + "/0.sni_reject.conf") &&
+          !includesSniFallback(content, http))
+        snippet += "    include " + http + "/*.conf;\n";
+    }
     snippet += "    include " + ws.sitesDir + "/*.conf;\n    # wushang-panel end\n";
     auto pos = content.rfind('}');
     if (pos == std::string::npos) return;
     content.insert(pos, snippet);
     changed = true;
   }
-  if (changed) util::writeFileAtomic(ws.confPath, content, 0644);
+  if (changed) check(util::writeFileAtomic(ws.confPath, content, 0644), "无法写入 Web 服务器主配置");
 }
 
 std::string testWeb(const WebServer &ws) {

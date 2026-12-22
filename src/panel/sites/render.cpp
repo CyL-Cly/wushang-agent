@@ -524,7 +524,7 @@ std::string renderConf(const Site &s, const WebServer &ws, const WebCaps &caps) 
     out += body + "}\n";
     if (s.ssl && util::exists(certPath(s.name)) && util::exists(keyPath(s.name))) {
       out += "server {\n";
-      out += listenLine("443", true, false, isDefault, false);
+      out += listenLine("443", true, false, isDefault && !caps.sniRejectDefault, false);
       for (auto &p : extraPorts) out += listenLine(p, true, false, isDefault, false);
       out += body;
       out += "    ssl_certificate " + certPath(s.name) + ";\n";
@@ -567,7 +567,7 @@ std::string renderConf(const Site &s, const WebServer &ws, const WebCaps &caps) 
       out += "}\n\n";
     }
     out += "server {\n";
-    out += listenLine("443", true, false, isDefault, legacyHttp2);
+    out += listenLine("443", true, false, isDefault && !caps.sniRejectDefault, legacyHttp2);
     if (http2 && caps.http2Directive) out += "    http2 on;\n";
     for (auto &p : extraPorts) out += listenLine(p, true, false, isDefault, legacyHttp2);
     if (http3On) {

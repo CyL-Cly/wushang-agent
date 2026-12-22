@@ -7,6 +7,7 @@ const catalog = {
   modules: [
     { id: 'http_ssl', name: 'SSL/TLS', flag: '--with-http_ssl_module', desc: 'HTTPS 站点与证书部署必需' },
     { id: 'stream', name: 'Stream', flag: '--with-stream --with-stream_ssl_module', desc: 'TCP/UDP 转发与四层代理' },
+    { id: 'auth_request', name: '鉴权子请求', flag: '--with-http_auth_request_module', desc: '后端鉴权' },
   ],
   addons: [
     { id: 'brotli', name: 'Brotli 压缩', desc: 'ngx_brotli：Google Brotli 压缩', servers: ['nginx', 'openresty'] },
@@ -14,6 +15,7 @@ const catalog = {
     { id: 'echo', name: 'Echo 模块', desc: 'echo 指令（OpenResty 已内置）', servers: ['nginx'] },
   ],
   addon_defaults: { openresty: [], nginx: ['echo'] },
+  module_defaults: { openresty: ['http_ssl', 'stream', 'auth_request'], nginx: ['http_ssl', 'stream'] },
   defaults: ['http_ssl', 'stream'],
 }
 
@@ -80,7 +82,7 @@ test('Web 服务器与软件商店的编译安装可选择常用模块并添加�
   expect(wsInstalls[0]).toMatchObject({
     id: 'openresty',
     version: '1.27.1.2',
-    modules: ['http_ssl', 'stream'],
+    modules: catalog.module_defaults.openresty,
     addons: ['brotli'],
     custom_modules: ['/opt/nginx-mod-cache-purge', 'https://example.com/mods/foo-1.0.tar.gz'],
   })
@@ -98,6 +100,7 @@ test('Web 服务器与软件商店的编译安装可选择常用模块并添加�
   await expect.poll(() => wsInstalls.length).toBe(2)
   expect(wsInstalls[1]).toMatchObject({
     id: 'nginx',
+    modules: catalog.module_defaults.nginx,
     addons: ['echo', 'vts'],
     custom_modules: ['/opt/nginx-mod-cache-purge', 'https://example.com/mods/foo-1.0.tar.gz'],
   })
@@ -120,7 +123,7 @@ test('Web 服务器与软件商店的编译安装可选择常用模块并添加�
   expect(swInstalls[0]).toMatchObject({
     id: 'openresty',
     version: '1.27.1.2',
-    modules: ['http_ssl', 'stream'],
+    modules: catalog.module_defaults.openresty,
     addons: ['brotli'],
     custom_modules: ['/opt/my-module'],
   })
