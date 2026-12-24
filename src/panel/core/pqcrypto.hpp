@@ -17,6 +17,12 @@ const char *modeName(Mode m);
 bool parseMode(const std::string &s, Mode &out);
 // True when the mode still permits algorithms a quantum computer can break.
 bool allowsClassical(Mode m);
+constexpr bool isDowngrade(Mode previous, Mode requested) {
+  return (previous != requested && requested == Mode::Legacy) ||
+         (previous == Mode::PqOnly && requested == Mode::Hybrid);
+}
+void setPanelListenerMode(const char *mode);
+const char *panelListenerMode();
 
 Mode webMode();   // default Hybrid
 Mode sshMode();   // default PqOnly

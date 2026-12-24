@@ -488,6 +488,8 @@ std::string listenLine(const std::string &port, bool ssl, bool quic, bool isDefa
 std::string tlsGroupsDirective(const WebCaps &caps) {
   auto mode = pq::webMode();
   if (mode == pq::Mode::Legacy) return "    ssl_ecdh_curve X25519:prime256v1:secp384r1;\n";
+  if (mode == pq::Mode::PqOnly && !caps.pqGroups)
+    throw std::runtime_error("Web server cannot enforce PQ-only TLS");
   if (!caps.pqGroups) return {};
   return std::string("    ssl_ecdh_curve ") +
          (mode == pq::Mode::Hybrid ? "X25519MLKEM768:X25519:prime256v1:secp384r1" : "X25519MLKEM768") + ";\n";
@@ -497,7 +499,7 @@ std::string tlsGroupsDirective(const WebCaps &caps) {
 // not offer TLS 1.2. It stays offered whenever the build cannot do the hybrid
 // group at all, so an unsupported build never silently drops every client.
 std::string tlsProtocolsDirective(const WebCaps &caps) {
-  if (pq::webMode() == pq::Mode::PqOnly && caps.pqGroups) return "    ssl_protocols TLSv1.3;\n";
+  if (pq::webMode() == pq::Mode::PqOnly) return "    ssl_protocols TLSv1.3;\n";
   return "    ssl_protocols TLSv1.2 TLSv1.3;\n";
 }
 

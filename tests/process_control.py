@@ -30,7 +30,7 @@ async def exercise(binary, work):
                 return getattr(frame, kind)
 
     async with serve(accept, "127.0.0.1", 0, ssl=make_tls(work),
-                     subprotocols=["wushang-v2"], max_size=2 << 20) as server:
+                     subprotocols=["wushang-v3"], max_size=2 << 20) as server:
         port = server.sockets[0].getsockname()[1]
         (work / "device.token").write_text(secrets.token_hex(32), encoding="ascii")
         (work / "config.toml").write_text(
@@ -52,12 +52,12 @@ async def exercise(binary, work):
                 ws = await sessions.get()
                 hello = await receive(ws, "hello")
                 assert hello.management == enabled and "update-check-v1" in hello.capabilities
-                session = str(uuid.uuid4())
-                await send(ws, welcome=dict(version=2, session=session))
+                session = uuid.uuid4().hex
+                await send(ws, welcome=dict(version=3, session=session))
                 if os.name == "nt":
                     assert "install-qwenwork-v1" in hello.capabilities
                 # Never request an authorized install in this test.
-                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
+                await send(ws, action=dict(id=uuid.uuid4().hex, session=session,
                                            key="invalid" if enabled else "", action=INSTALL_QWENWORK))
                 assert (await receive(ws, "result")).status == "denied"
                 if step < 2:
@@ -93,7 +93,7 @@ async def exercise(binary, work):
                 if step == 1:
                     continue  # Verify that disabling removes a previously granted action.
                 assert child.returncode is None
-                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
+                await send(ws, action=dict(id=uuid.uuid4().hex, session=session,
                                            key=target.key, action=TERMINATE))
                 result = await receive(ws, "result")
                 assert result.status == ("ok" if enabled else "denied"), result.status

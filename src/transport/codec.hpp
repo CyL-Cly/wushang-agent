@@ -17,5 +17,5 @@ std::string encodeFrame(const ws2::Frame &f, bool compress);
 
 // Parses a wire payload. Fails on a nested wrapper, on output beyond limit and
 // on a raw_size that disagrees with the inflated length.
-bool decodeFrame(const std::string &payload, ws2::Frame &out, size_t limit);
+bool decodeFrame(const std::string &payload, ws2::Frame &out, size_t limit, bool compress = true);
 } // namespace agent

@@ -92,6 +92,9 @@ TEST(Codec, LargeFrameRoundTrips) {
 TEST(Codec, CompressionIsOptIn) {
   auto f = openWrtReport();
   EXPECT_EQ(encodeFrame(f, false), f.SerializeAsString());
+  Frame out;
+  EXPECT_FALSE(decodeFrame(encodeFrame(f, true), out, inflateLimit, false));
+  EXPECT_TRUE(decodeFrame(encodeFrame(f, false), out, inflateLimit, false));
 }
 TEST(Codec, RejectsInflateBomb) {
   auto f = zeroFrame(1 << 20);

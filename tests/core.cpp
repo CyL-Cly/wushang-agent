@@ -94,8 +94,8 @@ TEST(Monitor, SummarySkipsDetailRowsAndKeepsState) {
 #endif
 TEST(Protocol, Golden) {
   Frame f;
-  f.mutable_hello()->set_version(2);
-  EXPECT_EQ(f.SerializeAsString(), string("\x0a\x02\x08\x02", 4));
+  f.mutable_hello()->set_version(3);
+  EXPECT_EQ(f.SerializeAsString(), string("\x0a\x02\x08\x03", 4));
 }
 TEST(Probe, NoFile) {
   Probe q;

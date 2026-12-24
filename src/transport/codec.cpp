@@ -59,11 +59,12 @@ std::string encodeFrame(const ws2::Frame &f, bool compress) {
   return wrapper.SerializeAsString();
 }
 
-bool decodeFrame(const std::string &payload, ws2::Frame &out, size_t limit) {
+bool decodeFrame(const std::string &payload, ws2::Frame &out, size_t limit, bool compress) {
   if (!out.ParseFromString(payload))
     return false;
   if (!out.has_compressed())
     return true;
+  if (!compress) return false;
   const auto expected = size_t(out.compressed().raw_size());
   if (expected == 0 || expected > limit || out.compressed().data().size() > limit)
     return false;

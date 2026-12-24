@@ -121,7 +121,7 @@ async def exercise(binary, work):
                 sockets.append(ws)
                 if welcome is not None:
                     await asyncio.wait_for(welcome.wait(), 8)
-                await ws.send(b"\x12\x05\x08\x02\x12\x01X")
+                await ws.send(b"\x12\x24\x08\x03\x12\x20" + b"a"*32)
                 async for packet in ws:
                     if packet.startswith(b"\x22"):
                         states.put_nowait(ws)
@@ -130,7 +130,7 @@ async def exercise(binary, work):
                 pass
 
         await stack.enter_async_context(serve(handler, "127.0.0.1", port, ssl=tls,
-                                             subprotocols=["wushang-v2"]))
+                                             subprotocols=["wushang-v3"]))
 
         async def state():
             return await asyncio.wait_for(states.get(), 15)

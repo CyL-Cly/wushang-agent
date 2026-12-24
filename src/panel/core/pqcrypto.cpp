@@ -3,6 +3,7 @@
 #include "../util.hpp"
 #include "crypto.hpp"
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <openssl/crypto.h>
@@ -79,6 +80,13 @@ bool parseMode(const std::string &s, Mode &out) {
 
 bool allowsClassical(Mode m) { return m != Mode::PqOnly; }
 
+namespace {
+// Only static string literals (modeName or inactive/plaintext).
+std::atomic<const char *> listenerMode{"inactive"};
+}
+void setPanelListenerMode(const char *mode) { listenerMode.store(mode); }
+const char *panelListenerMode() { return listenerMode.load(); }
+
 Mode webMode() { return readMode(kWebKey, Mode::Hybrid); }
 Mode sshMode() { return readMode(kSshKey, Mode::PqOnly); }
 Mode storeMode() {
@@ -119,15 +127,17 @@ std::string tlsGroups(Mode m) {
 
 std::string sshKexValue(Mode m, std::string *why) {
   auto supported = sshKexSupported();
+  if (supported.empty()) {
+    if (why) *why = "Cannot determine supported OpenSSH key exchange algorithms";
+    return {};
+  }
   auto has = [&](const std::string &alg) {
     return std::find(supported.begin(), supported.end(), alg) != supported.end();
   };
   auto pick = [&](const char *const *list, size_t count) {
     std::string out;
     for (size_t i = 0; i < count; ++i) {
-      // An empty probe result means `ssh -Q kex` is unavailable; keep the full
-      // list so sshd -t can still validate it instead of silently writing "".
-      if (!supported.empty() && !has(list[i])) continue;
+      if (!has(list[i])) continue;
       if (!out.empty()) out += ",";
       out += list[i];
     }
@@ -140,7 +150,11 @@ std::string sshKexValue(Mode m, std::string *why) {
     return {};
   }
   if (m == Mode::PqOnly) return pq;
-  if (pq.empty()) return classical;
+  if (m == Mode::Legacy) return classical;
+  if (classical.empty()) {
+    if (why) *why = "No supported classical key exchange algorithm for hybrid policy";
+    return {};
+  }
   return pq + "," + classical;
 }
 

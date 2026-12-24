@@ -49,12 +49,14 @@ const cryptoState = ref<Row | null>(null)
 const cryptoForm = reactive({ web: 'hybrid', ssh: 'pq', store: 'pq', password: '' })
 const cryptoSaving = ref(false)
 
-// Falling back to classical-only algorithms is a downgrade and needs the panel password.
+// Any relaxation from PQ-only, or switch to legacy, needs password verification.
 const needsPassword = computed(() => {
   const cur = cryptoState.value || {}
   return (
     (cryptoForm.web === 'legacy' && cur.web !== 'legacy') ||
+    (cur.web === 'pq' && cryptoForm.web === 'hybrid') ||
     (cryptoForm.ssh === 'legacy' && cur.ssh !== 'legacy') ||
+    (cur.ssh === 'pq' && cryptoForm.ssh === 'hybrid') ||
     (cryptoForm.store === 'legacy' && cur.store !== 'legacy')
   )
 })
@@ -74,15 +76,15 @@ async function loadCrypto() {
 
 async function saveCrypto() {
   if (needsPassword.value && !cryptoForm.password) {
-    message.warning('降级到仅经典算法需要验证面板密码')
+    message.warning('降级加密策略需要验证面板密码')
     return
   }
   cryptoSaving.value = true
   try {
     const r = await securityApi.saveCrypto({
-      web: cryptoForm.web,
-      ssh: cryptoForm.ssh,
-      store: cryptoForm.store,
+      ...(cryptoForm.web !== cryptoState.value?.web ? { web: cryptoForm.web } : {}),
+      ...(cryptoForm.ssh !== cryptoState.value?.ssh ? { ssh: cryptoForm.ssh } : {}),
+      ...(cryptoForm.store !== cryptoState.value?.store ? { store: cryptoForm.store } : {}),
       ...(needsPassword.value ? { password: cryptoForm.password } : {}),
     })
     cryptoState.value = r
@@ -91,10 +93,17 @@ async function saveCrypto() {
     const notes: string[] = []
     if (applied.web_sites_rendered != null) notes.push(`已重写 ${applied.web_sites_rendered} 个站点配置`)
     if (applied.web_site_failures?.length) notes.push(`${applied.web_site_failures.length} 个站点重写失败`)
+    if (applied.panel_listener_pending) notes.push('面板 TLS 等待重新绑定')
     if (applied.panel_listener_warning) notes.push(applied.panel_listener_warning)
     if (applied.web_sites_warning) notes.push(applied.web_sites_warning)
     if (applied.ssh_kex) notes.push(`SSH KexAlgorithms=${applied.ssh_kex}`)
-    message.success(notes.length ? '加密策略已更新：' + notes.join('；') : '加密策略已更新')
+    const pending = applied.panel_listener_pending || applied.web_site_failures?.length ||
+      r.panel_listener_policy_applied === false || r.ssh_policy_applied === false
+    if (pending) {
+      message.warning('策略已保存，但有项目尚未验证生效：' + notes.join('；'))
+    } else {
+      message.success(notes.length ? '加密策略已更新：' + notes.join('；') : '加密策略已更新')
+    }
   } catch (e) {
     message.error('保存失败：' + errorMessage(e))
   } finally {
@@ -475,6 +484,12 @@ onMounted(async () => {
           >
             {{ cryptoState.capabilities.ssh_pq_kex_reason || '当前 OpenSSH 不支持后量子密钥交换' }}
           </n-alert>
+          <n-alert v-if="cryptoState?.panel_listener_policy_applied === false" type="warning" style="margin: 10px 0">
+            面板 TLS 尚未生效：请求 {{ cryptoState.web }}，实际 {{ cryptoState.panel_listener_effective }}。
+          </n-alert>
+          <n-alert v-if="cryptoState?.ssh_policy_applied === false" type="warning" style="margin: 10px 0">
+            SSH 策略尚未验证生效：{{ cryptoState.ssh_effective_kex || 'unknown' }}
+          </n-alert>
           <n-form label-placement="left" label-width="150" style="margin-top: 10px">
             <n-form-item label="Web（站点与面板）">
               <n-select
@@ -493,6 +508,7 @@ onMounted(async () => {
                 style="width: 340px"
                 :options="[
                   { label: '仅后量子混合算法（默认）', value: 'pq' },
+                  { label: '混合：后量子优先 + 经典兼容（需密码验证）', value: 'hybrid' },
                   { label: '仅经典算法（非安全，需密码验证）', value: 'legacy' },
                 ]"
               />
@@ -512,7 +528,7 @@ onMounted(async () => {
                 v-model:value="cryptoForm.password"
                 type="password"
                 show-password-on="click"
-                placeholder="降级到仅经典算法需要验证当前管理员密码"
+                placeholder="降级加密策略需要验证当前管理员密码"
                 style="width: 340px"
               />
             </n-form-item>
@@ -522,7 +538,7 @@ onMounted(async () => {
             <n-button quaternary @click="loadCrypto">重新读取</n-button>
           </n-space>
           <div v-if="cryptoState?.ssh_kex" class="ws-muted" style="margin-top: 12px">
-            当前 SSH KexAlgorithms：{{ cryptoState.ssh_kex }}
+            请求的 SSH KexAlgorithms：{{ cryptoState.ssh_kex }}
           </div>
         </n-tab-pane>
 

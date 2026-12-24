@@ -1,4 +1,5 @@
 #include "agent.hpp"
+#include "agent_security.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -47,6 +48,8 @@ static string pairingHint(long status) {
   case 404:
   case 405:
     return "请检查面板地址及 /api/v2/agent/pair 的反向代理配置";
+  case 426:
+    return "Agent security update required; install a current signed release before pairing";
   case 429:
     return "请求过于频繁，请稍后重试";
   default:
@@ -68,6 +71,12 @@ string pair(const string &code) {
   auto *h = curl_slist_append(nullptr, ("X-Pairing-Code: " + code).c_str());
   if (!h)
     throw std::runtime_error("配对失败，无法创建请求头");
+  auto *headers = curl_slist_append(h, ("X-Wushang-Agent-Release: " + security::releaseHeaderValue()).c_str());
+  if (!headers) {
+    curl_slist_free_all(h);
+    throw std::runtime_error("Failed to allocate Agent security header");
+  }
+  h = headers;
   curl_easy_setopt(c.get(), CURLOPT_HTTPHEADER, h);
   curl_easy_setopt(c.get(), CURLOPT_URL, url.c_str());
   curl_easy_setopt(c.get(), CURLOPT_POSTFIELDS, "");

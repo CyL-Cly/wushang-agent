@@ -3,6 +3,7 @@
 #include "auth.hpp"
 #include "bootstrap.hpp"
 #include "core/pqcrypto.hpp"
+#include "core/ssh_policy_transaction.hpp"
 #include "sites/model.hpp"
 #include "sites/render.hpp"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <unistd.h>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 
@@ -314,31 +316,94 @@ void setSshOption(std::string &content, const std::string &key, const std::strin
   content = std::move(out);
 }
 
-// Backs up, writes, validates and reloads sshd_config. A configuration sshd
-// rejects is rolled back before the call returns, so a bad option can never
-// lock the operator out. Returns the result of the reload command.
-util::ExecResult writeSshdConfig(const std::string &content, const std::string &previous) {
-  const std::string path = "/etc/ssh/sshd_config";
-  util::writeFileAtomic(path + ".wushang.bak", previous, 0600);
-  std::string err;
-  bool wrote = util::writeFileAtomic(path, content, 0644, &err);
-  check(wrote, "写入 SSH 配置失败：" + err);
-  auto test = run({"sshd", "-t"}, {}, 10);
-  if (test.code != 0) {
-    util::writeFileAtomic(path, previous, 0644);
-    fail("sshd 配置校验失败，已恢复：" + util::trim(test.out));
+// Serialize configuration changes and verify sshd's effective configuration.
+std::mutex sshPolicyMu;
+// The previous marker could be written even when reload failed. Do not
+// trust it after upgrading; revalidate/reload once and record the new marker.
+constexpr const char *kVerifiedSshPolicy = "pq_ssh_applied_v2";
+
+std::string effectiveSshKex() {
+  auto result = run({"sshd", "-T", "-f", "/etc/ssh/sshd_config"}, {{"LC_ALL", "C"}}, 10);
+  if (result.code != 0) return {};
+  for (const auto &line : util::splitLines(result.out)) {
+    const std::string prefix = "kexalgorithms ";
+    if (line.rfind(prefix, 0) == 0) return util::trim(line.substr(prefix.size()));
   }
-  auto r = run({"systemctl", "reload", "ssh"}, {}, 15);
-  if (r.code != 0) r = run({"systemctl", "reload", "sshd"}, {}, 15);
+  return {};
+}
+
+util::ExecResult reloadSshd() {
+  // Use an actually running service; a successful reload command on its own
+  // is not evidence that the daemon is still active.
+  for (const auto *unit : {"ssh.service", "sshd.service"}) {
+    if (run({"systemctl", "is-active", "--quiet", unit}, {}, 5).code != 0) continue;
+    auto result = run({"systemctl", "reload", unit}, {}, 15);
+    if (result.code == 0 && run({"systemctl", "is-active", "--quiet", unit}, {}, 5).code != 0) {
+      result.code = -1;
+      result.out += " SSH service is not active after reload";
+    }
+    return result;
+  }
+  return util::ExecResult{-1, "No active SSH service", false};
+}
+
+util::ExecResult writeSshdConfig(const std::string &content, const std::string &previous,
+                                const std::string &expectedKex = {}) {
+  const std::string path = "/etc/ssh/sshd_config";
+  struct stat st{};
+  check(::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode), "SSH configuration is not a regular file");
+  const int mode = st.st_mode & 0777;
+  std::string err, current;
+  check(util::readFileFull(path, current, 1 << 20, &err) && current == previous,
+        "SSH configuration changed or cannot be fully read");
+  check(util::writeFileAtomic(path + ".wushang.bak", previous, 0600, &err),
+        "Cannot persist SSH configuration backup: " + err);
+  const auto previousKex = effectiveSshKex();
+  std::string rollbackError;
+  util::ExecResult test{}, result{};
+  auto applied = pq::applySshPolicyTransaction(
+      [&] { return util::writeFileAtomic(path, content, mode, &err); },
+      [&] { test = run({"sshd", "-t", "-f", path}, {}, 10); return test.code == 0; },
+      [&] { return expectedKex.empty() || effectiveSshKex() == expectedKex; },
+      [&] { result = reloadSshd(); return result.code == 0; },
+      [&](bool reload) {
+        bool restored = util::writeFileAtomic(path, previous, mode, &rollbackError);
+        std::string restoredContent;
+        restored = restored && util::readFileFull(path, restoredContent, 1 << 20, &rollbackError) &&
+                   restoredContent == previous;
+        if (restored) restored = run({"sshd", "-t", "-f", path}, {}, 10).code == 0;
+        if (restored && !previousKex.empty()) restored = effectiveSshKex() == previousKex;
+        if (restored && reload) restored = reloadSshd().code == 0;
+        return restored;
+      });
+  if (applied.stage != pq::SshApplyStage::Applied) {
+    std::string reason;
+    switch (applied.stage) {
+      case pq::SshApplyStage::Write: reason = "Cannot write SSH configuration: " + err; break;
+      case pq::SshApplyStage::Validate: reason = "sshd validation failed: " + util::trim(test.out); break;
+      case pq::SshApplyStage::EffectiveBeforeReload: reason = "sshd effective KexAlgorithms does not match requested policy"; break;
+      case pq::SshApplyStage::Reload: reason = "sshd reload failed: " + util::trim(result.out); break;
+      case pq::SshApplyStage::EffectiveAfterReload: reason = "sshd effective KexAlgorithms changed after reload"; break;
+      default: break;
+    }
+    invalidateSecurityOverviewCache();
+    if (!applied.restored) {
+      setSetting(kVerifiedSshPolicy, "");
+      fail(reason + "; SSH rollback failed: " + rollbackError + "; backup: " + path + ".wushang.bak", 500);
+    }
+    fail(reason + "; previous SSH configuration restored", 500);
+  }
+
   invalidateSecurityOverviewCache();
-  return r;
+  return result;
 }
 
 Response sshSet(Request &req) {
+  std::lock_guard lock(sshPolicyMu);
   auto body = req.json();
   std::string path = "/etc/ssh/sshd_config";
   std::string content;
-  check(util::readFile(path, content, 1 << 20), "无法读取 SSH 配置");
+  check(util::readFileFull(path, content, 1 << 20), "无法读取 SSH 配置");
   std::string previous = content;
   if (body.contains("port")) {
     std::string p = body.at("port").isNumber() ? std::to_string(body.at("port").asInt()) : util::trim(body.at("port").str());
@@ -600,18 +665,19 @@ Response fail2banAction(Request &req) {
 // goes through the same validate-and-rollback path as an explicit change, and a
 // failure never blocks the panel from starting.
 void applySshPolicyAtStartup() {
+  std::lock_guard lock(sshPolicyMu);
   try {
     std::string why;
     auto value = pq::sshKexValue(pq::sshMode(), &why);
     if (value.empty()) return; // no post-quantum algorithm available: leave sshd alone
-    if (getSetting("pq_ssh_applied") == value) return;
+    if (getSetting(kVerifiedSshPolicy) == value && effectiveSshKex() == value) return;
     const std::string path = "/etc/ssh/sshd_config";
     std::string content;
-    if (!util::readFile(path, content, 1 << 20)) return;
+    if (!util::readFileFull(path, content, 1 << 20)) return;
     auto previous = content;
     setSshOption(content, "KexAlgorithms", value);
-    writeSshdConfig(content, previous);
-    setSetting("pq_ssh_applied", value);
+    writeSshdConfig(content, previous, value);
+    setSetting(kVerifiedSshPolicy, value);
     auditLogSystem("security.crypto", "ssh", "ok", "KexAlgorithms=" + value);
   } catch (const std::exception &e) {
     auditLogSystem("security.crypto", "ssh", "failed", e.what());
@@ -642,16 +708,28 @@ Json cryptoState() {
   defaults["ssh"] = "pq";
   defaults["store"] = "pq";
   j["defaults"] = defaults;
-  j["ssh_kex"] = pq::sshKexValue(pq::sshMode());
+  const auto requestedKex = pq::sshKexValue(pq::sshMode());
+  j["ssh_kex"] = requestedKex;
+  const auto effective = effectiveSshKex();
+  j["ssh_effective_kex"] = effective;
+  j["ssh_policy_applied"] = !effective.empty() && effective == requestedKex &&
+                            getSetting(kVerifiedSshPolicy) == effective &&
+                            (run({"systemctl", "is-active", "--quiet", "ssh.service"}, {}, 5).code == 0 ||
+                             run({"systemctl", "is-active", "--quiet", "sshd.service"}, {}, 5).code == 0);
+  const std::string listener = pq::panelListenerMode();
+  j["panel_listener_effective"] = listener;
+  j["panel_listener_policy_applied"] = listener == pq::modeName(pq::webMode());
   return j;
 }
 
 Response cryptoGet(Request &req) {
+  std::lock_guard lock(sshPolicyMu);
   (void)req;
   return Response::ok(cryptoState());
 }
 
 Response cryptoSet(Request &req) {
+  std::lock_guard lock(sshPolicyMu);
   check(auth::isAdmin(req), "仅管理员可修改加密策略", 403);
   auto body = req.json();
   auto web = pq::webMode();
@@ -665,18 +743,26 @@ Response cryptoSet(Request &req) {
     check(pq::parseMode(body.at("store").str(), m), "应用商店加密模式无效");
     store = m == pq::Mode::Legacy ? pq::Mode::Legacy : pq::Mode::PqOnly;
   }
-  // Falling back to classical-only algorithms is a deliberate downgrade: it
-  // needs the panel password, not just an authenticated session.
-  bool downgrade = (wantWeb && web == pq::Mode::Legacy) || (wantSsh && ssh == pq::Mode::Legacy) ||
-                   (wantStore && store == pq::Mode::Legacy);
+  // PQ-only -> hybrid also enables classical-only connections.
+  bool downgrade = (wantWeb && pq::isDowngrade(pq::webMode(), web)) ||
+                   (wantSsh && pq::isDowngrade(pq::sshMode(), ssh)) ||
+                   (wantStore && pq::isDowngrade(pq::storeMode(), store));
   if (downgrade) {
     std::string err;
     std::string password = body.contains("password") ? body.at("password").str() : std::string();
-    check(!password.empty(), "降级到仅经典算法需要验证面板密码", 403);
+    check(!password.empty(), "降级加密策略需要验证面板密码", 403);
     check(pq::verifyPanelPassword(req.user, password, req.remote_ip, err), err, 403);
   }
 
+  // Reject unsupported strict policy before persisting or rebinding.
+  if (wantWeb && web == pq::Mode::PqOnly) {
+    check(pq::opensslHybridGroup(), "Linked OpenSSL cannot enforce PQ-only TLS");
+    auto ws = sites::detectWebServer();
+    check(!ws.installed || sites::detectWebCaps(ws).pqGroups,
+          "Installed web server cannot enforce PQ-only TLS");
+  }
   Json applied = Json::object();
+  bool webPartial = false;
 
   if (wantWeb && web != pq::webMode()) {
     pq::setWebMode(web);
@@ -697,26 +783,26 @@ Response cryptoSet(Request &req) {
     }
     applied["web_sites_rendered"] = rendered;
     applied["web_site_failures"] = failures;
-    if (web == pq::Mode::PqOnly && !pq::opensslHybridGroup())
-      applied["panel_listener_warning"] = "面板所链接的 OpenSSL 不支持 X25519MLKEM768，面板监听无法启用后量子密钥交换";
-    if (web == pq::Mode::PqOnly && !(ws.installed && sites::detectWebCaps(ws).pqGroups))
-      applied["web_sites_warning"] = "Web 服务器所链接的 OpenSSL 低于 3.5，站点配置未启用后量子密钥交换";
+    webPartial = !failures.arr().empty();
+    applied["panel_listener_pending"] = std::string(pq::panelListenerMode()) != pq::modeName(web);
   }
 
-  if (wantSsh && ssh != pq::sshMode()) {
+  if (wantSsh) {
     std::string why;
     auto value = pq::sshKexValue(ssh, &why);
     check(!value.empty(), why.empty() ? "当前 OpenSSH 不支持后量子密钥交换" : why);
-    const std::string path = "/etc/ssh/sshd_config";
-    std::string content;
-    check(util::readFile(path, content, 1 << 20), "无法读取 SSH 配置");
-    auto previous = content;
-    setSshOption(content, "KexAlgorithms", value);
-    auto r = writeSshdConfig(content, previous);
-    pq::setSshMode(ssh);
-    setSetting("pq_ssh_applied", value);
-    applied["ssh_kex"] = value;
-    applied["ssh_reloaded"] = r.code == 0;
+    if (ssh != pq::sshMode() || getSetting(kVerifiedSshPolicy) != value || effectiveSshKex() != value) {
+      const std::string path = "/etc/ssh/sshd_config";
+      std::string content;
+      check(util::readFileFull(path, content, 1 << 20), "无法读取 SSH 配置");
+      auto previous = content;
+      setSshOption(content, "KexAlgorithms", value);
+      auto r = writeSshdConfig(content, previous, value);
+      pq::setSshMode(ssh);
+      setSetting(kVerifiedSshPolicy, value);
+      applied["ssh_kex"] = value;
+      applied["ssh_reloaded"] = r.code == 0;
+    }
   }
 
   if (wantStore && store != pq::storeMode()) {
@@ -726,7 +812,7 @@ Response cryptoSet(Request &req) {
     applied["store"] = pq::modeName(store);
   }
 
-  auditLog("security.crypto", "policy", "ok",
+  auditLog("security.crypto", "policy", webPartial ? "partial" : "ok",
            std::string("web=") + pq::modeName(pq::webMode()) + " ssh=" + pq::modeName(pq::sshMode()) +
                " store=" + pq::modeName(pq::storeMode()),
            &req);

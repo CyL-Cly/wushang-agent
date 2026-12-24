@@ -1,4 +1,5 @@
 #include "setup.hpp"
+#include "agent_security.hpp"
 #include "update.hpp"
 #include "codec.hpp"
 #if defined(_WIN32) && defined(_M_X64)
@@ -144,7 +145,9 @@ struct Connection {
     // never pays for a redundant keepalive. Invalid frames disconnect anyway.
     ping = received + heartbeatInterval;
     if (session.empty()) {
-      if (!f.has_welcome() || f.welcome().version() != 2 || f.welcome().session().empty())
+      if (!f.has_welcome() || f.welcome().version() != security::protocol || f.welcome().session().size() != 32 ||
+          f.welcome().session().find_first_not_of("0123456789abcdef") != string::npos ||
+          f.welcome().capabilities_size() > 2)
         return -1;
       session = f.welcome().session();
       for (const auto &capability : f.welcome().capabilities()) {
@@ -267,15 +270,18 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
     case LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER: {
       auto **p = static_cast<unsigned char **>(in);
       auto auth = "Device " + config.credential;
-      return lws_add_http_header_by_name(w, (const unsigned char *)"authorization:",
-                                         (const unsigned char *)auth.data(), int(auth.size()), p, *p + len)
-                 ? -1
-                 : 0;
+      auto release = security::releaseHeaderValue();
+      auto *end = *p + len;
+      if (lws_add_http_header_by_name(w, (const unsigned char *)"authorization:",
+                                     (const unsigned char *)auth.data(), int(auth.size()), p, end))
+        return -1;
+      return lws_add_http_header_by_name(w, (const unsigned char *)"x-wushang-agent-release:",
+                                         (const unsigned char *)release.data(), int(release.size()), p, end) ? -1 : 0;
     }
     case LWS_CALLBACK_CLIENT_ESTABLISHED: {
       Frame f;
       auto *h = f.mutable_hello();
-      h->set_version(2);
+      h->set_version(security::protocol);
       h->set_management(config.management);
 #ifdef _WIN32
       h->set_platform("windows");
@@ -315,7 +321,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       s->buffer.append(static_cast<char *>(in), len);
       if (lws_is_final_fragment(w) && !lws_remaining_packet_payload(w)) {
         Frame f;
-        if (!decodeFrame(s->buffer, f, inflateLimit))
+        if (!decodeFrame(s->buffer, f, inflateLimit, s->compress))
           return -1;
         s->buffer.clear();
         // A subscription or request must not wait for the next routine sample.
@@ -349,6 +355,14 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       }
       break;
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
+      if (lws_http_client_http_response(w) == 426) {
+        std::cerr << "Dashboard requires a security update; Agent is blocked until upgraded.\n";
+        // The paired TLS endpoint can request a check, never a URL, package
+        // or command. The updater verifies the pinned release key and refuses
+        // rollback; its device-wide cooldown also covers this path.
+        (void)update::request("security-update-required");
+      }
+      [[fallthrough]];
     case LWS_CALLBACK_CLIENT_CLOSED:
       if (s->active == w)
         s->closed = true;
@@ -375,7 +389,7 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
   // Destroying the last libwebsockets context may call OPENSSL_cleanup().
   // Keep TLS alive across reconnects, but never carry a session or its queued results over.
   Connection s{probeBudget};
-  lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
+  lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
   lws_context_creation_info info{};
   info.port = CONTEXT_PORT_NO_LISTEN;
   info.protocols = protocols;
@@ -444,7 +458,7 @@ void run(const std::vector<Config> &servers) {
   lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
   // Retain a TLS context until process exit. Destroying the last one on a
   // reload can shut OpenSSL down underneath a detached curl probe.
-  static lws_protocols protocols[] = {{"wushang-v2", callback, 0, 65536}, {}};
+  static lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
   lws_context_creation_info info{};
   info.port = CONTEXT_PORT_NO_LISTEN;
   info.protocols = protocols;
