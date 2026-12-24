@@ -51,7 +51,7 @@
           --body-file "$body_file" \
           --prerelease
 
-# 正式发布由平台标签独立触发。Windows 在 GitHub Actions 构建。
+# 正式发布由平台标签独立触发。Windows 在 本机构建。
 # 签名私钥来自密钥仓库 runner_action/key 的 wushang-agent.yml：
 #   RELEASE_ED25519_KEY: <.signature/update-ed25519.pem 的 base64>
 .release-linux: &release-linux

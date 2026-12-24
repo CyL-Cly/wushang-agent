@@ -46,7 +46,8 @@ class Planning(unittest.TestCase):
         self.assertTrue(release.windows_local_policy(None))
         self.assertFalse(release.windows_local_policy(LINUX))
         self.assertFalse(release.windows_local_policy(WRT))
-        for name in ("test.yml", "release.yml"):
+        self.assertFalse((ROOT / ".github/workflows/release.yml").exists())
+        for name in ("test.yml",):
             text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"runs-on:\s*windows-")
 
