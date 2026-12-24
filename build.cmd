@@ -12,7 +12,7 @@ if not defined JOBS set "JOBS=6"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=%ROOT%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows-static "-DVCPKG_INSTALLED_DIR=%CD%/vcpkg_installed" || exit /b 1
 cmake --build build -j %JOBS% || exit /b 1
 ctest --test-dir build --output-on-failure || exit /b 1
-if exist dist\windows-amd64 rmdir /s /q dist\windows-amd64
+rem Reuse the local staging directory; the archive includes only named release files.
 cmake --install build --prefix dist/windows-amd64 || exit /b 1
 pushd dist\windows-amd64
 cmake -E sha256sum wushang-agent.exe > SHA256SUMS || exit /b 1

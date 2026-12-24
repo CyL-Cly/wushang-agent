@@ -545,7 +545,7 @@ def upload_github_release_assets(gh_slug, tag, notes, files, token):
     else:
         info(f"复用 GitHub Release {tag} (id {rel.get('id')})")
 
-    existing_assets = {a.get("name"): a.get("id") for a in (rel.get("assets") or [])}
+    existing_assets = {a.get("name"): a for a in (rel.get("assets") or [])}
     upload_base = (rel.get("upload_url") or "").split("{", 1)[0]
     if not upload_base:
         die(f"GitHub Release 未返回 upload_url: {rel}")
@@ -553,9 +553,11 @@ def upload_github_release_assets(gh_slug, tag, notes, files, token):
     for path in files:
         name = path.name
         if name in existing_assets:
-            del_st, _ = gh_json("DELETE", f"/repos/{gh_slug}/releases/assets/{existing_assets[name]}", token)
-            if del_st not in (200, 204, 404):
-                die(f"删除旧 GitHub 资产 {name} 失败 (HTTP {del_st})")
+            digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+            if existing_assets[name].get("digest") != digest:
+                die(f"Refusing to replace published asset {name}; release a new version")
+            info(f"Already uploaded and digest verified: {name}")
+            continue
         query = urllib.parse.urlencode({"name": name})
         url = f"{upload_base}?{query}"
         raw = path.read_bytes()
@@ -928,7 +930,7 @@ def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Wushang Agent 一键发布工具（CNB 构建 Linux+OpenWrt，GitHub Actions 构建 Windows）"
+        description="Wushang Agent 一键发布工具（CNB 构建 Linux+OpenWrt，本机构建 Windows）"
     )
     parser.add_argument("--platform", type=str.lower, choices=["all", *ALIASES, *PLATFORMS], default="all",
                         help="指定发布平台，默认各平台独立递增并发布")
@@ -964,6 +966,11 @@ def plan_versions(current, platforms, spec):
     return plan
 
 
+def windows_local_policy(platform, existing=False):
+    """Windows releases always use the local workstation; no CI compiler."""
+    return platform == "windows-amd64" or (platform is None and not existing)
+
+
 def main(argv=None):
     configure_stdio()
     args = parse_args(argv if argv is not None else sys.argv[1:])
@@ -974,6 +981,10 @@ def main(argv=None):
         platform, _ = parse_tag(tag)
     if args.local_windows and platform and platform != "windows-amd64":
         die("--local-windows 仅适用于 Windows 发布")
+    # Windows builds are always local, including an all-platform release or
+    # recovery of an existing Windows tag. The old flag remains accepted.
+    args.local_windows = windows_local_policy(platform, bool(args.watch or args.verify))
+
     cnb_slug = get_remote_slug(args.cnb_remote)
     gh_slug = get_remote_slug(args.gh_remote)
     cnb_token = get_cnb_token()
@@ -1105,7 +1116,7 @@ def main(argv=None):
         if tag_exists_local(tag) or any(tag_exists_remote(r, tag) for r in (args.cnb_remote, args.gh_remote)):
             die(f"标签已存在: {tag}")
         releases[tag] = (notes if notes is not None else generate_notes(tag)).strip() or f"Wushang Agent {tag}"
-        builder = "CNB" if plat != "windows-amd64" else ("本地 Windows" if args.local_windows else "GitHub Actions")
+        builder = "CNB" if plat != "windows-amd64" else "本地 Windows"
         info(f"{plat}  {current[plat]} -> {version}  {tag}  [{builder}]")
         info(releases[tag])
     if args.dry_run:

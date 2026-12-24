@@ -40,6 +40,16 @@ def fixture(platform, version, signer, modern=True):
 
 
 class Planning(unittest.TestCase):
+    def test_windows_build_policy_is_always_local(self):
+        self.assertTrue(release.windows_local_policy(WIN))
+        self.assertTrue(release.windows_local_policy(WIN, existing=True))
+        self.assertTrue(release.windows_local_policy(None))
+        self.assertFalse(release.windows_local_policy(LINUX))
+        self.assertFalse(release.windows_local_policy(WRT))
+        for name in ("test.yml", "release.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"runs-on:\s*windows-")
+
     def test_increment(self):
         current = {WIN: "2.3.4", LINUX: "3.2.9", WRT: "2.2.6"}
         with patch.object(release, "previous_semver_tag", side_effect=lambda p: release_tag(p, current[p])):

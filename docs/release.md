@@ -12,7 +12,7 @@ Agent 按下表选择编译平台。三个平台的成品都会上传到 CNB Rel
 | --- | --- | --- | --- | --- |
 | `linux-amd64` | CNB | [`.cnb.yml`](../.cnb.yml)（`.release-linux`，镜像 `dev-env:latest`，16C） | `.tar.gz` + `.bin` + `.manifest` | CNB Release |
 | `openwrt-25.12-arm64` | CNB | [`.cnb.yml`](../.cnb.yml)（`.release-openwrt`，镜像 `openwrt-sdk:latest`，含 OpenWrt 25.12.6 SDK） | `.tar.gz` + `.bin` + `.manifest` | CNB Release |
-| `windows-amd64` | GitHub Actions | [`.github/workflows/release.yml`](../.github/workflows/release.yml)（单 job `windows-release`，启用 vcpkg 二进制缓存，不构建 `panel-web`） | `.zip` + `.bin` + `.manifest` | GitHub Release + CNB Release |
+| `windows-amd64` | 本机 Windows | `build.cmd` + `release.ps1` | `.zip` + `.bin` + `.manifest` | GitHub Release + CNB Release |
 
 ## 单平台发布
 
@@ -41,7 +41,7 @@ Agent 按下表选择编译平台。三个平台的成品都会上传到 CNB Rel
 
 [发布脚本](../packaging/release.py) 检查工作区、远端和标签，只提交所选平台的版本变更，从该平台上次发布生成更新说明，再把主线和平台标签推送到两个远端。只有匹配平台的正式发布任务会启动。推送主线仍按常规触发测试和 Linux 预发布。`-NoWait` 可在推送后返回，`-NotesFile` 可指定 UTF-8 更新说明。
 
-**发布 Windows Agent 时不要加 `-LocalWindows`**。该参数会跳过 GitHub Actions，改在本机编译、签名和上传。
+Windows 始终由本机编译、测试、签名及上传（默认，无需指定 `-LocalWindows`）。GitHub Actions 不再编译任何 Windows 产物。已发布版本禁止替换资产，应发布新的补丁版本。
 
 ## 自动更新和兼容性
 
@@ -62,9 +62,7 @@ Linux / OpenWrt 侧也可使用 [`packaging/sign-release.sh`](../packaging/sign-
 
 ## 密钥与镜像维护
 
-- **GitHub Secrets**：
-  - `RELEASE_ED25519_KEY`：`.signature/update-ed25519.pem` 的单行 base64 编码（不是 PEM 原文）；
-  - `CNB_TOKEN`：用于将 Windows 产物同步到 CNB 并更新 Windows 下载。
+- **本机 Windows**：受保护的 `.signature/update-ed25519.pem` 与本机已登录的 GitHub/CNB 凭据用于签名和上传。
 - **CNB 密钥仓库**：`runner_action/key` 仓库 `main` 分支的 `wushang-agent.yml`（包含同名 `RELEASE_ED25519_KEY`）。
 - **重建 OpenWrt 交叉编译镜像**：仅在 SDK 或依赖变化时推送分支触发 `.openwrt-image`：
 
