@@ -1354,8 +1354,9 @@ Response sitesSslSet(Request &req) {
       cmd += " -d " + util::shellQuote(h);
       if (first.empty()) first = h;
     }
-    cmd += " -w " + util::shellQuote(s.root.empty() ? std::string(kWebRoot) : s.root) + " --keylength ec-256 --force; ";
-    cmd += "\"$ACME\" --install-cert -d " + util::shellQuote(first) + " --fullchain-file " +
+    cmd += " -w " + util::shellQuote(s.root.empty() ? std::string(kWebRoot) : s.root) + " --keylength ec-384 --force; ";
+    // The key is elliptic-curve, so acme.sh keeps it in the _ecc directory.
+    cmd += "\"$ACME\" --install-cert --ecc -d " + util::shellQuote(first) + " --fullchain-file " +
            util::shellQuote(certPath(s.name)) + " --key-file " + util::shellQuote(keyPath(s.name)) +
            " --reloadcmd " + util::shellQuote(ws.bin + " -s reload -c " + ws.confPath);
     auto r = util::exec(cmd, 240);

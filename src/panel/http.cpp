@@ -1,4 +1,5 @@
 #include "http.hpp"
+#include "core/pqcrypto.hpp"
 #include "util.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
@@ -405,6 +406,13 @@ bool HttpServer::start(const std::string &bindAddr, int port, const std::string 
     SSL_CTX_set_mode(sslCtx_, SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_options(sslCtx_, SSL_OP_NO_COMPRESSION);
     SSL_CTX_sess_set_cache_size(sslCtx_, 128);
+    // Browser-facing endpoint: the hybrid post-quantum group is preferred while
+    // the classical curves stay available, unless the operator switched the web
+    // policy to post-quantum only or to classical only.
+    auto groups = pq::tlsGroups(pq::webMode());
+    if (!groups.empty()) SSL_CTX_set1_groups_list(sslCtx_, groups.c_str());
+    if (pq::webMode() == pq::Mode::PqOnly && pq::opensslHybridGroup())
+      SSL_CTX_set_min_proto_version(sslCtx_, TLS1_3_VERSION);
     if (SSL_CTX_use_certificate_chain_file(sslCtx_, certFile.c_str()) != 1 ||
         SSL_CTX_use_PrivateKey_file(sslCtx_, keyFile.c_str(), SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_check_private_key(sslCtx_) != 1) {

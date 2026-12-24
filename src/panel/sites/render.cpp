@@ -1,4 +1,5 @@
 #include "sites/render.hpp"
+#include "core/pqcrypto.hpp"
 #include "sites/settings.hpp"
 #include "sites/waf.hpp"
 #include <algorithm>
@@ -479,6 +480,27 @@ std::string listenLine(const std::string &port, bool ssl, bool quic, bool isDefa
   return line;
 }
 
+// Post-quantum key exchange for browser-facing TLS. Web keeps the classical
+// curves in the list unless the operator explicitly asks for post-quantum only,
+// so clients without ML-KEM keep connecting. Nothing is emitted when the web
+// server's own TLS library does not know the hybrid group: an unknown group
+// name would make `nginx -t` fail and roll the whole save back.
+std::string tlsGroupsDirective(const WebCaps &caps) {
+  auto mode = pq::webMode();
+  if (mode == pq::Mode::Legacy) return "    ssl_ecdh_curve X25519:prime256v1:secp384r1;\n";
+  if (!caps.pqGroups) return {};
+  return std::string("    ssl_ecdh_curve ") +
+         (mode == pq::Mode::Hybrid ? "X25519MLKEM768:X25519:prime256v1:secp384r1" : "X25519MLKEM768") + ";\n";
+}
+
+// A hybrid key exchange only exists in TLS 1.3, so post-quantum-only mode must
+// not offer TLS 1.2. It stays offered whenever the build cannot do the hybrid
+// group at all, so an unsupported build never silently drops every client.
+std::string tlsProtocolsDirective(const WebCaps &caps) {
+  if (pq::webMode() == pq::Mode::PqOnly && caps.pqGroups) return "    ssl_protocols TLSv1.3;\n";
+  return "    ssl_protocols TLSv1.2 TLSv1.3;\n";
+}
+
 } // namespace
 
 std::string htpasswdContent(const Site &s) {
@@ -529,7 +551,8 @@ std::string renderConf(const Site &s, const WebServer &ws, const WebCaps &caps) 
       out += body;
       out += "    ssl_certificate " + certPath(s.name) + ";\n";
       out += "    ssl_certificate_key " + keyPath(s.name) + ";\n";
-      out += "    ssl_protocols TLSv1.2 TLSv1.3;\n";
+      out += tlsProtocolsDirective(caps);
+      out += tlsGroupsDirective(caps);
       out += "}\n";
     }
     return out;
@@ -577,7 +600,8 @@ std::string renderConf(const Site &s, const WebServer &ws, const WebCaps &caps) 
     out += base;
     out += "    ssl_certificate " + certPath(s.name) + ";\n";
     out += "    ssl_certificate_key " + keyPath(s.name) + ";\n";
-    out += "    ssl_protocols TLSv1.2 TLSv1.3;\n";
+    out += tlsProtocolsDirective(caps);
+    out += tlsGroupsDirective(caps);
     out += "    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;\n";
     out += "    ssl_prefer_server_ciphers on;\n";
     out += "    ssl_session_cache shared:SSL:10m;\n    ssl_session_timeout 10m;\n";

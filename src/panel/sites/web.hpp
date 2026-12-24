@@ -38,6 +38,9 @@ struct WebCaps {
   bool access = true;        // ngx_http_access_module (allow / deny)
   bool referer = true;       // ngx_http_referer_module (valid_referers)
   bool limitReq = true;      // ngx_http_limit_req_module
+  // The build's TLS library knows the X25519MLKEM768 group (OpenSSL 3.5+).
+  // An unknown group name makes `nginx -t` fail, so it is probed, never assumed.
+  bool pqGroups = false;
 };
 
 WebServer makeWebServer(const std::string &id);

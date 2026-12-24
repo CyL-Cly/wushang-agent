@@ -553,6 +553,8 @@ export const securityApi = {
   fail2ban: () => get<Row>('/api/security/fail2ban'),
   fail2banAction: (jail: string, ip: string, action: 'ban' | 'unban') =>
     post<{ output: string }>('/api/security/fail2ban/action', { jail, ip, action }),
+  crypto: () => get<Row>('/api/security/crypto'),
+  saveCrypto: (body: Row) => post<Row>('/api/security/crypto', body),
 }
 
 export const wafApi = {

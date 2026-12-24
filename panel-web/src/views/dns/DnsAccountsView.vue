@@ -138,7 +138,7 @@ const picker = reactive({
   ca: 'letsencrypt',
   googleReady: false,
   email: '',
-  keyType: 'ec-256',
+  keyType: 'ec-384',
   staging: false,
   applySites: true,
   submitting: false,
@@ -234,7 +234,7 @@ async function openDomainPicker(account: DnsAccount, syncTask?: Row) {
   picker.error = ''
   picker.staging = false
   picker.applySites = true
-  picker.keyType = 'ec-256'
+  picker.keyType = 'ec-384'
   picker.loading = true
   try {
     try {
@@ -599,7 +599,9 @@ onMounted(async () => {
             <n-select
               v-model:value="picker.keyType"
               :options="[
-                { label: 'ECC P-256（推荐）', value: 'ec-256' },
+                { label: 'ECC P-384（推荐）', value: 'ec-384' },
+                { label: 'ECC P-256', value: 'ec-256' },
+                { label: 'RSA 3072', value: 'rsa3072' },
                 { label: 'RSA 2048', value: 'rsa2048' },
                 { label: 'RSA 4096', value: 'rsa4096' },
               ]"

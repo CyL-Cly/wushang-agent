@@ -82,6 +82,7 @@ target_sources(core PRIVATE src/core/ip.cpp src/access/ssh.cpp
   src/openwrt/wol.cpp src/openwrt/tracker.cpp src/openwrt/collector.cpp src/openwrt/sampler.cpp)
 target_link_libraries(core PUBLIC OpenSSL::Crypto)
 if(NOT OPENWRT)
+  target_sources(core PRIVATE src/panel/core/pqsignature.cpp)
   include(FetchContent)
   FetchContent_Declare(xml_source URL https://codeload.github.com/leethomason/tinyxml2/tar.gz/refs/tags/11.0.0
     URL_HASH SHA256=5556deb5081fb246ee92afae73efd943c889cef0cafea92b0b82422d6a18f289
@@ -168,6 +169,7 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/dns/records.cpp src/panel/dns/automation.cpp src/panel/api_dns_auto.cpp
     src/panel/ssl/cert.cpp src/panel/ssl/issue.cpp
     src/panel/core/crypto.cpp src/panel/core/migrations.cpp src/panel/core/audit.cpp src/panel/core/selfcert.cpp
+    src/panel/core/pqcrypto.cpp
     src/panel/auth/auth.cpp src/panel/tasks/tasks.cpp
     src/panel/app/bootstrap.cpp src/panel/app/cli.cpp src/panel/app/panel_main.cpp
     ${PANEL_WEB_EMBED})

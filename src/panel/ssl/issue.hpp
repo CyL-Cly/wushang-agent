@@ -17,13 +17,23 @@ struct IssueOptions {
   std::string accountId; // DNS account used for the DNS-01 challenge
   std::string email;
   std::string ca = "letsencrypt";
-  std::string keyType = "ec-256"; // ec-256 | rsa2048 | rsa4096
+  // Classical key types only: no public CA issues post-quantum certificates yet.
+  // P-384 / RSA 3072 are the defaults the CAs recommend.
+  std::string keyType = "ec-384"; // ec-256 | ec-384 | rsa2048 | rsa3072 | rsa4096
   bool staging = false;
   bool force = false;     // explicit re-issuance; never set by the automatic paths
   bool applySites = true; // deploy to matching sites after a successful issuance
 
   std::string contactEmail() const { return email.empty() ? "admin@" + domain : email; }
 };
+
+// Key types the ACME client can request today.
+bool isSupportedKeyType(const std::string &keyType);
+// Reserved for post-quantum certificates (ML-DSA / Merkle Tree Certificates).
+// The names are accepted by the API so the interface does not have to change
+// when a CA starts issuing them; issuance itself is refused until then.
+bool isPostQuantumKeyType(const std::string &keyType);
+bool isEcKeyType(const std::string &keyType);
 
 std::string normalizeCa(const std::string &ca);
 bool isValidCa(const std::string &ca);

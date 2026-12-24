@@ -1,6 +1,7 @@
 #include "api.hpp"
 #include "audit.hpp"
 #include "auth.hpp"
+#include "core/pqcrypto.hpp"
 #include "sites/web.hpp"
 #include "store_confirmation.hpp"
 #include "store_signature.hpp"
@@ -915,11 +916,23 @@ curl_socket_t storeSocket(void *, curlsocktype purpose, struct curl_sockaddr *ad
   return ::socket(addr->family, addr->socktype | SOCK_CLOEXEC, addr->protocol);
 }
 
+// The catalog carries two signatures over the same bytes: the classical
+// Ed25519 one and the post-quantum ML-DSA-65 one.
+struct StoreHeaders {
+  std::string classical;
+  std::string pq;
+};
+
 size_t storeHeader(char *ptr, size_t size, size_t n, void *out) {
   size_t len = size * n;
+  auto *headers = static_cast<StoreHeaders *>(out);
+  // The post-quantum header extends the classical prefix, so it is matched first.
+  const std::string pqPrefix = "x-wushang-signature-pq:";
   const std::string prefix = "x-wushang-signature:";
-  if (len >= prefix.size() && util::lower(std::string(ptr, prefix.size())) == prefix)
-    *static_cast<std::string *>(out) = util::trim(std::string(ptr + prefix.size(), len - prefix.size()));
+  if (len >= pqPrefix.size() && util::lower(std::string(ptr, pqPrefix.size())) == pqPrefix)
+    headers->pq = util::trim(std::string(ptr + pqPrefix.size(), len - pqPrefix.size()));
+  else if (len >= prefix.size() && util::lower(std::string(ptr, prefix.size())) == prefix)
+    headers->classical = util::trim(std::string(ptr + prefix.size(), len - prefix.size()));
   return len;
 }
 
@@ -933,10 +946,22 @@ std::string storePublicKey(const std::string &url) {
   return key.empty() ? "invalid" : key;
 }
 
+// ML-DSA-65 public key of the source, hex encoded (1952 bytes -> 3904 chars).
+std::string storePublicKeyPq(const std::string &url) {
+  if (url == kDefaultAppStoreUrl) return kOfficialStorePublicKeyPq;
+  constexpr auto path = "/etc/wushang/app-store.pub.pq";
+  std::error_code ec;
+  if (!fs::exists(path, ec) && !ec) return {};
+  auto key = util::trim(util::readSmall(path, 8192));
+  return key.empty() ? "invalid" : key;
+}
+
+bool storeRequiresPq() { return pq::storeMode() == pq::Mode::PqOnly; }
+
 StoreCatalog storeCache(const Db::Row &row) {
   auto url = row.get("url");
   if (!validStoreSourceUrl(url)) return {};
-  return cachedStoreCatalog(row.get("cached_json"), storePublicKey(url));
+  return cachedStoreCatalog(row.get("cached_json"), storePublicKey(url), storePublicKeyPq(url), storeRequiresPq());
 }
 
 struct CurlLimitedBuf {
@@ -957,7 +982,7 @@ size_t curlWriteLimited(char *ptr, size_t size, size_t nmemb, void *userdata) {
 }
 
 std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxBytes, long *status,
-                           std::string *errOut, std::string &signature) {
+                           std::string *errOut, StoreHeaders &headers) {
   CurlLimitedBuf buf;
   buf.limit = maxBytes;
   CURL *c = curl_easy_init();
@@ -977,7 +1002,7 @@ std::string httpGetLimited(const std::string &url, int timeoutSec, size_t maxByt
   if (curl_easy_setopt(c, CURLOPT_PROXY, "") != CURLE_OK ||
       curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, storeSocket) != CURLE_OK ||
       curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, storeHeader) != CURLE_OK ||
-      curl_easy_setopt(c, CURLOPT_HEADERDATA, &signature) != CURLE_OK) {
+      curl_easy_setopt(c, CURLOPT_HEADERDATA, &headers) != CURLE_OK) {
     curl_easy_cleanup(c);
     return {};
   }
@@ -1037,20 +1062,28 @@ StoreCatalog syncStoreSourceRow(const Db::Row &row, std::string &errOut) {
   long status = 0;
   auto key = storePublicKey(url);
   if (!key.empty() && decodeStoreHex(key, 32).empty()) return markFailed("商店公钥无效，请检查 /etc/wushang/app-store.pub");
-  std::string fetchErr, signature;
-  std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr, signature);
+  auto pqKey = storePublicKeyPq(url);
+  if (!pqKey.empty() && decodeStoreHex(pqKey, pq::kMlDsa65PublicKeyBytes).empty())
+    return markFailed("商店后量子公钥无效，请检查 /etc/wushang/app-store.pub.pq");
+  std::string fetchErr;
+  StoreHeaders headers;
+  std::string body = httpGetLimited(url, 15, kMaxStoreCatalogBytes, &status, &fetchErr, headers);
   if (body.empty()) return markFailed(fetchErr.empty() ? "获取应用商店源失败" : fetchErr);
   Json apps;
   std::string storeName;
   std::string parseErr;
-  auto catalog = checkStoreCatalog(std::move(body), signature, key, parseErr);
+  auto catalog = checkStoreCatalog(std::move(body), headers.classical, headers.pq, key, pqKey, storeRequiresPq(),
+                                   parseErr);
   if (catalog.body.empty()) return markFailed(parseErr);
   if (!parseAppStoreCatalog(catalog.body, apps, storeName, parseErr))
     return markFailed(parseErr.empty() ? "应用商店 JSON 格式无效" : parseErr);
   errOut.clear();
+  auto signature = headers.classical;
   if (decodeStoreHex(signature, 64).empty()) signature = "unverified";
+  auto pqSignature = headers.pq;
+  if (decodeStoreHex(pqSignature, pq::kMlDsa65SignatureBytes).empty()) pqSignature = "none";
   db().insert("UPDATE app_store_sources SET cached_json=?, last_sync=?, last_error='' WHERE id=? AND url=?",
-              {signature + "\n" + catalog.body, std::to_string(now), id, url});
+              {signature + "\n" + pqSignature + "\n" + catalog.body, std::to_string(now), id, url});
   return catalog;
 }
 

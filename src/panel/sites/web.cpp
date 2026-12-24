@@ -90,6 +90,18 @@ WebCaps capsFromOutput(const std::string &vOut) {
     c.http2Directive = webserver::compareVersions(version, "1.25.1") >= 0;
     if (c.http3) c.http3 = webserver::compareVersions(version, "1.25.0") >= 0;
   }
+
+  // `nginx -V` reports the TLS library the binary was linked against, e.g.
+  // "built with OpenSSL 3.5.1 1 Jul 2025". Only OpenSSL 3.5+ accepts the
+  // X25519MLKEM768 group; a BoringSSL / LibreSSL build has no such group.
+  static const std::string marker = "built with OpenSSL ";
+  auto at = vOut.find(marker);
+  if (at != std::string::npos) {
+    auto rest = vOut.substr(at + marker.size());
+    auto end = rest.find_first_of(" \t\r\n");
+    auto tls = rest.substr(0, end);
+    if (!tls.empty()) c.pqGroups = webserver::compareVersions(tls, "3.5.0") >= 0;
+  }
   return c;
 }
 

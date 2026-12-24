@@ -1,5 +1,10 @@
 #include "api.hpp"
+#include "audit.hpp"
+#include "auth.hpp"
 #include "bootstrap.hpp"
+#include "core/pqcrypto.hpp"
+#include "sites/model.hpp"
+#include "sites/render.hpp"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -309,6 +314,26 @@ void setSshOption(std::string &content, const std::string &key, const std::strin
   content = std::move(out);
 }
 
+// Backs up, writes, validates and reloads sshd_config. A configuration sshd
+// rejects is rolled back before the call returns, so a bad option can never
+// lock the operator out. Returns the result of the reload command.
+util::ExecResult writeSshdConfig(const std::string &content, const std::string &previous) {
+  const std::string path = "/etc/ssh/sshd_config";
+  util::writeFileAtomic(path + ".wushang.bak", previous, 0600);
+  std::string err;
+  bool wrote = util::writeFileAtomic(path, content, 0644, &err);
+  check(wrote, "写入 SSH 配置失败：" + err);
+  auto test = run({"sshd", "-t"}, {}, 10);
+  if (test.code != 0) {
+    util::writeFileAtomic(path, previous, 0644);
+    fail("sshd 配置校验失败，已恢复：" + util::trim(test.out));
+  }
+  auto r = run({"systemctl", "reload", "ssh"}, {}, 15);
+  if (r.code != 0) r = run({"systemctl", "reload", "sshd"}, {}, 15);
+  invalidateSecurityOverviewCache();
+  return r;
+}
+
 Response sshSet(Request &req) {
   auto body = req.json();
   std::string path = "/etc/ssh/sshd_config";
@@ -345,18 +370,7 @@ Response sshSet(Request &req) {
     check(n >= 1 && n <= 10, "最大尝试次数范围 1-10");
     setSshOption(content, "MaxAuthTries", std::to_string(n));
   }
-  util::writeFileAtomic(path + ".wushang.bak", previous, 0600);
-  std::string err;
-  bool wrote = util::writeFileAtomic(path, content, 0644, &err);
-  check(wrote, "写入 SSH 配置失败：" + err);
-  auto test = run({"sshd", "-t"}, {}, 10);
-  if (test.code != 0) {
-    util::writeFileAtomic(path, previous, 0644);
-    fail("sshd 配置校验失败，已恢复：" + util::trim(test.out));
-  }
-  auto r = run({"systemctl", "reload", "ssh"}, {}, 15);
-  if (r.code != 0) r = run({"systemctl", "reload", "sshd"}, {}, 15);
-  invalidateSecurityOverviewCache();
+  auto r = writeSshdConfig(content, previous);
   Json data = Json::object();
   data["output"] = util::trim(r.out);
   data["reloaded"] = r.code == 0;
@@ -579,6 +593,148 @@ Response fail2banAction(Request &req) {
   return Response::ok(j);
 }
 
+// ------------------------- post-quantum policy -------------------------
+
+// SSH is not a browser-facing endpoint, so the post-quantum key exchange is the
+// default and is put in place on the first start after the upgrade. The write
+// goes through the same validate-and-rollback path as an explicit change, and a
+// failure never blocks the panel from starting.
+void applySshPolicyAtStartup() {
+  try {
+    std::string why;
+    auto value = pq::sshKexValue(pq::sshMode(), &why);
+    if (value.empty()) return; // no post-quantum algorithm available: leave sshd alone
+    if (getSetting("pq_ssh_applied") == value) return;
+    const std::string path = "/etc/ssh/sshd_config";
+    std::string content;
+    if (!util::readFile(path, content, 1 << 20)) return;
+    auto previous = content;
+    setSshOption(content, "KexAlgorithms", value);
+    writeSshdConfig(content, previous);
+    setSetting("pq_ssh_applied", value);
+    auditLogSystem("security.crypto", "ssh", "ok", "KexAlgorithms=" + value);
+  } catch (const std::exception &e) {
+    auditLogSystem("security.crypto", "ssh", "failed", e.what());
+  }
+}
+
+Json cryptoState() {
+  Json j = Json::object();
+  j["openssl_version"] = pq::opensslVersion();
+  Json caps = Json::object();
+  caps["tls_hybrid_group"] = pq::opensslHybridGroup();
+  caps["ml_dsa"] = pq::opensslMlDsa();
+  std::string why;
+  auto pqKex = pq::sshKexValue(pq::Mode::PqOnly, &why);
+  caps["ssh_pq_kex"] = !pqKex.empty();
+  caps["ssh_pq_kex_reason"] = pqKex.empty() ? why : std::string();
+  j["capabilities"] = caps;
+  auto ws = sites::detectWebServer();
+  Json web = Json::object();
+  web["installed"] = ws.installed;
+  web["pq_groups"] = ws.installed && sites::detectWebCaps(ws).pqGroups;
+  j["web_server"] = web;
+  j["web"] = pq::modeName(pq::webMode());
+  j["ssh"] = pq::modeName(pq::sshMode());
+  j["store"] = pq::modeName(pq::storeMode());
+  Json defaults = Json::object();
+  defaults["web"] = "hybrid";
+  defaults["ssh"] = "pq";
+  defaults["store"] = "pq";
+  j["defaults"] = defaults;
+  j["ssh_kex"] = pq::sshKexValue(pq::sshMode());
+  return j;
+}
+
+Response cryptoGet(Request &req) {
+  (void)req;
+  return Response::ok(cryptoState());
+}
+
+Response cryptoSet(Request &req) {
+  check(auth::isAdmin(req), "仅管理员可修改加密策略", 403);
+  auto body = req.json();
+  auto web = pq::webMode();
+  auto ssh = pq::sshMode();
+  auto store = pq::storeMode();
+  bool wantWeb = body.contains("web"), wantSsh = body.contains("ssh"), wantStore = body.contains("store");
+  if (wantWeb) check(pq::parseMode(body.at("web").str(), web), "web 加密模式无效");
+  if (wantSsh) check(pq::parseMode(body.at("ssh").str(), ssh), "ssh 加密模式无效");
+  if (wantStore) {
+    pq::Mode m = pq::Mode::PqOnly;
+    check(pq::parseMode(body.at("store").str(), m), "应用商店加密模式无效");
+    store = m == pq::Mode::Legacy ? pq::Mode::Legacy : pq::Mode::PqOnly;
+  }
+  // Falling back to classical-only algorithms is a deliberate downgrade: it
+  // needs the panel password, not just an authenticated session.
+  bool downgrade = (wantWeb && web == pq::Mode::Legacy) || (wantSsh && ssh == pq::Mode::Legacy) ||
+                   (wantStore && store == pq::Mode::Legacy);
+  if (downgrade) {
+    std::string err;
+    std::string password = body.contains("password") ? body.at("password").str() : std::string();
+    check(!password.empty(), "降级到仅经典算法需要验证面板密码", 403);
+    check(pq::verifyPanelPassword(req.user, password, req.remote_ip, err), err, 403);
+  }
+
+  Json applied = Json::object();
+
+  if (wantWeb && web != pq::webMode()) {
+    pq::setWebMode(web);
+    requestRebind(); // the panel listener rebuilds its TLS context with the new groups
+    int rendered = 0;
+    Json failures = Json::array();
+    auto ws = sites::detectWebServer();
+    if (ws.installed) {
+      for (const auto &s : sites::listSites()) {
+        if (!s.enabled || s.customConfig) continue; // custom configurations stay operator owned
+        try {
+          sites::applySite(s, ws, true);
+          ++rendered;
+        } catch (const std::exception &e) {
+          failures.push(s.name + "：" + e.what());
+        }
+      }
+    }
+    applied["web_sites_rendered"] = rendered;
+    applied["web_site_failures"] = failures;
+    if (web == pq::Mode::PqOnly && !pq::opensslHybridGroup())
+      applied["panel_listener_warning"] = "面板所链接的 OpenSSL 不支持 X25519MLKEM768，面板监听无法启用后量子密钥交换";
+    if (web == pq::Mode::PqOnly && !(ws.installed && sites::detectWebCaps(ws).pqGroups))
+      applied["web_sites_warning"] = "Web 服务器所链接的 OpenSSL 低于 3.5，站点配置未启用后量子密钥交换";
+  }
+
+  if (wantSsh && ssh != pq::sshMode()) {
+    std::string why;
+    auto value = pq::sshKexValue(ssh, &why);
+    check(!value.empty(), why.empty() ? "当前 OpenSSH 不支持后量子密钥交换" : why);
+    const std::string path = "/etc/ssh/sshd_config";
+    std::string content;
+    check(util::readFile(path, content, 1 << 20), "无法读取 SSH 配置");
+    auto previous = content;
+    setSshOption(content, "KexAlgorithms", value);
+    auto r = writeSshdConfig(content, previous);
+    pq::setSshMode(ssh);
+    setSetting("pq_ssh_applied", value);
+    applied["ssh_kex"] = value;
+    applied["ssh_reloaded"] = r.code == 0;
+  }
+
+  if (wantStore && store != pq::storeMode()) {
+    pq::setStoreMode(store);
+    // Cached catalogs were verified under the old policy and must be re-checked.
+    invalidateSoftwareCache();
+    applied["store"] = pq::modeName(store);
+  }
+
+  auditLog("security.crypto", "policy", "ok",
+           std::string("web=") + pq::modeName(pq::webMode()) + " ssh=" + pq::modeName(pq::sshMode()) +
+               " store=" + pq::modeName(pq::storeMode()),
+           &req);
+  auto data = cryptoState();
+  data["applied"] = applied;
+  return Response::ok(data);
+}
+
 } // namespace
 
 void registerSecurityRoutes() {
@@ -595,6 +751,9 @@ void registerSecurityRoutes() {
   r.add("POST", "/api/security/scan", securityScan);
   r.add("GET", "/api/security/fail2ban", fail2banGet);
   r.add("POST", "/api/security/fail2ban/action", fail2banAction);
+  r.add("GET", "/api/security/crypto", cryptoGet);
+  r.add("POST", "/api/security/crypto", cryptoSet);
+  applySshPolicyAtStartup();
 }
 
 } // namespace panel

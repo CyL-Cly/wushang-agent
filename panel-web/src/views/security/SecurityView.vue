@@ -28,7 +28,9 @@ const message = useMessage()
 type Row = Record<string, any>
 
 const initialTab = useRoute().query.tab
-const tab = ref<string>(initialTab === 'firewall' || initialTab === 'fail2ban' ? initialTab : 'scan')
+const tab = ref<string>(
+  ['firewall', 'fail2ban', 'crypto', 'ssh', 'logins'].includes(String(initialTab)) ? String(initialTab) : 'scan',
+)
 const scan = ref<{ time: number; items: Row[]; high: number; medium: number } | null>(null)
 const scanning = ref(false)
 const overview = ref<Row | null>(null)
@@ -41,6 +43,64 @@ const busy = ref(false)
 const rule = reactive({ action: 'allow', port: '', proto: 'any', from: '' })
 const sshForm = reactive({ port: '22', permit_root_login: 'prohibit-password', password_auth: true, max_auth_tries: 6 })
 const ban = reactive({ jail: 'sshd', ip: '', action: 'ban' })
+
+// ------------------------- 加密策略 -------------------------
+const cryptoState = ref<Row | null>(null)
+const cryptoForm = reactive({ web: 'hybrid', ssh: 'pq', store: 'pq', password: '' })
+const cryptoSaving = ref(false)
+
+// Falling back to classical-only algorithms is a downgrade and needs the panel password.
+const needsPassword = computed(() => {
+  const cur = cryptoState.value || {}
+  return (
+    (cryptoForm.web === 'legacy' && cur.web !== 'legacy') ||
+    (cryptoForm.ssh === 'legacy' && cur.ssh !== 'legacy') ||
+    (cryptoForm.store === 'legacy' && cur.store !== 'legacy')
+  )
+})
+
+async function loadCrypto() {
+  try {
+    const c = await securityApi.crypto()
+    cryptoState.value = c
+    cryptoForm.web = c.web || 'hybrid'
+    cryptoForm.ssh = c.ssh || 'pq'
+    cryptoForm.store = c.store || 'pq'
+    cryptoForm.password = ''
+  } catch (e) {
+    message.error('读取加密策略失败：' + errorMessage(e))
+  }
+}
+
+async function saveCrypto() {
+  if (needsPassword.value && !cryptoForm.password) {
+    message.warning('降级到仅经典算法需要验证面板密码')
+    return
+  }
+  cryptoSaving.value = true
+  try {
+    const r = await securityApi.saveCrypto({
+      web: cryptoForm.web,
+      ssh: cryptoForm.ssh,
+      store: cryptoForm.store,
+      ...(needsPassword.value ? { password: cryptoForm.password } : {}),
+    })
+    cryptoState.value = r
+    cryptoForm.password = ''
+    const applied = r.applied || {}
+    const notes: string[] = []
+    if (applied.web_sites_rendered != null) notes.push(`已重写 ${applied.web_sites_rendered} 个站点配置`)
+    if (applied.web_site_failures?.length) notes.push(`${applied.web_site_failures.length} 个站点重写失败`)
+    if (applied.panel_listener_warning) notes.push(applied.panel_listener_warning)
+    if (applied.web_sites_warning) notes.push(applied.web_sites_warning)
+    if (applied.ssh_kex) notes.push(`SSH KexAlgorithms=${applied.ssh_kex}`)
+    message.success(notes.length ? '加密策略已更新：' + notes.join('；') : '加密策略已更新')
+  } catch (e) {
+    message.error('保存失败：' + errorMessage(e))
+  } finally {
+    cryptoSaving.value = false
+  }
+}
 
 async function loadAll() {
   try {
@@ -220,6 +280,7 @@ const levelLabel = (level: string) =>
 onMounted(async () => {
   await loadAll()
   await runScan()
+  await loadCrypto()
 })
 </script>
 
@@ -253,7 +314,11 @@ onMounted(async () => {
     </n-card>
 
     <n-card :bordered="true" content-style="padding: 12px">
-      <n-tabs v-model:value="tab" type="line" @update:value="(v: string) => v === 'logins' && loadLogins()">
+      <n-tabs
+        v-model:value="tab"
+        type="line"
+        @update:value="(v: string) => { if (v === 'logins') loadLogins(); if (v === 'crypto') loadCrypto() }"
+      >
         <n-tab-pane name="scan" tab="安全检查">
           <n-alert v-if="scan" :type="scan.high ? 'error' : scan.medium ? 'warning' : 'success'" :show-icon="true" style="margin-bottom: 10px">
             高风险 {{ scan.high }} 项 · 中风险 {{ scan.medium }} 项
@@ -391,6 +456,76 @@ onMounted(async () => {
           </template>
         </n-tab-pane>
 
+        <n-tab-pane name="crypto" tab="加密策略">
+          <n-alert type="info" :show-icon="true" style="margin-bottom: 10px">
+            Web（浏览器访问的站点与面板）默认保留经典算法以兼容旧客户端；SSH 与应用商店默认只使用后量子算法。把任一项改回「仅经典算法」属于降级，需要验证面板密码。
+          </n-alert>
+          <div v-if="cryptoState" class="crypto-caps">
+            <span>OpenSSL：{{ cryptoState.openssl_version }}</span>
+            <span>TLS 混合密钥交换：{{ cryptoState.capabilities?.tls_hybrid_group ? '支持' : '不支持（需 OpenSSL 3.5+）' }}</span>
+            <span>ML-DSA 验签：{{ cryptoState.capabilities?.ml_dsa ? '支持' : '不支持（需 OpenSSL 3.5+）' }}</span>
+            <span>SSH 后量子密钥交换：{{ cryptoState.capabilities?.ssh_pq_kex ? '支持' : '不支持' }}</span>
+            <span>Web 服务器 TLS 库：{{ cryptoState.web_server?.pq_groups ? '支持混合组' : '不支持（需 OpenSSL 3.5+）' }}</span>
+          </div>
+          <n-alert
+            v-if="cryptoState?.capabilities && !cryptoState.capabilities.ssh_pq_kex"
+            type="warning"
+            :show-icon="true"
+            style="margin: 10px 0"
+          >
+            {{ cryptoState.capabilities.ssh_pq_kex_reason || '当前 OpenSSH 不支持后量子密钥交换' }}
+          </n-alert>
+          <n-form label-placement="left" label-width="150" style="margin-top: 10px">
+            <n-form-item label="Web（站点与面板）">
+              <n-select
+                v-model:value="cryptoForm.web"
+                style="width: 340px"
+                :options="[
+                  { label: '混合：后量子优先 + 经典兼容（默认）', value: 'hybrid' },
+                  { label: '仅后量子：关闭经典算法（可能断开旧客户端）', value: 'pq' },
+                  { label: '仅经典算法（非安全，需密码验证）', value: 'legacy' },
+                ]"
+              />
+            </n-form-item>
+            <n-form-item label="SSH 密钥交换">
+              <n-select
+                v-model:value="cryptoForm.ssh"
+                style="width: 340px"
+                :options="[
+                  { label: '仅后量子混合算法（默认）', value: 'pq' },
+                  { label: '仅经典算法（非安全，需密码验证）', value: 'legacy' },
+                ]"
+              />
+            </n-form-item>
+            <n-form-item label="应用商店签名">
+              <n-select
+                v-model:value="cryptoForm.store"
+                style="width: 340px"
+                :options="[
+                  { label: '强制后量子签名（Ed25519 + ML-DSA，默认）', value: 'pq' },
+                  { label: '仅经典签名（非安全，需密码验证）', value: 'legacy' },
+                ]"
+              />
+            </n-form-item>
+            <n-form-item v-if="needsPassword" label="面板密码">
+              <n-input
+                v-model:value="cryptoForm.password"
+                type="password"
+                show-password-on="click"
+                placeholder="降级到仅经典算法需要验证当前管理员密码"
+                style="width: 340px"
+              />
+            </n-form-item>
+          </n-form>
+          <n-space>
+            <n-button type="primary" :loading="cryptoSaving" @click="saveCrypto">保存加密策略</n-button>
+            <n-button quaternary @click="loadCrypto">重新读取</n-button>
+          </n-space>
+          <div v-if="cryptoState?.ssh_kex" class="ws-muted" style="margin-top: 12px">
+            当前 SSH KexAlgorithms：{{ cryptoState.ssh_kex }}
+          </div>
+        </n-tab-pane>
+
         <n-tab-pane name="logins" tab="登录记录">
           <n-button size="small" secondary style="margin-bottom: 10px" @click="loadLogins">刷新</n-button>
           <h4 class="sub">成功登录（last）</h4>
@@ -409,7 +544,8 @@ onMounted(async () => {
   margin-top: 4px;
 }
 .ov-bar,
-.fw-head {
+.fw-head,
+.crypto-caps {
   display: flex;
   align-items: center;
   gap: 18px;

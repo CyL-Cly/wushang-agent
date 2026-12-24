@@ -213,7 +213,7 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   s += "set -e\n";
   s += "[ \"$ISSUE_RC\" -eq 0 ] || [ \"$ISSUE_RC\" -eq 2 ] || exit \"$ISSUE_RC\"\n";
   s += "\"$ACME\" --install-cert ";
-  if (opt.keyType == "ec-256") s += "--ecc ";
+  if (isEcKeyType(opt.keyType)) s += "--ecc ";
   s += "-d " + util::shellEscapeArg(opt.domain) + " --key-file " +
        util::shellEscapeArg(outDir + "/privkey.pem") + " --fullchain-file " +
        util::shellEscapeArg(outDir + "/fullchain.pem") + " --reloadcmd " + util::shellEscapeArg(reloadCmd()) +
@@ -425,11 +425,26 @@ bool dueForRenewal(const std::string &domain, const CertInfo &info, int64_t now)
   return needsRenewal(info, now);
 }
 
+bool isSupportedKeyType(const std::string &keyType) {
+  return keyType == "ec-256" || keyType == "ec-384" || keyType == "rsa2048" || keyType == "rsa3072" ||
+         keyType == "rsa4096";
+}
+
+bool isPostQuantumKeyType(const std::string &keyType) {
+  return keyType == "ml-dsa-44" || keyType == "ml-dsa-65" || keyType == "ml-dsa-87";
+}
+
+bool isEcKeyType(const std::string &keyType) { return util::startsWith(keyType, "ec-"); }
+
 std::string issueOptionsError(const IssueOptions &opt) {
   std::string ca = normalizeCa(opt.ca);
   if (!isValidCa(ca)) return "不支持的 ACME 证书颁发机构";
   if (ca == "zerossl" && opt.staging) return "ZeroSSL 仅支持正式签发";
   if (ca == "google" && opt.staging) return "Google Trust Services 仅支持正式签发";
+  if (isPostQuantumKeyType(opt.keyType))
+    return "后量子证书（" + opt.keyType + "）尚未开放：公共 CA 还没有签发 ML-DSA / Merkle Tree 证书，"
+           "ACME 客户端也不支持对应 profile；请先使用 ECDSA P-384 或 RSA 3072";
+  if (!isSupportedKeyType(opt.keyType)) return "不支持的密钥类型";
   return {};
 }
 
@@ -459,7 +474,7 @@ IssueOptions issueFromPayload(const Json &p) {
   opt.accountId = p.at("account_id").str();
   opt.ca = normalizeCa(p.at("ca").str("letsencrypt"));
   opt.email = p.at("email").str();
-  opt.keyType = p.at("key_type").str("ec-256");
+  opt.keyType = p.at("key_type").str("ec-384");
   opt.staging = p.at("staging").asBool();
   opt.force = p.at("force").asBool();
   opt.applySites = p.at("apply_sites").asBool(true);

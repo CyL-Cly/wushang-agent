@@ -164,7 +164,7 @@ const issuer = reactive({
   domains: [] as string[],
   email: '',
   ca: 'letsencrypt',
-  keyType: 'ec-256',
+  keyType: 'ec-384',
   staging: false,
   force: false,
   applySites: true,
@@ -313,7 +313,7 @@ async function batchDeploy() {
 async function batchRenew() {
   if (!checked.value.length) return
   try {
-    const r = await certApi.renew({ ids: checked.value, key_type: 'ec-256' })
+    const r = await certApi.renew({ ids: checked.value, key_type: 'ec-384' })
     const created = Array.isArray(r) ? r : [r]
     message.success(`已为 ${created.length} 张证书创建续期任务`)
     checked.value = []
@@ -628,7 +628,9 @@ onMounted(async () => {
           <n-select
             v-model:value="issuer.keyType"
             :options="[
-              { label: 'ECC P-256（推荐）', value: 'ec-256' },
+              { label: 'ECC P-384（推荐）', value: 'ec-384' },
+              { label: 'ECC P-256', value: 'ec-256' },
+              { label: 'RSA 3072', value: 'rsa3072' },
               { label: 'RSA 2048', value: 'rsa2048' },
               { label: 'RSA 4096', value: 'rsa4096' },
             ]"

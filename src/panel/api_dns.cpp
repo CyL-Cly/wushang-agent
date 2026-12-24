@@ -1037,8 +1037,8 @@ Response dnsCertsIssue(Request &req) {
   base.accountId = accountId;
   base.email = email.empty() ? getSetting("dns_acme_email", "") : email;
   base.ca = body.contains("ca") ? ssl::normalizeCa(body.at("ca").str()) : ssl::defaultAcmeCa();
-  base.keyType = body.at("key_type").str("ec-256");
-  check(base.keyType == "ec-256" || base.keyType == "rsa2048" || base.keyType == "rsa4096", "不支持的密钥类型");
+  base.keyType = body.at("key_type").str("ec-384");
+  check(ssl::isSupportedKeyType(base.keyType) || ssl::isPostQuantumKeyType(base.keyType), "不支持的密钥类型");
   base.staging = body.at("staging").asBool();
   auto error = ssl::issueOptionsError(base);
   check(error.empty(), error);
@@ -1082,8 +1082,8 @@ Response dnsCertsRenew(Request &req) {
     ids.push_back(idOf(body, "id"));
   }
   check(!ids.empty(), "请选择要续期的证书");
-  std::string keyType = body.at("key_type").str("ec-256");
-  check(keyType == "ec-256" || keyType == "rsa2048" || keyType == "rsa4096", "不支持的密钥类型");
+  std::string keyType = body.at("key_type").str("ec-384");
+  check(ssl::isSupportedKeyType(keyType) || ssl::isPostQuantumKeyType(keyType), "不支持的密钥类型");
   bool hasCaOverride = body.contains("ca") && !util::trim(body.at("ca").str()).empty();
   std::string caOverride = hasCaOverride ? ssl::normalizeCa(body.at("ca").str()) : "";
   if (hasCaOverride) {
