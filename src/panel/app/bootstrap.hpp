@@ -18,6 +18,14 @@ struct PanelInfo {
   bool https = true;
 };
 
+// IPv6 access is on by default; "panel_ipv6=0" keeps the panel on IPv4 only.
+bool panelIpv6Enabled();
+// Address the HTTP server should actually listen on.
+// A wildcard listener ("" / "*" / "0.0.0.0") becomes the dual-stack socket "::"
+// when IPv6 is enabled, so both families reach the panel on the same port.
+// A concrete address, or an explicit --bind override, is always used verbatim.
+std::string effectivePanelBind(const std::string &bindOverride = "");
+
 // Picks a free random TCP port in [10000, 32000] (excluding browser-unsafe 10080).
 int pickRandomPanelPort(const std::string &bind = "0.0.0.0");
 // Returns the persisted panel port (1..65535), or 0 when unset or invalid.

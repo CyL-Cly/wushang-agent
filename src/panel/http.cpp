@@ -182,6 +182,13 @@ namespace {
 constexpr int kHandshakeTimeoutSec = 10;
 constexpr int64_t kIdleKeepAliveMs = 45000;
 constexpr size_t kWorkerStackBytes = 1024u * 1024u; // 1 MiB instead of 8 MiB glibc default
+// Absolute read limits. The per-read idle counter alone allows a client that
+// sends one byte every few seconds to hold a worker for as long as it likes.
+constexpr int64_t kHeadDeadlineMs = 15000;        // complete request head
+constexpr int64_t kBodyDeadlineMs = 120000;       // complete body of a normal API request
+constexpr int64_t kStreamBodyDeadlineMs = 1800000; // complete body of a streamed upload (30 min)
+constexpr int64_t kRateWindowMs = 10000;           // transfer-rate window
+constexpr size_t kMinBytesPerWindow = 10u * 1024u; // ~1 KiB/s average minimum
 
 bool spawnDetachedSmallStack(void *(*fn)(void *), void *arg) {
   pthread_attr_t attr;
@@ -210,38 +217,113 @@ bool acceptTls(Conn *conn, const std::atomic_bool &running) {
 struct ParsedHead {
   std::string method, target, version;
   std::map<std::string, std::string> headers;
+  // A request that repeats a framing header has two possible body boundaries;
+  // the panel must refuse it instead of silently picking the last value.
+  bool ambiguousFraming = false;
 };
 
 bool parseHead(const std::string &head, ParsedHead &out) {
   auto lines = util::splitLines(head);
   if (lines.empty()) return false;
   auto parts = util::split(lines[0], ' ');
-  if (parts.size() < 3) return false;
+  if (parts.size() != 3) return false;
   out.method = std::move(parts[0]);
   out.target = std::move(parts[1]);
   out.version = std::move(parts[2]);
   for (size_t i = 1; i < lines.size(); ++i) {
     auto c = lines[i].find(':');
-    if (c == std::string::npos) continue;
+    if (c == std::string::npos) return false;
     std::string k = util::lower(util::trim(lines[i].substr(0, c)));
     std::string v = util::trim(lines[i].substr(c + 1));
+    if (k == "content-length" || k == "transfer-encoding") {
+      if (out.headers.count(k)) out.ambiguousFraming = true;
+    }
     out.headers[std::move(k)] = std::move(v);
   }
   return true;
 }
 
-bool readMore(Conn *c, int &idle, int maxIdle = 30) {
+// Absolute read budget for one phase of a request.
+//
+// A per-read idle limit alone lets a client that dribbles one byte every few
+// seconds hold a worker forever, so every phase also has a wall-clock deadline
+// and a minimum average transfer rate.
+struct ReadBudget {
+  int64_t deadlineMs = 0;
+  int64_t windowStartMs = 0;
+  int64_t windowMs = 10000;
+  size_t windowBytes = 0;
+  size_t minBytesPerWindow = 0;
+  bool exceeded = false;
+
+  void start(int64_t nowMs, int64_t deadlineMs, int64_t windowMs = 10000, size_t minBytesPerWindow = 0) {
+    this->deadlineMs = nowMs + deadlineMs;
+    this->windowStartMs = nowMs;
+    this->windowMs = windowMs;
+    this->windowBytes = 0;
+    this->minBytesPerWindow = minBytesPerWindow;
+    this->exceeded = false;
+  }
+  bool onBytes(size_t n, int64_t nowMs) {
+    if (nowMs >= deadlineMs) {
+      exceeded = true;
+      return false;
+    }
+    windowBytes += n;
+    if (nowMs - windowStartMs >= windowMs) {
+      if (windowBytes < minBytesPerWindow) {
+        exceeded = true;
+        return false;
+      }
+      windowStartMs = nowMs;
+      windowBytes = 0;
+    }
+    return true;
+  }
+  bool onIdle(int64_t nowMs) {
+    if (nowMs >= deadlineMs) {
+      exceeded = true;
+      return false;
+    }
+    return true;
+  }
+};
+
+bool readMore(Conn *c, int &idle, ReadBudget &budget, int maxIdle = 30) {
   char tmp[8192];
   int n = c->readRaw(tmp, sizeof tmp);
+  int64_t nowMs = util::nowMs();
   if (n > 0) {
+    if (!budget.onBytes(size_t(n), nowMs)) return false;
     c->buf.append(tmp, size_t(n));
     idle = 0;
     return true;
   }
   if (n == -2) {
+    if (!budget.onIdle(nowMs)) return false;
     return ++idle <= maxIdle;
   }
   return false;
+}
+
+bool readExactBounded(Conn *c, char *outBuf, size_t len, ReadBudget &budget) {
+  size_t off = 0;
+  int stalls = 0;
+  while (off < len) {
+    int n = c->readRaw(outBuf + off, len - off);
+    int64_t nowMs = util::nowMs();
+    if (n > 0) {
+      if (!budget.onBytes(size_t(n), nowMs)) return false;
+      off += size_t(n);
+      stalls = 0;
+    } else if (n == -2) {
+      if (!budget.onIdle(nowMs)) return false;
+      if (++stalls > 120) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool writeFdAll(int fd, const char *data, size_t len) {
@@ -284,6 +366,9 @@ bool HttpServer::start(const std::string &bindAddr, int port, const std::string 
   std::string portStr = std::to_string(port);
   const char *node = bindAddr.empty() || bindAddr == "*" || bindAddr == "0.0.0.0" ? nullptr : bindAddr.c_str();
   if (bindAddr == "0.0.0.0") hints.ai_family = AF_INET;
+  // "::" is the dual-stack wildcard: IPv6 socket with IPV6_V6ONLY off below, so
+  // IPv4 clients keep reaching the panel on the same port.
+  else if (bindAddr == "::") hints.ai_family = AF_INET6;
   int rc = getaddrinfo(node, portStr.c_str(), &hints, &res);
   if (rc != 0) {
     err = std::string("getaddrinfo: ") + gai_strerror(rc);
@@ -614,17 +699,25 @@ void HttpServer::handleConn(Conn *c) {
   while (running_.load() && c->requests < 200) {
     int idle = 0;
     size_t headEnd = std::string::npos;
+    // The whole head must arrive within a fixed time and at a minimum rate: a
+    // client that keeps trickling bytes can no longer pin a worker indefinitely.
+    ReadBudget headBudget;
+    headBudget.start(util::nowMs(), kHeadDeadlineMs, kRateWindowMs, kMinBytesPerWindow);
+    auto dropConnection = [&](const char *statusLine) {
+      if (statusLine)
+        c->writeAll(std::string("HTTP/1.1 ") + statusLine + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      releaseConn();
+      delete c;
+    };
     while (true) {
       headEnd = c->buf.find("\r\n\r\n", c->bufOff);
       if (headEnd != std::string::npos) break;
       if (c->bufferedBytes() > 65536) {
-        releaseConn();
-        delete c;
+        dropConnection("431 Request Header Fields Too Large");
         return;
       }
-      if (!readMore(c, idle)) {
-        releaseConn();
-        delete c;
+      if (!readMore(c, idle, headBudget)) {
+        dropConnection(headBudget.exceeded ? "408 Request Timeout" : nullptr);
         return;
       }
     }
@@ -633,7 +726,10 @@ void HttpServer::handleConn(Conn *c) {
     c->compactBuf();
 
     ParsedHead ph;
-    if (!parseHead(head, ph)) break;
+    if (!parseHead(head, ph) || ph.ambiguousFraming || (ph.version != "HTTP/1.1" && ph.version != "HTTP/1.0")) {
+      dropConnection("400 Bad Request");
+      return;
+    }
     ++c->requests;
 
     Request req;
@@ -668,6 +764,16 @@ void HttpServer::handleConn(Conn *c) {
       }
       hasLength = true;
     }
+    // Refuse every framing a proxy could read differently: an unknown transfer
+    // coding, or Content-Length together with Transfer-Encoding.
+    if (!te.empty() && te != "chunked") {
+      c->writeAll(std::string("HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+      break;
+    }
+    if (!te.empty() && hasLength) {
+      c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+      break;
+    }
 
     bool streamToDisk = false;
     std::string streamTmpDir;
@@ -682,6 +788,30 @@ void HttpServer::handleConn(Conn *c) {
                           "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         c->writeAll(out);
         if (!preReject.body.empty()) c->writeAll(preReject.body);
+        break;
+      }
+    }
+
+    // Streamed uploads use their own quota so a handful of large transfers can
+    // never take every worker and starve ordinary requests or health checks.
+    struct StreamSlotGuard {
+      std::atomic_size_t *counter;
+      bool held = false;
+      ~StreamSlotGuard() {
+        if (held) counter->fetch_sub(1, std::memory_order_relaxed);
+      }
+    } streamSlot{&activeStreams_};
+    if (streamToDisk) {
+      size_t cur = activeStreams_.load(std::memory_order_relaxed);
+      while (true) {
+        if (cur >= maxStreams_) break;
+        if (activeStreams_.compare_exchange_weak(cur, cur + 1, std::memory_order_relaxed)) {
+          streamSlot.held = true;
+          break;
+        }
+      }
+      if (!streamSlot.held) {
+        c->writeAll(std::string("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         break;
       }
     }
@@ -721,6 +851,10 @@ void HttpServer::handleConn(Conn *c) {
       return true;
     };
 
+    ReadBudget bodyBudget;
+    bodyBudget.start(util::nowMs(), streamToDisk ? kStreamBodyDeadlineMs : kBodyDeadlineMs, kRateWindowMs,
+                     kMinBytesPerWindow);
+
     if (te == "chunked") {
       bool badChunk = false;
       bool tooLarge = false;
@@ -731,10 +865,9 @@ void HttpServer::handleConn(Conn *c) {
             badChunk = true;
             break;
           }
-          if (!readMore(c, idle)) {
+          if (!readMore(c, idle, bodyBudget)) {
             if (outFd >= 0) ::close(outFd);
-            releaseConn();
-            delete c;
+            dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
             return;
           }
         }
@@ -768,10 +901,9 @@ void HttpServer::handleConn(Conn *c) {
                 badChunk = true;
                 break;
               }
-              if (!readMore(c, idle)) {
+              if (!readMore(c, idle, bodyBudget)) {
                 if (outFd >= 0) ::close(outFd);
-                releaseConn();
-                delete c;
+                dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
                 return;
               }
               continue;
@@ -788,22 +920,46 @@ void HttpServer::handleConn(Conn *c) {
           tooLarge = true;
           break;
         }
-        while (c->bufferedBytes() < chunk + 2) {
-          if (!readMore(c, idle)) {
+        // Consume the chunk in segments instead of waiting for the whole chunk
+        // plus its terminator: a single large chunk must not be buffered in
+        // memory before it reaches the disk.
+        size_t remaining = chunk;
+        while (remaining > 0) {
+          size_t avail = c->bufferedBytes();
+          if (avail == 0) {
+            if (!readMore(c, idle, bodyBudget)) {
+              if (outFd >= 0) ::close(outFd);
+              dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
+              return;
+            }
+            continue;
+          }
+          size_t take = std::min(avail, remaining);
+          if (!appendBody(c->buf.data() + c->bufOff, take)) {
             if (outFd >= 0) ::close(outFd);
+            c->writeAll(std::string("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             releaseConn();
             delete c;
             return;
           }
+          c->bufOff += take;
+          c->compactBuf();
+          remaining -= take;
         }
-        if (!appendBody(c->buf.data() + c->bufOff, chunk)) {
-          if (outFd >= 0) ::close(outFd);
-          c->writeAll(std::string("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-          releaseConn();
-          delete c;
-          return;
+        // The chunk must be followed by exactly CRLF; skipping two bytes blindly
+        // lets a proxy and the panel disagree about where the next chunk starts.
+        while (c->bufferedBytes() < 2) {
+          if (!readMore(c, idle, bodyBudget)) {
+            if (outFd >= 0) ::close(outFd);
+            dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
+            return;
+          }
         }
-        c->bufOff += chunk + 2;
+        if (c->buf[c->bufOff] != '\r' || c->buf[c->bufOff + 1] != '\n') {
+          badChunk = true;
+          break;
+        }
+        c->bufOff += 2;
         c->compactBuf();
       }
       if (outFd >= 0) {
@@ -839,7 +995,7 @@ void HttpServer::handleConn(Conn *c) {
         bool ok = true;
         while (remaining > 0) {
           size_t want = std::min(remaining, sizeof sbuf);
-          if (!c->readExact(sbuf, want) || !writeFdAll(outFd, sbuf, want)) {
+          if (!readExactBounded(c, sbuf, want, bodyBudget) || !writeFdAll(outFd, sbuf, want)) {
             ok = false;
             break;
           }
@@ -848,8 +1004,7 @@ void HttpServer::handleConn(Conn *c) {
         ::close(outFd);
         outFd = -1;
         if (!ok) {
-          releaseConn();
-          delete c;
+          dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
           return;
         }
       } else {
@@ -860,9 +1015,8 @@ void HttpServer::handleConn(Conn *c) {
         if (remaining > 0) {
           size_t old = req.body.size();
           req.body.resize(old + remaining);
-          if (!c->readExact(req.body.data() + old, remaining)) {
-            releaseConn();
-            delete c;
+          if (!readExactBounded(c, req.body.data() + old, remaining, bodyBudget)) {
+            dropConnection(bodyBudget.exceeded ? "408 Request Timeout" : nullptr);
             return;
           }
         }

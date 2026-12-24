@@ -339,8 +339,12 @@ HealthResult defaultProbe(const std::string &proto, const std::string &ip, int p
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(timeoutSec));
   curl_easy_setopt(c, CURLOPT_TIMEOUT, long(timeoutSec));
-  curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+  // Certificate validation stays on by default: a failover decision that only
+  // proves "something answers on port 443" can move traffic to an impostor.
+  // The explicit opt-out exists only for self-signed / connectivity-only checks.
+  bool verifyTls = util::lower(getSetting("dns_probe_verify_tls", "1")) != "0";
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, verifyTls ? 1L : 0L);
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, verifyTls ? 2L : 0L);
   curl_easy_setopt(c, CURLOPT_USERAGENT, "WushangPanel-HealthCheck/1.0");
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, probeWrite);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
@@ -352,7 +356,17 @@ HealthResult defaultProbe(const std::string &proto, const std::string &ip, int p
   out.latencyMs = int(util::nowMs() - start);
   out.statusCode = int(status);
   if (rc != CURLE_OK) {
-    out.error = std::string("请求失败：") + curl_easy_strerror(rc);
+    switch (rc) {
+    case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_CACERT_BADFILE:
+    case CURLE_SSL_CERTPROBLEM:
+    case CURLE_SSL_CONNECT_ERROR:
+      out.error = std::string("TLS 校验失败：") + curl_easy_strerror(rc);
+      break;
+    default:
+      out.error = std::string("请求失败：") + curl_easy_strerror(rc);
+      break;
+    }
     return out;
   }
   if (!statusMatches(expectStatus, int(status))) {

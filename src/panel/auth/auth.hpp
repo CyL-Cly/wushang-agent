@@ -1,5 +1,7 @@
 #pragma once
 #include "http.hpp"
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,28 @@ void invalidateSessionCache();
 void pruneExpiredSessions(int64_t now = 0);
 int64_t sessionTimeout();
 int64_t sessionIdle();
+
+// ------------------------- live connections -------------------------
+// A long-lived connection (the WebSocket terminal) keeps the privileges it had
+// when it was opened, so it registers the session that authorized it. Revoking
+// that session - logout, session revoke, password change, disable, demotion -
+// signals the connection immediately instead of leaving a privileged stream
+// alive until the client disconnects.
+struct LiveSession {
+  int wakeFd = -1; // eventfd; becomes readable once the session is no longer valid
+  std::shared_ptr<std::atomic_bool> revoked;
+  std::string tokenHash;
+  std::string user;
+};
+std::shared_ptr<LiveSession> registerLiveSession(const std::string &token, const std::string &user);
+void unregisterLiveSession(const std::shared_ptr<LiveSession> &live);
+// Closes every live connection of one user (used when the account is disabled,
+// deleted, demoted or its password is reset).
+void closeUserLiveSessions(const std::string &user);
+// Re-checks a session against the database, bypassing the in-process cache.
+// Returns false when it expired, was revoked, went idle, or the user was
+// disabled; `role` receives the current role so a demotion can be detected.
+bool revalidateSession(const std::string &token, const std::string &user, std::string &role);
 
 // ------------------------- guards -------------------------
 // Router guard: validates the session, enforces CSRF header and role limits.

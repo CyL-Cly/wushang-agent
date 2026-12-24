@@ -111,6 +111,10 @@ private:
   size_t maxStreamBody_ = 512u << 20; // 512 MiB for streamed file uploads
   size_t maxConnections_ = 128;
   size_t maxWorkers_ = 8;
+  // Streamed uploads get their own small quota so a few large transfers can
+  // never occupy every worker and starve logins, monitoring or health checks.
+  size_t maxStreams_ = 2;
+  std::atomic_size_t activeStreams_{0};
 
   std::mutex poolMu_;
   std::condition_variable poolCv_;

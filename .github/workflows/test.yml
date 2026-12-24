@@ -9,15 +9,20 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to immutable commit SHAs so a moved tag cannot change
+      # the build environment. Refresh with: gh api repos/<owner>/<repo>/commits/<tag> -q .sha
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: python3 tests/release_platforms.py
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.24.0
           cache: 'npm'
           cache-dependency-path: panel-web/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev libargon2-dev
       - run: npm ci
+        working-directory: panel-web
+      - name: Production dependency audit (panel web)
+        run: npm audit --omit=dev --audit-level=high
         working-directory: panel-web
       - run: npm run build
         working-directory: panel-web
@@ -28,12 +33,60 @@ jobs:
           PYTHONPATH=build/linux /usr/bin/python3 tests/process_control.py build/linux/wushang-agent
           /usr/bin/python3 tests/reconnect.py build/linux/wushang-agent
           /usr/bin/python3 tests/multi.py build/linux/wushang-agent
+  linux-sanitizers:
+    name: linux ASan + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev libargon2-dev
+      - run: sha256sum -c protocol/SHA256SUMS
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+          cache: 'npm'
+          cache-dependency-path: panel-web/package-lock.json
+      - run: npm ci
+        working-directory: panel-web
+      - run: npm run build
+        working-directory: panel-web
+      - run: cmake --preset linux-asan
+      - run: cmake --build build/linux-asan --parallel 2
+      # Leak detection stays off until the existing baseline is clean; memory
+      # errors and undefined behaviour still fail the job.
+      - run: ctest --test-dir build/linux-asan --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+  linux-tsan:
+    name: linux TSan (advisory)
+    runs-on: ubuntu-24.04
+    # Advisory until the data-race baseline is clean: findings are reported but
+    # do not block merges.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev libargon2-dev
+      - run: sha256sum -c protocol/SHA256SUMS
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+          cache: 'npm'
+          cache-dependency-path: panel-web/package-lock.json
+      - run: npm ci
+        working-directory: panel-web
+      - run: npm run build
+        working-directory: panel-web
+      - run: cmake --preset linux-tsan
+      - run: cmake --build build/linux-tsan --parallel 2
+      - run: ctest --test-dir build/linux-tsan --output-on-failure
+        env:
+          TSAN_OPTIONS: halt_on_error=0:second_deadlock_stack=1
   windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: cache vcpkg binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
           key: vcpkg-x64-windows-static-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}

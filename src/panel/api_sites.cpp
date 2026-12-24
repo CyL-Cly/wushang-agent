@@ -1271,13 +1271,20 @@ bool installSiteCertPair(const std::string &siteName, const std::string &cert, c
     return false;
   }
   util::FileBackup oldCert = util::backupFile(liveCert), oldKey = util::backupFile(liveKey);
+  if (oldCert.failed || oldKey.failed) {
+    cleanupStage();
+    err = "无法备份现有证书：" + (oldCert.failed ? oldCert.error : oldKey.error);
+    return false;
+  }
   bool movedCert = ::rename(stageCert.c_str(), liveCert.c_str()) == 0;
   bool movedKey = movedCert && ::rename(stageKey.c_str(), liveKey.c_str()) == 0;
   if (!movedCert || !movedKey) {
-    util::restoreFile(liveCert, oldCert, 0644);
-    util::restoreFile(liveKey, oldKey, 0600);
+    std::string certErr, keyErr;
+    bool certRestored = util::restoreFile(liveCert, oldCert, 0644, &certErr);
+    bool keyRestored = util::restoreFile(liveKey, oldKey, 0600, &keyErr);
     cleanupStage();
     err = writeError;
+    if (!certRestored || !keyRestored) err += "；回滚失败：" + (certRestored ? keyErr : certErr);
     return false;
   }
   ::chmod(liveKey.c_str(), 0600);

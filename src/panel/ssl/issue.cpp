@@ -737,6 +737,13 @@ bool deployToPanel(const std::string &domain, std::string &err) {
     return false;
   }
   util::FileBackup oldCert = util::backupFile(certPath), oldKey = util::backupFile(keyPath);
+  if (oldCert.failed || oldKey.failed) {
+    std::error_code rmEc;
+    fs::remove(certTmp, rmEc);
+    fs::remove(keyTmp, rmEc);
+    err = "无法备份现有面板证书：" + (oldCert.failed ? oldCert.error : oldKey.error);
+    return false;
+  }
   std::error_code ec;
   fs::rename(certTmp, certPath, ec);
   if (ec) {
@@ -750,8 +757,11 @@ bool deployToPanel(const std::string &domain, std::string &err) {
     err = "写入面板私钥失败：" + ec.message();
     fs::remove(keyTmp, ec);
     // Roll the certificate back so the panel does not pair a new cert with the old key.
-    util::restoreFile(certPath, oldCert, 0644);
-    util::restoreFile(keyPath, oldKey, 0600);
+    std::string certErr, keyErr;
+    bool certRestored = util::restoreFile(certPath, oldCert, 0644, &certErr);
+    bool keyRestored = util::restoreFile(keyPath, oldKey, 0600, &keyErr);
+    if (!certRestored || !keyRestored)
+      err += "；回滚失败：" + (certRestored ? keyErr : certErr);
     return false;
   }
   setSetting("panel_cert_file", certPath);

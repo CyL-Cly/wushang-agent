@@ -26,7 +26,7 @@ const form = reactive<Record<string, any>>({
   panel_name: '',
   panel_bind: '',
   panel_port: 8888,
-  panel_ipv6: '0',
+  panel_ipv6: '1',
   panel_https: '1',
   panel_domain: '',
   panel_cert_file: '',
@@ -158,7 +158,7 @@ onMounted(load)
             <n-form-item label="启用 HTTPS" feedback="关闭后仅允许本机通过 127.0.0.1 或 ::1 访问">
               <n-switch :value="form.panel_https === '1'" @update:value="(v: boolean) => (form.panel_https = v ? '1' : '0')" />
             </n-form-item>
-            <n-form-item label="启用 IPv6 监听">
+            <n-form-item label="启用 IPv6 监听" feedback="默认开启：监听地址为 0.0.0.0 时使用双栈监听，IPv4 与 IPv6 均可访问；关闭后仅监听 IPv4">
               <n-switch :value="form.panel_ipv6 === '1'" @update:value="(v: boolean) => (form.panel_ipv6 = v ? '1' : '0')" />
             </n-form-item>
             <n-form-item label="绑定域名（可选，访问面板时需使用该域名）">

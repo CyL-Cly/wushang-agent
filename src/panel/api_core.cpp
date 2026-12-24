@@ -86,6 +86,7 @@ Response deleteUser(Request &req) {
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   db().insert("DELETE FROM users WHERE id=?", {std::to_string(id)});
   auth::invalidateSessionCache();
+  auth::closeUserLiveSessions(rows[0].get("name"));
   auditLog("user.delete", rows[0].get("name"), "ok", "", &req);
   return Response::ok();
 }
@@ -101,6 +102,8 @@ Response updateUser(Request &req) {
     db().insert("UPDATE users SET disabled=? WHERE id=?", {disabled ? "1" : "0", id});
     if (disabled) db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
     auth::invalidateSessionCache();
+    // An open terminal must not survive a disabled account.
+    auth::closeUserLiveSessions(rows[0].get("name"));
     auditLog("user.update", rows[0].get("name"), "ok", disabled ? "禁用账号" : "启用账号", &req);
   }
   if (body.contains("role")) {
@@ -111,6 +114,8 @@ Response updateUser(Request &req) {
     }
     db().insert("UPDATE users SET role=? WHERE id=?", {role, id});
     auth::invalidateSessionCache();
+    // A demotion ends the privileged streams this account already opened.
+    auth::closeUserLiveSessions(rows[0].get("name"));
     auditLog("user.update", rows[0].get("name"), "ok", "role=" + role, &req);
   }
   return Response::ok();
@@ -127,6 +132,7 @@ Response resetUserPassword(Request &req) {
               {hashPassword(pw), std::to_string(util::nowSec()), req.param("id")});
   db().insert("DELETE FROM auth_sessions WHERE user=?", {rows[0].get("name")});
   auth::invalidateSessionCache();
+  auth::closeUserLiveSessions(rows[0].get("name"));
   auditLog("user.password", rows[0].get("name"), "ok", "管理员重置密码", &req);
   return Response::ok();
 }
@@ -213,7 +219,7 @@ Response settingsSet(Request &req) {
     if (!port.empty()) portNum = std::stoi(port);
   } catch (...) {
   }
-  data["url"] = panelUrl(bind, portNum, getSetting("panel_https", "1") != "0", false);
+  data["url"] = panelUrl(effectivePanelBind(), portNum, getSetting("panel_https", "1") != "0", false);
   auditLog("settings.update", "panel", "ok", "", &req);
   return Response::ok(data);
 }

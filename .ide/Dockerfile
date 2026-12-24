@@ -1,7 +1,9 @@
 # 云原生开发 / 编译环境镜像
 # 基础镜像沿用 CNB 默认开发环境（含 code-server、sshd、zsh、node 24），
 # 在其上补齐 wushang-agent 的 Linux 构建依赖。
-FROM cnbcool/default-dev-env:latest
+# 基础镜像按 digest 固定，避免上游 latest 漂移导致构建环境不可复现。
+# 刷新方式：docker buildx imagetools inspect cnbcool/default-dev-env:latest
+FROM cnbcool/default-dev-env@sha256:b6ca7c88d9c399fb6edfb6bb65ae29650eabfad43a2618ea2c418fb7d825117e
 
 SHELL ["/bin/bash", "-lc"]
 

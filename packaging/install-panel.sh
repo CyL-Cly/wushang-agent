@@ -7,9 +7,70 @@ fail() {
   exit 1
 }
 
+base=https://cnb.cool/runner_action/wushang-agent/-/releases/latest/download
+platform=linux-amd64
+archive=wushang-agent-$platform.tar.gz
+manifest=wushang-agent-$platform.archive.manifest
+
+# Release signing key (Ed25519). Must stay identical to src/app/update.cpp.
+release_pubkey='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAq5BQEbUjGyZ+h2XFjAE969nTQhdW7aWZ/HoE9CnTZJg=
+-----END PUBLIC KEY-----'
+
 download() {
-  curl -q -fsSL --proto '=https' --retry 2 --connect-timeout 15 --max-time 300 \
-    "$base/$1" -o "$1"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 2 \
+    --connect-timeout 15 --max-time 600 "$base/$1" -o "$1"
+}
+
+# Authenticate the archive with the pinned release key *before* anything is
+# unpacked or executed. The manifest is 64 raw signature bytes followed by
+# "wushang-archive-v1 <platform> <version> <size> <sha256>".
+verify_release() {
+  manifest_bytes=$(wc -c < "$manifest" | tr -d ' ')
+  [ "$manifest_bytes" -gt 64 ] && [ "$manifest_bytes" -le 512 ] || fail '发布签名清单无效。'
+  dd if="$manifest" of=manifest.sig bs=1 count=64 2>/dev/null
+  dd if="$manifest" of=manifest.meta bs=1 skip=64 2>/dev/null
+  printf '%s\n' "$release_pubkey" > release-pub.pem
+  openssl pkeyutl -verify -rawin -pubin -inkey release-pub.pem -in manifest.meta -sigfile manifest.sig >/dev/null 2>&1 ||
+    fail '发布签名校验失败，拒绝安装（需要支持 Ed25519 的 OpenSSL 3.0+）。'
+  set -- $(cat manifest.meta)
+  [ "$#" -eq 5 ] || fail '发布签名清单格式错误。'
+  [ "$1" = wushang-archive-v1 ] || fail '发布签名清单类型不符。'
+  [ "$2" = "$platform" ] || fail '发布签名清单属于其它平台。'
+  case "$3" in ''|*[!0-9.]*) fail '发布版本号格式错误。' ;; esac
+  case "$4" in ''|*[!0-9]*) fail '安装包大小格式错误。' ;; esac
+  case "$5" in ''|*[!0-9a-f]*) fail '安装包校验值格式错误。' ;; esac
+  [ "${#5}" -eq 64 ] || fail '安装包校验值格式错误。'
+  [ "$4" = "$(wc -c < "$archive" | tr -d ' ')" ] || fail '安装包大小与签名清单不一致。'
+  [ "$5" = "$(sha256sum "$archive" | cut -d' ' -f1)" ] || fail '安装包校验值与签名清单不一致。'
+}
+
+# Reject archives that could write outside the extraction directory, carry links
+# or exceed the unpacked size budget, before a single byte is extracted.
+check_listing() {
+  while IFS= read -r entry; do
+    case "$entry" in
+      /*|*..*) fail "安装包包含不安全路径：$entry" ;;
+      ./*) entry=${entry#./} ;;
+    esac
+    case "$entry" in
+      ''|*/) ;;
+      */*) fail "安装包包含嵌套路径：$entry" ;;
+      *) ;;
+    esac
+  done < "$1"
+  awk '
+    { type = substr($1, 1, 1); total += $3 + 0;
+      if (type != "-" && type != "d") { printf "不安全的条目类型：%s\n", $0; exit 1 } }
+    END { if (total > 536870912) { printf "安装包解压后过大：%d 字节\n", total; exit 1 } }
+  ' "$2" || fail '安装包结构不安全。'
+}
+
+inspect_archive() {
+  tar -tzf "$archive" > archive.list 2>/dev/null || fail '无法读取安装包目录。'
+  [ -s archive.list ] || fail '安装包为空。'
+  tar -tzvf "$archive" > archive.verbose 2>/dev/null || fail '无法检查安装包结构。'
+  check_listing archive.list archive.verbose
 }
 
 main() {
@@ -29,16 +90,11 @@ main() {
   trap 'cd / && rm -rf "$work"' EXIT
   trap 'exit 1' HUP INT TERM
   cd "$work"
-  base=https://cnb.cool/runner_action/wushang-agent/-/releases/latest/download
-  archive=wushang-agent-linux-amd64.tar.gz
   echo '正在下载无伤 Linux 服务器管理面板最新正式版…'
-  download SHA256SUMS
+  download "$manifest"
   download "$archive"
-  # Check only this archive, never arbitrary paths from the multi-platform list.
-  digest=$(awk -v name="$archive" '$2 == name { print $1 }' SHA256SUMS)
-  case "$digest" in *[!0-9a-fA-F]*) fail '发布清单中的 SHA-256 格式错误。' ;; esac
-  [ "${#digest}" -eq 64 ] || fail '发布清单中缺少有效的 Linux 安装包校验值。'
-  printf '%s  %s\n' "$digest" "$archive" | sha256sum -c - || fail '安装包校验失败，请稍后重试。'
+  verify_release
+  inspect_archive
 
   mkdir package
   tar -xzf "$archive" --no-same-owner -C package

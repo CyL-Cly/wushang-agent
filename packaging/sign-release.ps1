@@ -38,7 +38,23 @@ try {
         $signature = [IO.File]::ReadAllBytes("$work\sig")
         if ($signature.Length -ne 64) { throw 'Unexpected signature size' }
         [IO.File]::WriteAllBytes("$stem.manifest", ($signature + $metadata))
-        foreach ($file in $archive,"$stem.bin","$stem.manifest") {
+
+        # Signed manifest for the install archive itself: first-install bootstraps
+        # must authenticate the package before unpacking it, and the .bin
+        # manifest above only covers the extracted executable.
+        $archiveSize = (Get-Item -LiteralPath $archive).Length
+        $archiveHash = (Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant()
+        $archiveMetadata = $ascii.GetBytes("wushang-archive-v1 $platform $Version $archiveSize $archiveHash" + [char]10)
+        [IO.File]::WriteAllBytes("$work\archive-metadata", $archiveMetadata)
+        & $OpenSSL pkeyutl -sign -rawin -inkey $key -in "$work\archive-metadata" -out "$work\archive-sig"
+        if ($LASTEXITCODE) { throw "Archive signing failed for $platform" }
+        & $OpenSSL pkeyutl -verify -rawin -pubin -inkey "$work\public.pem" -in "$work\archive-metadata" -sigfile "$work\archive-sig" | Out-Null
+        if ($LASTEXITCODE) { throw "Archive signature verification failed for $platform" }
+        $archiveSignature = [IO.File]::ReadAllBytes("$work\archive-sig")
+        if ($archiveSignature.Length -ne 64) { throw 'Unexpected archive signature size' }
+        [IO.File]::WriteAllBytes("$stem.archive.manifest", ($archiveSignature + $archiveMetadata))
+
+        foreach ($file in $archive, "$stem.bin", "$stem.manifest", "$stem.archive.manifest") {
             (Get-FileHash $file).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($file)
         }
     }

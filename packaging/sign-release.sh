@@ -5,7 +5,10 @@
 #   * 私钥公钥必须与 src/app/update.cpp 内嵌公钥一致
 #   * 版本号必须与 packaging/versions.json 的目标平台版本 一致
 #   * metadata = "wushang-v1 <platform> <version> <size> <sha256>\n"
-#   * manifest = 64 字节 Ed25519 签名 + metadata
+#   * manifest = 64 字节 Ed25519 签名 + metadata（覆盖 .bin，自动更新使用）
+#   * archive metadata = "wushang-archive-v1 <platform> <version> <size> <sha256>\n"
+#   * <stem>.archive.manifest = 64 字节签名 + archive metadata（覆盖安装包，
+#     首次安装脚本在解包前校验）
 #
 # 用法：
 #   sh packaging/sign-release.sh --version 2.1.6 --platforms linux-amd64,openwrt-25.12-arm64
@@ -98,10 +101,22 @@ for platform in "${list[@]}"; do
 
   cat "$work/sig" "$work/metadata" > "$stem.manifest"
 
-  for file in "$archive" "$stem.bin" "$stem.manifest"; do
+  # Signed manifest for the install archive itself. First-install bootstraps must
+  # authenticate the package before unpacking it, and the .bin manifest above
+  # only covers the extracted executable.
+  archive_size="$(stat -c %s "$archive")"
+  archive_hash="$(sha256sum "$archive" | cut -d' ' -f1)"
+  printf 'wushang-archive-v1 %s %s %s %s\n' "$platform" "$version" "$archive_size" "$archive_hash" > "$work/archive-metadata"
+  "$openssl_bin" pkeyutl -sign -rawin -inkey "$key_path" -in "$work/archive-metadata" -out "$work/archive-sig"
+  "$openssl_bin" pkeyutl -verify -rawin -pubin -inkey "$work/public.pem" -in "$work/archive-metadata" \
+    -sigfile "$work/archive-sig" > /dev/null
+  [ "$(stat -c %s "$work/archive-sig")" -eq 64 ] || { echo "unexpected archive signature size" >&2; exit 1; }
+  cat "$work/archive-sig" "$work/archive-metadata" > "$stem.archive.manifest"
+
+  for file in "$archive" "$stem.bin" "$stem.manifest" "$stem.archive.manifest"; do
     checksums="${checksums}$(sha256sum "$file" | cut -d' ' -f1)  $(basename "$file")\n"
   done
-  echo "signed $platform ($size bytes, $hash)"
+  echo "signed $platform ($size bytes, $hash; archive $archive_size bytes, $archive_hash)"
 done
 
 # 只写本次签名覆盖到的文件；与其它流水线合并由 packaging/cnb-release.py 负责。

@@ -1,3 +1,9 @@
+# 镜像固定策略：
+#   * 公共基础镜像（cnbcool/default-dev-env）已按 digest 固定，见 .ide/Dockerfile*。
+#   * 自建镜像 dev-env / openwrt-sdk 目前仍用 :latest。它们的 digest 只能从
+#     CNB 私有制品库取得；拿到后请改成
+#     ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env@sha256:<digest>，
+#     并在重建镜像的流水线里记录新的 digest。
 .linux-build: &linux-build
   name: linux-panel-build
   # 构建环境使用自定义镜像（.ide/Dockerfile），已预装 cmake/ninja/gcc/protobuf/libwebsockets 等依赖
@@ -9,6 +15,8 @@
         set -e
         cd panel-web
         npm ci --registry=https://mirrors.cloud.tencent.com/npm/
+        # 生产依赖漏洞门禁：审计端点必须走官方 registry（镜像源未实现 audit 接口）。
+        npm audit --omit=dev --audit-level=high --registry="${NPM_AUDIT_REGISTRY:-https://registry.npmjs.org}"
         npm run build
     - name: build-test
       script: |
@@ -70,6 +78,7 @@
         set -e
         cd panel-web
         npm ci --registry=https://mirrors.cloud.tencent.com/npm/
+        npm audit --omit=dev --audit-level=high --registry="${NPM_AUDIT_REGISTRY:-https://registry.npmjs.org}"
         npm run build
     - name: build linux package
       script: |
@@ -84,6 +93,13 @@
         set -e
         version="$(sh packaging/release-version.sh linux-amd64)"
         bash packaging/sign-release.sh --version "$version" --platforms linux-amd64
+    - name: sbom
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh linux-amd64)"
+        python3 packaging/sbom.py --platform linux-amd64 --version "$version" \
+          --dir "dist/v$version" --tag "linux-v$version" \
+          --image "${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/dev-env:latest"
     - name: publish
       script: |
         set -e
@@ -135,6 +151,13 @@
         set -e
         version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
         bash packaging/sign-release.sh --version "$version" --platforms openwrt-25.12-arm64
+    - name: sbom
+      script: |
+        set -e
+        version="$(sh packaging/release-version.sh openwrt-25.12-arm64)"
+        python3 packaging/sbom.py --platform openwrt-25.12-arm64 --version "$version" \
+          --dir "dist/v$version" --tag "openwrt-v$version" \
+          --image "${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/openwrt-sdk:latest"
     - name: publish
       script: |
         set -e
@@ -183,7 +206,8 @@
           echo "===== docker version ====="
           docker version
           echo "===== docker pull base image ====="
-          docker pull cnbcool/default-dev-env:latest
+          # 基础镜像按 digest 固定（与 .ide/Dockerfile.openwrt 保持一致）。
+          docker pull cnbcool/default-dev-env@sha256:b6ca7c88d9c399fb6edfb6bb65ae29650eabfad43a2618ea2c418fb7d825117e
         } > /tmp/openwrt-image.log 2>&1 || {
           echo "===== base image pull failed (tail) ====="
           tail -n 60 /tmp/openwrt-image.log

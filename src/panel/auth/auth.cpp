@@ -7,9 +7,13 @@
 #include "util.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace panel::auth {
@@ -32,6 +36,67 @@ struct CachedSession {
 std::mutex g_sessCacheMu;
 std::unordered_map<std::string, CachedSession> g_sessCache;
 std::once_flag g_sessHookOnce;
+
+// Bumped on every revocation and cache invalidation. A session lookup captures
+// it before querying the database and refuses to publish its result when the
+// epoch moved, so a revoke that lands between query and cache insert can never
+// be undone by backfilling a stale row.
+std::atomic<uint64_t> g_sessEpoch{0};
+
+void bumpSessionEpoch() { g_sessEpoch.fetch_add(1, std::memory_order_seq_cst); }
+
+// Live connections keyed by session token hash.
+std::mutex g_liveMu;
+std::unordered_map<std::string, std::vector<std::weak_ptr<LiveSession>>> g_live;
+
+void signalLive(const std::vector<std::weak_ptr<LiveSession>> &entries) {
+  for (auto &weak : entries) {
+    auto live = weak.lock();
+    if (!live) continue;
+    live->revoked->store(true);
+    if (live->wakeFd >= 0) {
+      uint64_t one = 1;
+      ssize_t written = ::write(live->wakeFd, &one, sizeof one);
+      (void)written;
+    }
+  }
+}
+
+void closeLiveForHash(const std::string &hash) {
+  std::vector<std::weak_ptr<LiveSession>> entries;
+  {
+    std::lock_guard lk(g_liveMu);
+    auto it = g_live.find(hash);
+    if (it == g_live.end()) return;
+    entries = it->second;
+  }
+  signalLive(entries);
+}
+
+void closeLiveForUser(const std::string &user, const std::string &keepHash) {
+  std::vector<std::weak_ptr<LiveSession>> entries;
+  {
+    std::lock_guard lk(g_liveMu);
+    for (auto &[hash, vec] : g_live) {
+      if (!keepHash.empty() && hash == keepHash) continue;
+      for (auto &weak : vec) {
+        auto live = weak.lock();
+        if (live && live->user == user) entries.push_back(weak);
+      }
+    }
+  }
+  signalLive(entries);
+}
+
+void closeAllLive() {
+  std::vector<std::weak_ptr<LiveSession>> entries;
+  {
+    std::lock_guard lk(g_liveMu);
+    for (auto &[hash, vec] : g_live)
+      for (auto &weak : vec) entries.push_back(weak);
+  }
+  signalLive(entries);
+}
 
 void ensureSessionHooks() {
   std::call_once(g_sessHookOnce, [] {
@@ -232,8 +297,11 @@ std::string createSession(const std::string &user, const Request &req) {
 }
 
 void invalidateSessionCache() {
-  std::lock_guard lk(g_sessCacheMu);
-  g_sessCache.clear();
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    g_sessCache.clear();
+  }
+  bumpSessionEpoch();
 }
 
 void pruneExpiredSessions(int64_t now) {
@@ -242,11 +310,19 @@ void pruneExpiredSessions(int64_t now) {
     db().insert("DELETE FROM auth_sessions WHERE expires < ?", {std::to_string(now)});
   } catch (...) {
   }
-  std::lock_guard lk(g_sessCacheMu);
-  for (auto it = g_sessCache.begin(); it != g_sessCache.end();) {
-    if (it->second.expires < now) it = g_sessCache.erase(it);
-    else ++it;
+  bool erased = false;
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    for (auto it = g_sessCache.begin(); it != g_sessCache.end();) {
+      if (it->second.expires < now) {
+        it = g_sessCache.erase(it);
+        erased = true;
+      } else {
+        ++it;
+      }
+    }
   }
+  if (erased) bumpSessionEpoch();
 }
 
 Session sessionFromRequest(const Request &req) {
@@ -277,9 +353,13 @@ Session sessionFromRequest(const Request &req) {
     }
   }
   if (staleCached) {
+    bumpSessionEpoch();
     db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
     return s;
   }
+  // Capture the epoch before querying: any revocation that happens while the
+  // query is in flight invalidates the result below.
+  uint64_t epoch = g_sessEpoch.load();
   auto rows = db().query("SELECT s.user, s.expires, s.last_seen, u.role, u.disabled FROM auth_sessions s "
                          "JOIN users u ON u.name=s.user WHERE s.token_hash=?",
                          {hash});
@@ -287,6 +367,7 @@ Session sessionFromRequest(const Request &req) {
   int64_t expires = rows[0].getInt("expires");
   int64_t lastSeen = rows[0].getInt("last_seen");
   if (rows[0].getInt("disabled") == 1 || expires < now || now - lastSeen > idleLimit) {
+    bumpSessionEpoch();
     db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
     return s;
   }
@@ -297,8 +378,11 @@ Session sessionFromRequest(const Request &req) {
   s.expires = expires;
   {
     std::lock_guard lk(g_sessCacheMu);
-    if (g_sessCache.size() >= kMaxCachedSessions) g_sessCache.erase(g_sessCache.begin());
-    g_sessCache[hash] = CachedSession{s.user, s.role, s.expires, lastSeen, lastSeen};
+    // Never backfill a result that a concurrent revoke already invalidated.
+    if (g_sessEpoch.load() == epoch) {
+      if (g_sessCache.size() >= kMaxCachedSessions) g_sessCache.erase(g_sessCache.begin());
+      g_sessCache[hash] = CachedSession{s.user, s.role, s.expires, lastSeen, lastSeen};
+    }
   }
   return s;
 }
@@ -331,7 +415,9 @@ void destroySession(const std::string &token) {
     std::lock_guard lk(g_sessCacheMu);
     g_sessCache.erase(hash);
   }
+  bumpSessionEpoch();
   db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
+  closeLiveForHash(hash);
 }
 
 void destroyOtherSessions(const std::string &user, const std::string &keepToken) {
@@ -343,12 +429,77 @@ void destroyOtherSessions(const std::string &user, const std::string &keepToken)
       else ++it;
     }
   }
+  bumpSessionEpoch();
   db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, keepHash});
+  closeLiveForUser(user, keepHash);
 }
 
 void destroyAllSessions() {
   invalidateSessionCache();
   db().exec("DELETE FROM auth_sessions");
+  closeAllLive();
+}
+
+// ------------------------- live connections -------------------------
+
+std::shared_ptr<LiveSession> registerLiveSession(const std::string &token, const std::string &user) {
+  auto live = std::make_shared<LiveSession>();
+  live->revoked = std::make_shared<std::atomic_bool>(false);
+  live->tokenHash = tokenHash(token);
+  live->user = user;
+  live->wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  {
+    std::lock_guard lk(g_liveMu);
+    auto &entries = g_live[live->tokenHash];
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const std::weak_ptr<LiveSession> &weak) { return weak.expired(); }),
+                  entries.end());
+    entries.push_back(live);
+  }
+  return live;
+}
+
+void unregisterLiveSession(const std::shared_ptr<LiveSession> &live) {
+  if (!live) return;
+  {
+    std::lock_guard lk(g_liveMu);
+    auto it = g_live.find(live->tokenHash);
+    if (it != g_live.end()) {
+      auto &entries = it->second;
+      entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                   [&](const std::weak_ptr<LiveSession> &weak) {
+                                     auto other = weak.lock();
+                                     return !other || other == live;
+                                   }),
+                    entries.end());
+      if (entries.empty()) g_live.erase(it);
+    }
+  }
+  if (live->wakeFd >= 0) {
+    ::close(live->wakeFd);
+    live->wakeFd = -1;
+  }
+}
+
+void closeUserLiveSessions(const std::string &user) { closeLiveForUser(user, ""); }
+
+bool revalidateSession(const std::string &token, const std::string &user, std::string &role) {
+  if (token.empty() || user.empty()) return false;
+  std::string hash = tokenHash(token);
+  int64_t now = util::nowSec();
+  int64_t idleLimit = sessionIdle();
+  // Deliberately bypasses the cache: a long-lived connection must observe the
+  // current database state, not a cached snapshot taken before the revoke.
+  auto rows = db().query("SELECT s.user, s.expires, s.last_seen, u.role, u.disabled FROM auth_sessions s "
+                         "JOIN users u ON u.name=s.user WHERE s.token_hash=?",
+                         {hash});
+  if (rows.empty()) return false;
+  if (rows[0].get("user") != user) return false;
+  if (rows[0].getInt("disabled") == 1) return false;
+  if (rows[0].getInt("expires") < now) return false;
+  if (now - rows[0].getInt("last_seen") > idleLimit) return false;
+  role = rows[0].get("role");
+  return true;
 }
 
 // ------------------------- guards -------------------------
@@ -672,9 +823,18 @@ Response listSessionsHandler(Request &req) {
 
 Response revokeSessionHandler(Request &req) {
   std::string id = req.param("id");
-  auto rows = db().query("SELECT id,user FROM auth_sessions WHERE id=?", {id});
+  auto rows = db().query("SELECT id,user,token_hash FROM auth_sessions WHERE id=?", {id});
   if (rows.empty()) fail("会话不存在", 404);
+  std::string hash = rows[0].get("token_hash");
   db().insert("DELETE FROM auth_sessions WHERE id=?", {id});
+  // A revoked session must stop working immediately, including for requests that
+  // would still hit the in-process cache and for terminals that are already open.
+  {
+    std::lock_guard lk(g_sessCacheMu);
+    g_sessCache.erase(hash);
+  }
+  bumpSessionEpoch();
+  closeLiveForHash(hash);
   auditLog("session.revoke", rows[0].get("user"), "ok", "会话 #" + id, &req);
   return Response::ok();
 }

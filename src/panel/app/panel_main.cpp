@@ -49,7 +49,7 @@ constexpr const char *kUsage =
     "用法：\n"
     "  wushang-agent                     启动面板（默认）\n"
     "  wushang-agent --port PORT       指定监听端口（首次启动默认随机端口）\n"
-    "  wushang-agent --bind 0.0.0.0      指定监听地址\n"
+    "  wushang-agent --bind ADDR         指定监听地址（显式指定后不再自动启用 IPv6）\n"
     "  wushang-agent --data-dir DIR      指定数据目录\n"
     "  wushang-agent health              检查面板 HTTP 服务\n"
     "  wushang-agent info                查看面板地址和账号\n"
@@ -392,7 +392,8 @@ int runPanel(int argc, char **argv) {
   server.setStreamCheck(checkUploadStream);
 
   auto startServer = [&]() -> bool {
-    std::string bind = opt.bind.empty() ? getSetting("panel_bind", "0.0.0.0") : opt.bind;
+    // 默认监听所有地址；开启 IPv6（默认）时使用双栈 "::"，同时服务 IPv4 与 IPv6。
+    std::string bind = effectivePanelBind(opt.bind);
     int port = (opt.port >= 1 && opt.port <= 65535) ? opt.port : ensurePanelPort(bind);
     bool tls = getSetting("panel_https", "1") != "0";
     if (!tls) {

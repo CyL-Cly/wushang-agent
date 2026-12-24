@@ -60,7 +60,7 @@
 | 查看服务日志 | `journalctl -u wushang-agent.service` |
 | 忘记密码 | `wushang-agent reset-password` 重置主管理员密码，所有会话失效 |
 | 更换安全入口 | `wushang-agent reset-entry` 生成新地址，旧地址和所有会话失效 |
-| 网络访问被锁定 | 先从防火墙限制来源，再执行 `wushang-agent reset-network` 和 `systemctl restart wushang-agent`。该操作恢复监听 `0.0.0.0`，清除域名、授权 IP 和可信代理限制，恢复访问后需重新配置 |
+| 网络访问被锁定 | 先从防火墙限制来源，再执行 `wushang-agent reset-network` 和 `systemctl restart wushang-agent`。该操作恢复默认监听（所有地址，默认开启 IPv6 双栈 `::`，无 IPv6 时回退 `0.0.0.0`），清除域名、授权 IP 和可信代理限制，恢复访问后需重新配置 |
 
 升级前备份面板数据和站点资料。默认 root 实例的主密钥在 `/etc/wushang/master.key`，位于面板数据目录之外，请单独妥善备份。已有面板服务保持运行，在新版完整包目录执行 `sh install.sh upgrade`，完成后检查健康状态和网站访问。
 

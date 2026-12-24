@@ -404,7 +404,8 @@ std::string httpDate() {
   return buf;
 }
 
-bool readFile(const std::string &path, std::string &out, size_t maxBytes) {
+bool readFile(const std::string &path, std::string &out, size_t maxBytes, bool *truncated) {
+  if (truncated) *truncated = false;
   std::ifstream f(path, std::ios::binary);
   if (!f) return false;
   f.seekg(0, std::ios::end);
@@ -416,6 +417,7 @@ bool readFile(const std::string &path, std::string &out, size_t maxBytes) {
     out.resize(take);
     f.read(out.data(), std::streamsize(take));
     out.resize(size_t(f.gcount()));
+    if (truncated && size_t(size) > out.size()) *truncated = true;
     return true;
   }
   // procfs/sysfs entries such as /proc/<pid>/cmdline report a size of 0, so the
@@ -436,7 +438,51 @@ bool readFile(const std::string &path, std::string &out, size_t maxBytes) {
     if (n == 0) break;
     out.append(buf, size_t(n));
   }
+  if (truncated) {
+    char probe;
+    ssize_t n = ::read(fd, &probe, 1);
+    *truncated = n > 0;
+  }
   ::close(fd);
+  return true;
+}
+
+bool readFileFull(const std::string &path, std::string &out, size_t maxBytes, std::string *err) {
+  out.clear();
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    if (err) *err = std::strerror(errno);
+    return false;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    if (err) *err = "不是普通文件";
+    return false;
+  }
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (err) *err = std::strerror(errno);
+    return false;
+  }
+  std::string data;
+  char buf[65536];
+  while (true) {
+    ssize_t n = ::read(fd, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (err) *err = std::strerror(errno);
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    if (data.size() + size_t(n) > maxBytes) {
+      if (err) *err = "文件超过备份大小上限";
+      ::close(fd);
+      return false;
+    }
+    data.append(buf, size_t(n));
+  }
+  ::close(fd);
+  out.swap(data);
   return true;
 }
 
@@ -459,9 +505,24 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
     }
     off += size_t(n);
   }
-  ::fsync(fd);
-  ::close(fd);
-  ::chmod(tmp.c_str(), mode_t(mode));
+  // A silent fsync/close failure would report success for data that is not on
+  // disk yet, which is exactly the case a rollback cannot recover from.
+  if (::fsync(fd) != 0) {
+    if (err) *err = std::string("fsync 失败：") + std::strerror(errno);
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  if (::close(fd) != 0) {
+    if (err) *err = std::string("close 失败：") + std::strerror(errno);
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  if (::chmod(tmp.c_str(), mode_t(mode)) != 0) {
+    if (err) *err = std::string("chmod 失败：") + std::strerror(errno);
+    ::unlink(tmp.c_str());
+    return false;
+  }
   if (::rename(tmp.c_str(), path.c_str()) != 0) {
     if (err) *err = std::strerror(errno);
     ::unlink(tmp.c_str());
@@ -471,9 +532,16 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
   auto slash = path.find_last_of('/');
   std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
   int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-  if (dfd >= 0) {
-    ::fsync(dfd);
-    ::close(dfd);
+  if (dfd < 0) {
+    if (err) *err = std::string("无法打开目录以持久化：") + std::strerror(errno);
+    return false;
+  }
+  bool dirSynced = ::fsync(dfd) == 0;
+  int dirErr = errno;
+  ::close(dfd);
+  if (!dirSynced) {
+    if (err) *err = std::string("目录 fsync 失败：") + std::strerror(dirErr);
+    return false;
   }
   return true;
 }
@@ -485,15 +553,50 @@ bool exists(const std::string &path) {
 
 FileBackup backupFile(const std::string &path, size_t maxBytes) {
   FileBackup backup;
-  backup.existed = readFile(path, backup.content, maxBytes);
+  struct stat st{};
+  if (::lstat(path.c_str(), &st) != 0) {
+    if (errno == ENOENT) return backup; // the file legitimately does not exist
+    backup.failed = true;
+    backup.error = std::strerror(errno);
+    return backup;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    backup.failed = true;
+    backup.error = "不是普通文件";
+    return backup;
+  }
+  std::string err;
+  if (!readFileFull(path, backup.content, maxBytes, &err)) {
+    // A partial or unreadable snapshot must never be rolled back as if it were
+    // the original file, and must never be treated as "the file did not exist".
+    backup.failed = true;
+    backup.error = err;
+    backup.content.clear();
+    return backup;
+  }
+  backup.existed = true;
+  backup.mode = int(st.st_mode & 07777);
   return backup;
 }
 
-void restoreFile(const std::string &path, const FileBackup &backup, int mode) {
-  if (backup.existed)
-    writeFileAtomic(path, backup.content, mode);
-  else
-    ::unlink(path.c_str());
+bool restoreFile(const std::string &path, const FileBackup &backup, int mode, std::string *err) {
+  if (backup.failed) {
+    if (err) *err = backup.error.empty() ? std::string("备份不可用") : backup.error;
+    return false;
+  }
+  if (backup.existed) {
+    std::string writeErr;
+    if (!writeFileAtomic(path, backup.content, backup.mode ? backup.mode : mode, &writeErr)) {
+      if (err) *err = writeErr;
+      return false;
+    }
+    return true;
+  }
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    if (err) *err = std::strerror(errno);
+    return false;
+  }
+  return true;
 }
 
 std::vector<std::string> tailLines(const std::string &path, size_t maxBytes, size_t maxLines) {

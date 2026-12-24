@@ -616,13 +616,18 @@ void applySite(const Site &s, const WebServer &ws, bool reload) {
     ::unlink(htpasswd.c_str());
   }
   auto previous = util::backupFile(file);
+  // Without a complete snapshot a rollback is impossible, so refuse before the
+  // live configuration is touched.
+  check(!previous.failed, "无法备份站点配置：" + previous.error);
   std::string content = s.customConfig ? s.customConf : renderConf(s, ws);
   check(util::writeFileAtomic(file, content, 0644), "无法写入站点配置");
   if (reload) {
     try {
       reloadWeb(ws); // Tests the configuration before reloading or starting.
     } catch (...) {
-      util::restoreFile(file, previous, 0644);
+      std::string restoreErr;
+      if (!util::restoreFile(file, previous, 0644, &restoreErr))
+        fail("配置测试失败，且回滚站点配置失败：" + restoreErr);
       throw;
     }
   }

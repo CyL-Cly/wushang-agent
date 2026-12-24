@@ -2,6 +2,8 @@
   "version": 5,
   "configurePresets": [
     {"name":"linux", "generator":"Ninja", "binaryDir":"${sourceDir}/build/linux", "cacheVariables":{"CMAKE_BUILD_TYPE":"Release","LINUX_PORTABLE":"ON"}},
-    {"name":"openwrt", "inherits":"linux", "binaryDir":"${sourceDir}/build/openwrt", "toolchainFile":"${sourceDir}/cmake/openwrt.cmake", "cacheVariables":{"OPENWRT":"ON","LINUX_PORTABLE":"OFF","BUILD_TESTING":"OFF"}}
+    {"name":"openwrt", "inherits":"linux", "binaryDir":"${sourceDir}/build/openwrt", "toolchainFile":"${sourceDir}/cmake/openwrt.cmake", "cacheVariables":{"OPENWRT":"ON","LINUX_PORTABLE":"OFF","BUILD_TESTING":"OFF"}},
+    {"name":"linux-asan", "inherits":"linux", "binaryDir":"${sourceDir}/build/linux-asan", "cacheVariables":{"CMAKE_BUILD_TYPE":"RelWithDebInfo","CMAKE_C_FLAGS":"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined","CMAKE_CXX_FLAGS":"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined","CMAKE_EXE_LINKER_FLAGS":"-fsanitize=address,undefined","CMAKE_SHARED_LINKER_FLAGS":"-fsanitize=address,undefined"}},
+    {"name":"linux-tsan", "inherits":"linux", "binaryDir":"${sourceDir}/build/linux-tsan", "cacheVariables":{"CMAKE_BUILD_TYPE":"RelWithDebInfo","CMAKE_C_FLAGS":"-fsanitize=thread -fno-omit-frame-pointer","CMAKE_CXX_FLAGS":"-fsanitize=thread -fno-omit-frame-pointer","CMAKE_EXE_LINKER_FLAGS":"-fsanitize=thread","CMAKE_SHARED_LINKER_FLAGS":"-fsanitize=thread"}}
   ]
 }

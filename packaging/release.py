@@ -614,6 +614,24 @@ def build_sign_upload_local_windows(tag, version, notes, platforms, cnb_slug, gh
         capture=False,
     )
 
+    # SBOM + provenance must exist before publishing: cnb-release.py refuses to
+    # publish a formal release without them.
+    run_cmd(
+        [
+            sys.executable,
+            str(REPO_ROOT / "packaging" / "sbom.py"),
+            "--platform",
+            "windows-amd64",
+            "--version",
+            version,
+            "--dir",
+            str(dist_ver),
+            "--tag",
+            tag,
+        ],
+        capture=False,
+    )
+
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
         tf.write(notes)
         notes_file = tf.name
@@ -647,22 +665,26 @@ def build_sign_upload_local_windows(tag, version, notes, platforms, cnb_slug, gh
         dist_ver / "wushang-agent-windows-amd64.zip",
         dist_ver / "wushang-agent-windows-amd64.bin",
         dist_ver / "wushang-agent-windows-amd64.manifest",
+        dist_ver / "wushang-agent-windows-amd64.archive.manifest",
+        dist_ver / "wushang-agent-windows-amd64.sbom.json",
+        dist_ver / "wushang-agent-windows-amd64.provenance.json",
         dist_ver / "SHA256SUMS",
     ]
     upload_github_release_assets(gh_slug, tag, notes, win_files, gh_token)
 
 
-def valid_successor(blob, platform, version, openssl, pub_file, tmp):
+def valid_successor(blob, platform, version, openssl, pub_file, tmp, magic="wushang-v1", tag_name="latest"):
     try:
         fields = blob[64:].decode("ascii").split()
-        if len(fields) != 5 or fields[:2] != ["wushang-v1", platform] or version_key(fields[2]) <= version_key(version):
+        if len(fields) != 5 or fields[:2] != [magic, platform] or version_key(fields[2]) <= version_key(version):
             return False
     except ValueError:
         return False
-    (tmp / "latest.sig").write_bytes(blob[:64])
-    (tmp / "latest.meta").write_bytes(blob[64:])
+    (tmp / f"{tag_name}.sig").write_bytes(blob[:64])
+    (tmp / f"{tag_name}.meta").write_bytes(blob[64:])
     return run_cmd([openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_file),
-                    "-in", str(tmp / "latest.meta"), "-sigfile", str(tmp / "latest.sig")], check=False).returncode == 0
+                    "-in", str(tmp / f"{tag_name}.meta"), "-sigfile", str(tmp / f"{tag_name}.sig")],
+                   check=False).returncode == 0
 
 
 def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
@@ -701,6 +723,9 @@ def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
                 f"wushang-agent-{plat}.{ext}",
                 f"wushang-agent-{plat}.bin",
                 f"wushang-agent-{plat}.manifest",
+                f"wushang-agent-{plat}.archive.manifest",
+                f"wushang-agent-{plat}.sbom.json",
+                f"wushang-agent-{plat}.provenance.json",
             })
         missing = sorted(expected_files - cnb_assets)
         if missing:
@@ -720,6 +745,9 @@ def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
                 "wushang-agent-windows-amd64.zip",
                 "wushang-agent-windows-amd64.bin",
                 "wushang-agent-windows-amd64.manifest",
+                "wushang-agent-windows-amd64.archive.manifest",
+                "wushang-agent-windows-amd64.sbom.json",
+                "wushang-agent-windows-amd64.provenance.json",
                 "SHA256SUMS",
             }
             gh_missing = sorted(gh_expected - gh_assets)
@@ -748,6 +776,9 @@ def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
                 f"wushang-agent-{plat}.{ext}",
                 f"wushang-agent-{plat}.bin",
                 f"wushang-agent-{plat}.manifest",
+                f"wushang-agent-{plat}.archive.manifest",
+                f"wushang-agent-{plat}.sbom.json",
+                f"wushang-agent-{plat}.provenance.json",
             })
         missing_sums = sorted(expected_sum_entries - set(sums_map.keys()))
         if missing_sums:
@@ -823,6 +854,63 @@ def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
                         continue
 
             info(f"[OK] {plat}: Ed25519 验签通过 (size={meta_size}, manifest={len(m_bytes)}B{latest_note})")
+
+        # 5. 安装包签名清单（首次安装脚本在解包前校验）
+        for plat in platforms:
+            ext = ARCHIVE_EXT.get(plat, "tar.gz")
+            archive_name = f"wushang-agent-{plat}.{ext}"
+            am_name = f"wushang-agent-{plat}.archive.manifest"
+            am_url = f"{CNB_WEB}/{cnb_slug}/-/releases/download/{tag}/{am_name}"
+            a_code, a_bytes = http_request("GET", am_url, headers={"Accept": "*/*"}, timeout=60)
+            if a_code != 200:
+                errors.append(f"下载 {am_name} 失败: HTTP {a_code}")
+                continue
+            if len(a_bytes) <= 64 or len(a_bytes) > 512:
+                errors.append(f"{am_name} 长度异常 ({len(a_bytes)} bytes)")
+                continue
+            a_sig, a_meta = a_bytes[:64], a_bytes[64:]
+            try:
+                a_text = a_meta.decode("ascii")
+            except UnicodeDecodeError:
+                errors.append(f"{am_name} metadata 非 ASCII")
+                continue
+            a_parts = a_text.strip().split()
+            if len(a_parts) != 5 or a_parts[0] != "wushang-archive-v1" or a_parts[1] != plat or a_parts[2] != version:
+                errors.append(f"{am_name} metadata 不匹配: {a_text.strip()!r}")
+                continue
+            a_size, a_sha = a_parts[3], a_parts[4]
+            if sums_map and sums_map.get(archive_name) != a_sha:
+                errors.append(f"{am_name} 的 sha256 ({a_sha}) 与 SHA256SUMS 中 {archive_name} "
+                             f"({sums_map.get(archive_name)}) 不一致")
+                continue
+            a_sig_file = tmp / f"{plat}.archive.sig"
+            a_meta_file = tmp / f"{plat}.archive.meta"
+            a_sig_file.write_bytes(a_sig)
+            a_meta_file.write_bytes(a_meta)
+            a_res = run_cmd(
+                [openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_file),
+                 "-in", str(a_meta_file), "-sigfile", str(a_sig_file)],
+                check=False,
+            )
+            if a_res.returncode != 0:
+                errors.append(f"{am_name} Ed25519 验签失败: {(a_res.stderr or a_res.stdout).strip()}")
+                continue
+            a_note = ""
+            if cnb_is_latest or selected:
+                l_url = f"{CNB_WEB}/{update_slug}/-/releases/latest/download/{am_name}"
+                l_code, l_bytes = http_request("GET", l_url, headers={"Accept": "*/*"}, timeout=60)
+                if l_code != 200:
+                    errors.append(f"latest/download/{am_name} 返回 HTTP {l_code}")
+                    continue
+                if l_bytes != a_bytes:
+                    if not selected or not valid_successor(l_bytes, plat, version, openssl, pub_file, tmp,
+                                                          magic="wushang-archive-v1", tag_name="latest-archive"):
+                        errors.append(f"latest/download/{am_name} 内容与 {tag} 不一致")
+                        continue
+                    a_note = "，当前平台已有更高版本"
+                else:
+                    a_note = "，latest/download 200 且字节一致"
+            info(f"[OK] {plat}: {am_name} Ed25519 验签通过 (size={a_size}{a_note})")
 
     info(f"\nCNB Release   : {CNB_WEB}/{cnb_slug}/-/releases/tag/{tag}")
     if "windows-amd64" in platforms:
@@ -917,6 +1005,7 @@ def main(argv=None):
                 "wushang-agent-windows-amd64.zip",
                 "wushang-agent-windows-amd64.bin",
                 "wushang-agent-windows-amd64.manifest",
+                "wushang-agent-windows-amd64.archive.manifest",
             }
             cnb_st, cnb_rel = cnb_json("GET", f"/{cnb_slug}/-/releases/tags/{tag}", cnb_token)
             cnb_assets = {a.get("name") for a in (cnb_rel.get("assets") or [])} if (cnb_st == 200 and isinstance(cnb_rel, dict)) else set()

@@ -72,9 +72,21 @@ void handleTerminalWs(Conn &conn, const Request &req) {
   childPidFd = int(::syscall(SYS_pidfd_open, pid, 0));
 #endif
 
+  // The terminal keeps the privileges it was opened with, so it registers the
+  // session that authorized it: revoking that session wakes this loop through
+  // the eventfd, and the loop re-checks the session in the database on its own
+  // so expiry, revocation and demotion all end the stream within seconds.
+  auto live = auth::registerLiveSession(req.session_token, req.user);
+  struct LiveSessionGuard {
+    std::shared_ptr<auth::LiveSession> live;
+    ~LiveSessionGuard() { auth::unregisterLiveSession(live); }
+  } liveGuard{live};
+  const int64_t revalidateEveryMs = 5000;
+  int64_t lastRevalidateMs = util::nowMs();
+
   bool alive = true;
   while (alive) {
-    struct pollfd fds[3];
+    struct pollfd fds[4];
     nfds_t nfds = 0;
     fds[nfds].fd = master;
     fds[nfds].events = POLLIN;
@@ -92,8 +104,26 @@ void handleTerminalWs(Conn &conn, const Request &req) {
       fds[nfds].events = POLLIN;
       pidIdx = int(nfds++);
     }
-    int timeoutMs = sslPending ? 0 : (childPidFd >= 0 ? -1 : 500);
+    int wakeIdx = -1;
+    if (live && live->wakeFd >= 0) {
+      fds[nfds].fd = live->wakeFd;
+      fds[nfds].events = POLLIN;
+      wakeIdx = int(nfds++);
+    }
+    // Bound the wait so the session is re-checked even on a quiet terminal.
+    int timeoutMs = 1000;
+    if (sslPending) timeoutMs = 0;
     int pr = poll(fds, nfds, timeoutMs);
+    if (wakeIdx >= 0 && pr > 0 && (fds[wakeIdx].revents & POLLIN)) break; // session revoked
+    if (live && live->revoked && live->revoked->load()) break;
+    int64_t nowMs = util::nowMs();
+    if (nowMs - lastRevalidateMs >= revalidateEveryMs) {
+      lastRevalidateMs = nowMs;
+      std::string role;
+      if (!auth::revalidateSession(req.session_token, req.user, role) || role != "admin") break;
+      // An open terminal is an active session: keep it from idling out.
+      auth::touchSession(req.session_token);
+    }
     if (pr > 0 && (fds[masterIdx].revents & (POLLIN | POLLHUP | POLLERR))) {
       char buf[8192];
       ssize_t n = ::read(master, buf, sizeof buf);

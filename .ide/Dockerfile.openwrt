@@ -15,7 +15,9 @@
 # toml++/toml.hpp、pkg-config libcurl>=7.85、OpenSSL、ubus/ubox/blobmsg_json/json-c。
 # OpenWrt 自带的 protobuf / libwebsockets 包只安装共享库，因此静态库在这里自行交叉编译。
 
-FROM cnbcool/default-dev-env:latest
+# 基础镜像按 digest 固定，避免上游 latest 漂移导致交叉编译环境不可复现。
+# 刷新方式：docker buildx imagetools inspect cnbcool/default-dev-env:latest
+FROM cnbcool/default-dev-env@sha256:b6ca7c88d9c399fb6edfb6bb65ae29650eabfad43a2618ea2c418fb7d825117e
 
 SHELL ["/bin/bash", "-lc"]
 

@@ -5,6 +5,8 @@ import io
 import json
 from pathlib import Path
 import sys
+import subprocess
+import urllib.error
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -21,12 +23,18 @@ spec.loader.exec_module(publisher)
 WIN, LINUX, WRT = PLATFORMS
 
 
-def fixture(platform, version):
+def fixture(platform, version, signer, modern=True):
     archive, binary, manifest = publisher.files_for(platform)
     data = (platform + version).encode()
     digest = hashlib.sha256(data).hexdigest()
     meta = f"wushang-v1 {platform} {version} {len(data)} {digest}\n".encode()
-    result = {binary: data, archive: b"package" + data, manifest: bytes(64) + meta}
+    result = {binary: data, archive: b"package" + data, manifest: signer(meta) + meta}
+    if modern:
+        blob = result[archive]
+        meta = f"wushang-archive-v1 {platform} {version} {len(blob)} {hashlib.sha256(blob).hexdigest()}\n".encode()
+        result[publisher.archive_manifest_for(platform)] = signer(meta) + meta
+        for name in publisher.attestation_for(platform):
+            result[name] = b'{"test":true}\n'
     result["SHA256SUMS"] = "".join(f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k, v in result.items()).encode()
     return result
 
@@ -92,12 +100,24 @@ class Planning(unittest.TestCase):
 
 class Publishing(unittest.TestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.key_dir = Path(directory.name)
+        self.openssl = release.find_openssl()
+        self.assertTrue(self.openssl, "OpenSSL is required for real signature tests")
+        self.key = self.key_dir / "test-key.pem"
+        subprocess.run([self.openssl, "genpkey", "-algorithm", "ED25519", "-out", str(self.key)], check=True, capture_output=True)
+        public = subprocess.check_output([self.openssl, "pkey", "-in", str(self.key), "-pubout"], text=True)
+        for mock in (patch.object(publisher, "pinned_public_key", return_value=public),
+                     patch.dict(publisher.os.environ, {"OPENSSL": self.openssl})):
+            mock.start()
+            self.addCleanup(mock.stop)
         self.files = {}
         self.latest = "v" + LAST_SHARED
         base = {}
         checksums = b""
         for p in PLATFORMS:
-            data = fixture(p, LAST_SHARED)
+            data = fixture(p, LAST_SHARED, self.sign, modern=False)
             checksums += data.pop("SHA256SUMS")
             base.update(data)
         self.files[self.latest] = {**base, "SHA256SUMS": checksums}
@@ -105,6 +125,14 @@ class Publishing(unittest.TestCase):
             mock = patch.object(publisher, name, getattr(self, name))
             mock.start()
             self.addCleanup(mock.stop)
+
+    def sign(self, meta):
+        source = self.key_dir / "meta"
+        target = self.key_dir / "sig"
+        source.write_bytes(meta)
+        subprocess.run([self.openssl, "pkeyutl", "-sign", "-rawin", "-inkey", str(self.key),
+                        "-in", str(source), "-out", str(target)], check=True, capture_output=True)
+        return target.read_bytes()
 
     def ensure_release(self, repo, tag, *args, **kwargs):
         self.files.setdefault(tag, {})
@@ -121,7 +149,10 @@ class Publishing(unittest.TestCase):
         self.files[rid][name] = Path(path).read_bytes()
 
     def download(self, repo, tag, name):
-        return self.files[tag][name]
+        try:
+            return self.files[tag][name]
+        except KeyError:
+            raise urllib.error.URLError("missing test asset")
 
     def publish(self, repo, rel, token, latest=False, **kwargs):
         if latest:
@@ -130,7 +161,7 @@ class Publishing(unittest.TestCase):
     def ship(self, platform, version, corrupt=False):
         tag = release_tag(platform, version)
         with tempfile.TemporaryDirectory() as tmp:
-            for filename, data in fixture(platform, version).items():
+            for filename, data in fixture(platform, version, self.sign).items():
                 (Path(tmp) / filename).write_bytes(data)
             (Path(tmp) / "unrelated.zip").write_bytes(b"never upload")
             if corrupt:
@@ -139,17 +170,17 @@ class Publishing(unittest.TestCase):
             with patch.object(sys, "argv", args), patch.object(publisher, "versions", return_value={platform: version}), \
                     redirect_stdout(io.StringIO()):
                 self.assertEqual(publisher.main(), 0)
-            self.assertEqual(self.files[tag], fixture(platform, version))
+            self.assertEqual(self.files[tag], fixture(platform, version, self.sign))
 
     def check_feed(self, versions):
         files = self.files[self.latest]
-        self.assertEqual(len(files), 10)
+        self.assertEqual(len(files), 1 + sum(3 if v == LAST_SHARED else 6 for v in versions))
         for line in files["SHA256SUMS"].decode().splitlines():
             digest, name = line.split()
             self.assertEqual(digest, hashlib.sha256(files[name]).hexdigest())
         for platform, version in zip(PLATFORMS, versions):
-            expected = fixture(platform, version)
-            for name in publisher.files_for(platform):
+            expected = fixture(platform, version, self.sign, modern=version != LAST_SHARED)
+            for name in expected.keys() - {"SHA256SUMS"}:
                 self.assertEqual(self.files[self.latest][name], expected[name])
             binary = publisher.files_for(platform)[1]
             self.assertEqual(self.files["v" + version][binary], expected[binary])

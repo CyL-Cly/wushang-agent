@@ -39,7 +39,7 @@ size_t readHealth(char *data, size_t size, size_t count, void *arg) {
 int cmdHealth() {
   const auto entry = auth::entry();
   if (!auth::isValidEntry(entry)) return 1;
-  std::string host = getSetting("panel_bind", "0.0.0.0");
+  std::string host = effectivePanelBind();
   if (host.empty() || host == "0.0.0.0" || host == "::" ||
       (getSetting("panel_https", "1") == "0" && host != "::1")) host = "127.0.0.1";
   in6_addr ip6{};
@@ -80,7 +80,7 @@ int cmdInfo(const std::string &root) {
   const bool https = getSetting("panel_https", "1") != "0";
   (void)root;
   const int port = configuredPanelPort();
-  const std::string bind = getSetting("panel_bind", "0.0.0.0");
+  const std::string bind = effectivePanelBind();
   if (port > 0) std::cout << "面板地址：" << panelUrl(bind, port, https) << "\n";
   else std::cout << "面板地址：未配置端口\n";
   if (bind.empty() || bind == "0.0.0.0" || bind == "::") {
@@ -141,7 +141,7 @@ int cmdResetEntry(const std::string &root) {
   const int port = configuredPanelPort();
   std::cout << "新的安全入口：" << entry << "\n";
   if (port > 0)
-    std::cout << "面板地址：" << panelUrl(getSetting("panel_bind", "0.0.0.0"), port, getSetting("panel_https", "1") != "0")
+    std::cout << "面板地址：" << panelUrl(effectivePanelBind(), port, getSetting("panel_https", "1") != "0")
               << "\n";
   std::cout << "旧地址已失效，所有会话已失效\n";
   return 0;
@@ -151,12 +151,14 @@ int cmdResetNetwork(const std::string &root) {
   (void)root;
   setSetting("panel_https", "1");
   setSetting("panel_bind", "0.0.0.0");
-  const int port = ensurePanelPort("0.0.0.0");
   setSetting("panel_ipv6", "1");
+  const std::string bind = effectivePanelBind();
+  const int port = ensurePanelPort(bind);
   for (const char *k : {"panel_domain", "panel_allowed_ips", "panel_trusted_proxies", "panel_ip_whitelist"})
     setSetting(k, "");
   auditLogSystem("panel.network.reset", "panel", "ok", "恢复默认网络访问配置");
-  std::cout << "已恢复默认监听 0.0.0.0:" << port << "，并清除域名、授权 IP 与可信代理限制\n";
+  std::cout << "已恢复默认监听 " << bind << ":" << port
+            << (bind == "::" ? "（双栈，IPv4 与 IPv6 均可访问）" : "") << "，并清除域名、授权 IP 与可信代理限制\n";
   std::cout << "如面板由 systemd 托管，请执行：systemctl restart wushang-agent\n";
   return 0;
 }

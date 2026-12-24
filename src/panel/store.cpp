@@ -262,6 +262,7 @@ CREATE TABLE IF NOT EXISTS dns_certs(id INTEGER PRIMARY KEY AUTOINCREMENT, domai
 )SQL");
   const std::pair<const char *, const char *> defaults[] = {
       {"panel_name", "Wushang 服务器面板"}, {"panel_port", ""},              {"panel_bind", "0.0.0.0"},
+      {"panel_ipv6", "1"},
       {"panel_tls_cert", ""},               {"panel_tls_key", ""},           {"session_timeout", "86400"},
       {"webserver", "auto"},                {"waf_enabled", "0"},            {"waf_cc_enabled", "1"},
       {"waf_cc_rate", "120"},               {"waf_rules", "[]"},             {"waf_custom", "[]"},

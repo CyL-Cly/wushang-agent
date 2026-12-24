@@ -276,6 +276,7 @@ Response filesDelete(Request &req) {
   bool permanent = body.at("permanent").asBool(false);
   util::mkdirp(trashDir());
   Json trashed = Json::array();
+  Json failed = Json::array();
   for (auto &p : body.at("paths").arr()) {
     std::string path = cleanPath(p.str());
     if (path == "/") fail("不能删除根目录");
@@ -288,27 +289,65 @@ Response filesDelete(Request &req) {
     }
     std::string id = util::formatTime(util::nowSec(), "%Y%m%d%H%M%S") + "-" + util::randomHex(4);
     std::string dir = trashDir() + "/" + id;
-    util::mkdirp(dir);
     std::string base = fs::path(path).filename().string();
     if (base.empty()) base = "root";
     std::string safeBase = util::sanitizeName(base);
     std::string dest = dir + "/" + safeBase;
     std::error_code ec;
-    fs::rename(path, dest, ec);
+
+    // Persist the entry before touching the user's file: a file that was moved
+    // without metadata could never be restored from the panel, so a metadata
+    // failure must abort the move instead of losing the original location.
+    fs::create_directories(dir, ec);
     if (ec) {
-      auto r = util::execArgs({"mv", path, dest}, 60);
-      if (r.code != 0) fail("移入回收站失败：" + r.out);
+      Json f = Json::object();
+      f["path"] = path;
+      f["error"] = "无法创建回收站条目：" + ec.message();
+      failed.push(f);
+      continue;
     }
     Json meta = Json::object();
     meta["id"] = id;
     meta["orig"] = path;
     meta["name"] = safeBase;
     meta["deleted"] = util::nowSec();
-    util::writeFileAtomic(dir + "/.trash-meta.json", meta.dump(), 0600);
+    std::string metaErr;
+    if (!util::writeFileAtomic(dir + "/.trash-meta.json", meta.dump(), 0600, &metaErr)) {
+      std::error_code rmEc;
+      fs::remove_all(dir, rmEc);
+      Json f = Json::object();
+      f["path"] = path;
+      f["error"] = "无法写入回收站元数据：" + metaErr;
+      failed.push(f);
+      continue;
+    }
+
+    fs::rename(path, dest, ec);
+    if (ec) {
+      auto r = util::execArgs({"mv", path, dest}, 60);
+      if (r.code != 0) {
+        // Roll the staged entry back so no orphan metadata is left behind.
+        std::error_code rmEc;
+        fs::remove_all(dir, rmEc);
+        Json f = Json::object();
+        f["path"] = path;
+        f["error"] = "移入回收站失败：" + r.out;
+        failed.push(f);
+        continue;
+      }
+    }
     trashed.push(id);
   }
   Json data = Json::object();
   data["trashed"] = trashed;
+  data["failed"] = failed;
+  if (!failed.arr().empty()) {
+    Json j = Json::object();
+    j["ok"] = false;
+    j["error"] = "部分文件未能移入回收站";
+    j["data"] = data;
+    return Response::json(j, 500);
+  }
   return Response::ok(data);
 }
 
@@ -319,12 +358,31 @@ Json trashListJson() {
   for (auto &e : fs::directory_iterator(trashDir(), ec)) {
     if (!e.is_directory()) continue;
     auto meta = Json::parseOr(util::readSmall(e.path().string() + "/.trash-meta.json"), Json::object());
-    if (!meta.contains("orig")) continue;
     Json j = Json::object();
     j["id"] = e.path().filename().string();
+    if (!meta.contains("orig")) {
+      // An entry without metadata (interrupted move, manual tampering) still
+      // holds a real file: surface it so it can be inspected and removed
+      // instead of hiding it from the panel forever.
+      std::string payload;
+      std::error_code itEc;
+      for (auto &f : fs::directory_iterator(e.path(), itEc)) {
+        if (f.path().filename() == ".trash-meta.json") continue;
+        payload = f.path().filename().string();
+        break;
+      }
+      if (payload.empty()) continue;
+      j["name"] = payload;
+      j["orig"] = "";
+      j["deleted"] = 0;
+      j["orphan"] = true;
+      arr.push(j);
+      continue;
+    }
     j["name"] = fs::path(meta.at("orig").str()).filename().string();
     j["orig"] = meta.at("orig").str();
     j["deleted"] = meta.at("deleted").asInt();
+    j["orphan"] = false;
     arr.push(j);
   }
   return arr;
@@ -339,34 +397,93 @@ Response filesTrashRestore(Request &req) {
   auto body = req.json();
   check(body.at("ids").isArray(), "缺少回收站条目");
   Json restored = Json::array();
+  Json failed = Json::array();
   for (auto &idv : body.at("ids").arr()) {
     std::string id = util::sanitizeName(idv.str());
     std::string dir = trashDir() + "/" + id;
     auto meta = Json::parseOr(util::readSmall(dir + "/.trash-meta.json"), Json::object());
-    if (!meta.contains("orig")) continue;
+    if (!meta.contains("orig")) {
+      Json f = Json::object();
+      f["id"] = id;
+      f["error"] = "条目缺少元数据，无法恢复原位置，请直接删除";
+      failed.push(f);
+      continue;
+    }
     std::string orig = cleanPath(meta.at("orig").str());
-    check(orig != "/" && !util::exists(orig), "原位置已存在同名文件：" + orig);
+    if (orig == "/" || util::exists(orig)) {
+      Json f = Json::object();
+      f["id"] = id;
+      f["error"] = "原位置已存在同名文件：" + orig;
+      failed.push(f);
+      continue;
+    }
     util::mkdirp(fs::path(orig).parent_path().string());
     std::string src = dir + "/" + util::sanitizeName(meta.at("name").str());
     std::error_code ec;
     fs::rename(src, orig, ec);
     if (ec) {
       auto r = util::execArgs({"mv", src, orig}, 60);
-      if (r.code != 0) fail("恢复失败：" + r.out);
+      if (r.code != 0) {
+        // Keep the entry (and its metadata) so the file can still be restored
+        // later instead of failing silently.
+        Json f = Json::object();
+        f["id"] = id;
+        f["error"] = "恢复失败：" + r.out;
+        failed.push(f);
+        continue;
+      }
     }
-    fs::remove_all(dir, ec);
+    std::error_code rmEc;
+    fs::remove_all(dir, rmEc);
+    if (rmEc) {
+      // The file is back in place; a leftover empty entry is reported, not hidden.
+      Json f = Json::object();
+      f["id"] = id;
+      f["error"] = "文件已恢复，但回收站条目清理失败：" + rmEc.message();
+      failed.push(f);
+    }
     restored.push(orig);
   }
   Json data = Json::object();
   data["restored"] = restored;
+  data["failed"] = failed;
+  if (!failed.arr().empty()) {
+    Json j = Json::object();
+    j["ok"] = false;
+    j["error"] = "部分回收站条目恢复失败";
+    j["data"] = data;
+    return Response::json(j, 500);
+  }
   return Response::ok(data);
 }
 
 Response filesTrashEmpty(Request &req) {
   (void)req;
+  Json failed = Json::array();
   std::error_code ec;
-  fs::remove_all(trashDir(), ec);
+  // Remove entries one by one so a single failure does not hide the rest.
+  if (fs::is_directory(trashDir(), ec)) {
+    for (auto &e : fs::directory_iterator(trashDir(), ec)) {
+      std::error_code rmEc;
+      fs::remove_all(e.path(), rmEc);
+      if (rmEc) {
+        Json f = Json::object();
+        f["id"] = e.path().filename().string();
+        f["error"] = rmEc.message();
+        failed.push(f);
+      }
+    }
+  }
   util::mkdirp(trashDir());
+  if (!failed.arr().empty()) {
+    Json data = Json::object();
+    data["failed"] = failed;
+    Json j = Json::object();
+    j["ok"] = false;
+    j["error"] = "部分回收站条目删除失败";
+    j["data"] = data;
+    return Response::json(j, 500);
+  }
   return Response::ok();
 }
 
@@ -374,6 +491,8 @@ Response filesTrashDelete(Request &req) {
   std::string id = util::sanitizeName(req.param("id"));
   std::error_code ec;
   fs::remove_all(trashDir() + "/" + id, ec);
+  if (ec) fail("删除回收站条目失败：" + ec.message(), 500);
+  if (util::exists(trashDir() + "/" + id)) fail("删除回收站条目失败：条目仍然存在", 500);
   return Response::ok();
 }
 

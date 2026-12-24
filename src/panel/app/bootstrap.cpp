@@ -72,7 +72,12 @@ bool canBindPortV6(const std::string &addr, int port) {
 
 bool canBindPanelPort(const std::string &bind, int port) {
   if (bind.empty() || bind == "0.0.0.0") return canBindPortV4("0.0.0.0", port);
-  if (bind == "::") return canBindPortV4("0.0.0.0", port) && canBindPortV6("::", port);
+  if (bind == "::") {
+    // Dual-stack listener. A host without IPv6 falls back to IPv4 only at start
+    // time, so the port then only has to be free on IPv4.
+    if (!canBindPortV6("::", 0)) return canBindPortV4("0.0.0.0", port);
+    return canBindPortV4("0.0.0.0", port) && canBindPortV6("::", port);
+  }
   if (bind.find(':') != std::string::npos) return canBindPortV6(bind, port);
   return canBindPortV4(bind, port);
 }
@@ -92,6 +97,17 @@ int randomPortInRange(int minPort, int maxPort) {
 }
 
 } // namespace
+
+bool panelIpv6Enabled() { return getSetting("panel_ipv6", "1") != "0"; }
+
+std::string effectivePanelBind(const std::string &bindOverride) {
+  // An explicit --bind is an operator decision and is never rewritten.
+  if (!bindOverride.empty()) return bindOverride;
+  const std::string bind = getSetting("panel_bind", "0.0.0.0");
+  // "::" with IPV6_V6ONLY off serves IPv4 and IPv6 on the same port.
+  if (bind.empty() || bind == "*" || bind == "0.0.0.0") return panelIpv6Enabled() ? "::" : "0.0.0.0";
+  return bind;
+}
 
 int pickRandomPanelPort(const std::string &bind) {
   constexpr int kMinPort = 10000;
@@ -123,7 +139,7 @@ int ensurePanelPort(const std::string &bind, int portOverride) {
     return portOverride;
   }
   if (stored != 0) return stored;
-  std::string target = bind.empty() ? getSetting("panel_bind", "0.0.0.0") : bind;
+  std::string target = effectivePanelBind(bind);
   int picked = pickRandomPanelPort(target);
   setSetting("panel_port", std::to_string(picked));
   return picked;
@@ -274,7 +290,7 @@ PanelInfo preparePanel(const std::string &bindOverride, int portOverride) {
   if (getSetting("installed_at").empty()) setSetting("installed_at", std::to_string(util::nowSec()));
   info.entry = auth::ensureEntry();
   info.https = getSetting("panel_https", "1") != "0";
-  std::string bind = bindOverride.empty() ? getSetting("panel_bind", "0.0.0.0") : bindOverride;
+  std::string bind = effectivePanelBind(bindOverride);
   int port = ensurePanelPort(bind, portOverride);
   info.url = panelUrl(bind, port, info.https);
   return info;
