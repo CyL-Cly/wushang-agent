@@ -36,6 +36,7 @@ const checking = ref(false)
 const info = ref<PanelUpdateInfo | null>(null)
 const error = ref('')
 const upgrading = ref(false)
+const confirmShow = ref(false)
 const upgradeStage = ref<'downloading' | 'restarting'>('downloading')
 const targetVersion = ref('')
 
@@ -153,15 +154,25 @@ async function applyUpdate() {
   }
 }
 
+function confirmUpdate() {
+  confirmShow.value = false
+  void applyUpdate()
+}
+
 function closeModal() {
   if (upgrading.value) return
+  confirmShow.value = false
   emit('update:show', false)
 }
 
 watch(
   () => props.show,
   (visible) => {
-    if (visible && !upgrading.value) {
+    if (!visible) {
+      confirmShow.value = false
+      return
+    }
+    if (!upgrading.value) {
       void checkUpdate()
     }
   },
@@ -270,12 +281,15 @@ onBeforeUnmount(() => {
           <n-button secondary :disabled="upgrading" @click="closeModal">关闭</n-button>
           <n-popconfirm
             v-if="info?.has_update && info.can_upgrade && auth.isAdmin"
+            :show="confirmShow"
             positive-text="确认更新"
             negative-text="取消"
-            @positive-click="applyUpdate"
+            @update:show="(v: boolean) => { confirmShow = (!checking && !upgrading) ? v : false }"
+            @positive-click="confirmUpdate"
+            @negative-click="confirmShow = false"
           >
             <template #trigger>
-              <n-button type="primary" :loading="upgrading" :disabled="checking">立即更新</n-button>
+              <n-button type="primary" :loading="upgrading" :disabled="checking || upgrading">立即更新</n-button>
             </template>
             确认将面板从 v{{ currentDisplay }} 更新至 v{{ info.latest }}？更新期间面板将短暂重启。
           </n-popconfirm>

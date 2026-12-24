@@ -55,7 +55,8 @@ message State_SensorTemperature {
 }
 
 message Hello { uint32 version=1; string platform=2; bool management=3; repeated string capabilities=4; }
-message Welcome { uint32 version=1; string session=2; }
+// capabilities echoes the transport features the panel enables for this session.
+message Welcome { uint32 version=1; string session=2; repeated string capabilities=3; }
 message Subscription { repeated string topics=1; uint32 seconds=2; }
 // A stable row is keyed by an instance, never a PID alone. Absent metrics are unavailable.
 message Row { string key=1; map<string,string> labels=2; map<string,double> metrics=3; repeated Action allowed=4; }
@@ -155,6 +156,12 @@ message OpenWrtReport {
 }
 message OpenWrtSettings { bool enabled = 1; }
 message OpenWrtAck { string boot = 1; uint64 seq = 2; }
+// frame-zlib-v1: data is a zlib (RFC 1950) stream of one serialized Frame and
+// raw_size its uncompressed length, used for preallocation and bounds checks.
+message CompressedFrame {
+  bytes data = 1;
+  uint32 raw_size = 2;
+}
 message Frame {
   oneof body {
     Hello hello=1; Welcome welcome=2; Host host=3; State state=4; Subscription subscription=5;
@@ -164,5 +171,6 @@ message Frame {
     SSHSettings ssh_settings=15; SSHReport ssh_report=16;
     UpdateCheck update_check=17; UpdateCheckResult update_check_result=18;
     OpenWrtSettings openwrt_settings=19; OpenWrtReport openwrt_report=20; OpenWrtAck openwrt_ack=21;
+    CompressedFrame compressed=22;
   }
 }

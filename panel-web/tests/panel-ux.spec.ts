@@ -341,6 +341,7 @@ test('顶栏检查更新按钮：已是最新、发现新版本与在线升级�
   let statusPolls = 0
   let mode: 'current' | 'available' | 'manual' | 'error' = 'current'
   let currentVersion = '2.2.5'
+  let releaseApply: (() => void) | null = null
 
   await page.route('https://panel.test/entry/**', async (route) => {
     const req = route.request()
@@ -369,6 +370,9 @@ test('顶栏检查更新按钮：已是最新、发现新版本与在线升级�
     }
     if (path === 'api/panel/update/apply') {
       applyCount += 1
+      await new Promise<void>((resolve) => {
+        releaseApply = resolve
+      })
       await route.fulfill({ json: { ok: true, data: { started: true, up_to_date: false, current: currentVersion, target: '2.3.0' } } })
       return
     }
@@ -430,13 +434,17 @@ test('顶栏检查更新按钮：已是最新、发现新版本与在线升级�
   await expect(trigger).toContainText('新版本 v2.3.0')
   await expect(trigger).toHaveClass(/has-update/)
 
-  // 4) 可自动更新并确认升级
+  // 4) 可自动更新并确认升级：点击确认更新后气泡确认框必须立即关闭
   mode = 'available'
   await trigger.click()
   await expect(modal).toContainText('v2.3.0')
   await modal.getByRole('button', { name: '立即更新' }).click()
+  await expect(page.getByText(/确认将面板从/)).toBeVisible()
   await page.getByRole('button', { name: '确认更新' }).click()
   await expect.poll(() => applyCount).toBe(1)
+  await expect(page.getByText(/确认将面板从/)).toBeHidden()
+  await expect(modal).toContainText('正在下载并校验 v2.3.0 更新包')
+  releaseApply?.()
   await expect(modal).toContainText('更新已启动，正在等待面板重启并恢复连接…')
   await expect(page.getByText('面板已更新至 v2.3.0，即将刷新页面')).toBeVisible({ timeout: 10000 })
   await expect.poll(() => currentVersion, { timeout: 10000 }).toBe('2.3.0')

@@ -520,7 +520,7 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">证书列表</h1>
         <div class="ws-muted head-sub">
-          每张证书覆盖主域名和泛域名。面板会为缺少证书的<router-link class="ws-link" to="/domains/zones">托管域名</router-link>自动签发并续期，可在<router-link class="ws-link" to="/sites">网站管理</router-link>查看部署情况。
+          每张证书覆盖主域名和泛域名。添加 DNS 账号并同步域名后，由你在弹窗中勾选要申请证书的<router-link class="ws-link" to="/domains/zones">托管域名</router-link>；已签发的证书会自动续期，可在<router-link class="ws-link" to="/sites">网站管理</router-link>查看部署情况。
         </div>
       </div>
       <n-space>
@@ -548,7 +548,7 @@ onMounted(async () => {
     </div>
 
     <n-alert v-if="!accounts.length" type="info" :show-icon="true" style="margin-bottom: 12px">
-      还没有 DNS 账号。<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>后，面板会自动同步域名并为缺失证书的域名创建签发任务。
+      还没有 DNS 账号。<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>并同步域名后，在弹窗中勾选需要申请证书的域名；未勾选的域名不会自动签发。
     </n-alert>
     <n-alert v-if="certs.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">{{ certs.error.value }}</n-alert>
 

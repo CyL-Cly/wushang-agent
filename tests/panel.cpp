@@ -736,15 +736,18 @@ TEST(PanelDns, SyncStoresZonesAndMarksLostDomains) {
   ASSERT_TRUE(dns::syncAccount(std::to_string(id), summary, err)) << err;
   EXPECT_EQ(summary.added, 2);
   EXPECT_EQ(summary.lost, 1);
-  auto rows = db().query("SELECT domain,lost,authoritative,name_servers FROM dns_zones WHERE account_id=? "
+  auto rows = db().query("SELECT domain,lost,authoritative,auto_issue,name_servers FROM dns_zones WHERE account_id=? "
                          "ORDER BY domain",
                          {std::to_string(id)});
   ASSERT_EQ(rows.size(), 3u);
   EXPECT_EQ(rows[0].get("domain"), "example.com");
   EXPECT_EQ(rows[0].getInt("lost"), 0);
   EXPECT_EQ(rows[0].getInt("authoritative"), 1);
+  // Newly synced domains must not request certificates on their own.
+  EXPECT_EQ(rows[0].getInt("auto_issue"), 0);
   EXPECT_EQ(rows[0].get("name_servers"), "ns1.cloudflare.com");
   EXPECT_EQ(rows[1].get("domain"), "example.net");
+  EXPECT_EQ(rows[1].getInt("auto_issue"), 0);
   EXPECT_EQ(rows[2].get("domain"), "gone.example.com");
   EXPECT_EQ(rows[2].getInt("lost"), 1);
   // Re-running the sync is idempotent.

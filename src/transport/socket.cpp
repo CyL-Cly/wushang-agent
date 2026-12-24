@@ -1,5 +1,6 @@
 #include "setup.hpp"
 #include "update.hpp"
+#include "codec.hpp"
 #if defined(_WIN32) && defined(_M_X64)
 #include "qwenwork.hpp"
 #endif
@@ -40,6 +41,10 @@ struct Connection {
 #endif
   string session, buffer;
   bool closed = false, sleeping = false;
+  // Both peers must advertise a capability before it is used; until the panel
+  // echoes them back the session keeps the legacy timers and raw frames.
+  bool compress = false, idleHeartbeat = false;
+  std::chrono::seconds heartbeatInterval{8s}, readTimeout{25s};
   lws *active = nullptr;
   Clock::time_point ping{}, received = Clock::now();
   void enqueue(const Frame &f) {
@@ -48,11 +53,11 @@ struct Connection {
       closed = true;
       return;
     }
-    queue.push_back(f.SerializeAsString());
+    queue.push_back(encodeFrame(f, compress));
     queued += queue.back().size();
   }
   void schedule(lws *w) {
-    auto deadline = std::min({collector.idleDeadline(), ping, received + 25s});
+    auto deadline = std::min({collector.idleDeadline(), ping, received + readTimeout});
     auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now());
     sleeping = delay > 100ms && !logins && !lan && probes.empty() && !updateResult.valid();
 #if defined(_WIN32) && defined(_M_X64)
@@ -67,7 +72,7 @@ struct Connection {
     lws_set_timer_usecs(w, sleeping ? delay.count() : 100000);
   }
   void tick(lws *w) {
-    if (Clock::now() - received > 25s) {
+    if (Clock::now() - received > readTimeout) {
       closed = true;
       return;
     }
@@ -99,9 +104,11 @@ struct Connection {
     }
     if (Clock::now() >= ping) {
       Frame f;
-      f.set_heartbeat(epoch());
+      // The panel echoes the frame without reading the value, so a constant
+      // keeps the keepalive at two bytes.
+      f.set_heartbeat(1);
       enqueue(f);
-      ping = Clock::now() + 8s;
+      ping = Clock::now() + heartbeatInterval;
     }
     if (queue.empty())
       collector.tick([&](const Frame &f) { enqueue(f); });
@@ -133,10 +140,23 @@ struct Connection {
   }
   int receive(const Frame &f) {
     received = Clock::now();
+    // Any valid downlink frame proves the link is alive, so a busy session
+    // never pays for a redundant keepalive. Invalid frames disconnect anyway.
+    ping = received + heartbeatInterval;
     if (session.empty()) {
       if (!f.has_welcome() || f.welcome().version() != 2 || f.welcome().session().empty())
         return -1;
       session = f.welcome().session();
+      for (const auto &capability : f.welcome().capabilities()) {
+        if (capability == "frame-zlib-v1")
+          compress = true;
+        else if (capability == "idle-heartbeat-v1")
+          idleHeartbeat = true;
+      }
+      if (idleHeartbeat) {
+        heartbeatInterval = 20s;
+        readTimeout = 60s;
+      }
       online = setup::markConnected(config.token);
       return 0;
     }
@@ -276,6 +296,8 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
 #endif
       h->add_capabilities("ssh-logins-v1");
       h->add_capabilities("update-check-v1");
+      h->add_capabilities("frame-zlib-v1");
+      h->add_capabilities("idle-heartbeat-v1");
       s->enqueue(f);
       lws_callback_on_writable(w);
       s->schedule(w);
@@ -293,7 +315,7 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       s->buffer.append(static_cast<char *>(in), len);
       if (lws_is_final_fragment(w) && !lws_remaining_packet_payload(w)) {
         Frame f;
-        if (!f.ParseFromString(s->buffer))
+        if (!decodeFrame(s->buffer, f, inflateLimit))
           return -1;
         s->buffer.clear();
         // A subscription or request must not wait for the next routine sample.

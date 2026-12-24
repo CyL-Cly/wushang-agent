@@ -101,7 +101,9 @@ std::shared_ptr<Task> startSyncTask(const std::string &accountId, const std::str
           return 1;
         }
         t.append(summary.message);
-        // Newly discovered domains get their own certificate task.
+        // Only domains the operator explicitly enabled for auto-issue get a
+        // certificate task; freshly synced domains stay untouched until they
+        // are picked in the domain selection dialog.
         int created = ssl::planAutoIssue(accountId, user);
         if (created > 0) t.append("已创建 " + std::to_string(created) + " 个证书任务");
         return 0;

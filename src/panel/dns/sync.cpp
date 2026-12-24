@@ -106,8 +106,11 @@ bool syncAccount(const std::string &accountId, SyncSummary &summary, std::string
     auto existing = db().query("SELECT id,lost FROM dns_zones WHERE account_id=? AND domain=?", {accountId, z.domain});
     std::string status = z.status.empty() ? "active" : lowerStr(z.status);
     if (existing.empty()) {
+      // Newly discovered domains never get a certificate on their own: the
+      // operator picks the domains to issue for after the account is saved.
+      // auto_issue stays off until it is enabled explicitly per domain.
       db().insert("INSERT INTO dns_zones(account_id,domain,zone_id,provider,status,authoritative,auto_issue,lost,"
-                  "synced_at,created,name_servers,record_count) VALUES(?,?,?,?,?,0,1,0,?,?,?,?)",
+                  "synced_at,created,name_servers,record_count) VALUES(?,?,?,?,?,0,0,0,?,?,?,?)",
                   {accountId, z.domain, z.zoneId, type, status, std::to_string(now), std::to_string(now),
                    joinNs(z.nameServers), std::to_string(z.recordCount)});
       summary.added++;
