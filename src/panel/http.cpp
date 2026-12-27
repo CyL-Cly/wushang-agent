@@ -448,9 +448,9 @@ bool HttpServer::start(const std::string &bindAddr, int port, const std::string 
     if (err.empty()) err = "bind failed";
     return false;
   }
-  const auto requestedMode = pq::webMode();
   const char *effectiveMode = "plaintext";
   if (!certFile.empty() && !keyFile.empty()) {
+    const auto requestedMode = pq::webMode();
     sslCtx_ = SSL_CTX_new(TLS_server_method());
     if (!sslCtx_) {
       err = "SSL_CTX_new failed";
