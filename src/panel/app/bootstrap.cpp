@@ -12,7 +12,9 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 
 namespace fs = std::filesystem;
@@ -81,6 +83,13 @@ bool canBindPanelPort(const std::string &bind, int port) {
   if (bind.find(':') != std::string::npos) return canBindPortV6(bind, port);
   return canBindPortV4(bind, port);
 }
+
+struct FdGuard {
+  int fd = -1;
+  ~FdGuard() {
+    if (fd >= 0) ::close(fd);
+  }
+};
 
 int randomPortInRange(int minPort, int maxPort) {
   const uint32_t span = uint32_t(maxPort - minPort + 1);
@@ -212,6 +221,33 @@ bool ensurePanelTls(std::string &err) {
   if (usable(cert, key)) return true;
   if (!selfcert::generate(cert, key, selfcert::localSans(), 3650, err)) return false;
   return true;
+}
+
+bool cleanupStaleUpgradeArchives(const std::string &lockFile, const std::string &lockDir) {
+  const std::string archive = dataDir() + "/upgrade.tgz";
+  const std::string tmpArchive = dataDir() + "/upgrade.tgz.tmp";
+  std::error_code ec;
+  const bool hasArchive = fs::exists(archive, ec);
+  ec.clear();
+  const bool hasTmp = fs::exists(tmpArchive, ec);
+  if (!hasArchive && !hasTmp) return false;
+
+  // update.sh holds flock on fd 9 from before staging until its EXIT trap (and
+  // any rollback extraction from upgrade.tgz) has finished. Acquiring that lock
+  // exclusively ourselves and keeping it held while unlinking makes snapshot
+  // removal atomic with respect to a concurrent update or rollback.
+  ec.clear();
+  if (fs::exists(lockDir, ec)) return false;
+  FdGuard lockFd{::open(lockFile.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)};
+  if (lockFd.fd < 0) return false;
+  if (::flock(lockFd.fd, LOCK_EX | LOCK_NB) != 0) return false;
+
+  bool removed = false;
+  ec.clear();
+  if (hasArchive && fs::remove(archive, ec)) removed = true;
+  ec.clear();
+  if (hasTmp && fs::remove(tmpArchive, ec)) removed = true;
+  return removed;
 }
 
 std::string publicIp(bool allowNetwork) {

@@ -260,40 +260,45 @@ void handleWs(Conn &conn, const Request &req) {
   rejectWs(conn, 404, "Not Found");
 }
 
-void startLegacyMonitorAgent() {
-  std::string cfg = "/etc/wushang/config.toml";
-  std::error_code ec;
-  if (!fs::exists(cfg, ec)) return;
-  try {
-    auto servers = agent::setup::configure(cfg);
-    if (servers.empty()) return;
-    for (const auto &s : servers)
-      if (s.credential.size() != 64) return;
-    std::thread([servers]() { agent::run(servers); }).detach();
-  } catch (const std::exception &e) {
-    std::cerr << "监控 Agent 未启动：" << e.what() << "\n";
+// Owns the optional legacy monitoring agent thread. agent::run() joins its own
+// worker jthreads on return, so joining thread_ before process exit guarantees
+// no legacy lws/sqlite threads touch static destructors after runPanel returns.
+class LegacyMonitor {
+public:
+  void start() {
+    const std::string cfg = "/etc/wushang/config.toml";
+    std::error_code ec;
+    if (!fs::exists(cfg, ec) || thread_.joinable()) return;
+    try {
+      auto servers = agent::setup::configure(cfg);
+      if (servers.empty()) return;
+      for (const auto &s : servers)
+        if (s.credential.size() != 64) return;
+      thread_ = std::thread([servers = std::move(servers)]() mutable {
+        try {
+          agent::run(servers);
+        } catch (const std::exception &e) {
+          std::cerr << "监控 Agent 异常退出：" << e.what() << "\n";
+        } catch (...) {
+          std::cerr << "监控 Agent 异常退出\n";
+        }
+      });
+    } catch (const std::exception &e) {
+      std::cerr << "监控 Agent 未启动：" << e.what() << "\n";
+    }
   }
-}
 
-struct Options {
-  std::string root, bind;
-  int port = 0;
-  std::string command;
-  bool help = false;
+  void stop() noexcept {
+    if (!thread_.joinable()) return;
+    agent::stopping.store(true);
+    thread_.join();
+  }
+
+  ~LegacyMonitor() { stop(); }
+
+private:
+  std::thread thread_;
 };
-
-Options parseOptions(int argc, char **argv) {
-  Options o;
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    if (a == "--data-dir" && i + 1 < argc) o.root = argv[++i];
-    else if (a == "--port" && i + 1 < argc) o.port = std::atoi(argv[++i]);
-    else if (a == "--bind" && i + 1 < argc) o.bind = argv[++i];
-    else if (a == "--help" || a == "-h") o.help = true;
-    else if (!a.empty() && a[0] != '-' && o.command.empty()) o.command = a;
-  }
-  return o;
-}
 
 void cleanupStaleUploads() {
   std::error_code ec;
@@ -302,6 +307,64 @@ void cleanupStaleUploads() {
   for (auto &e : fs::directory_iterator(dir, ec)) {
     fs::remove(e.path(), ec);
   }
+}
+
+// Unified, idempotent teardown for every runPanel exit path (bind failure,
+// signal stop, exec failure and exception unwinding via destructor).
+struct PanelRuntimeGuard {
+  HttpServer &server;
+  LegacyMonitor &legacy;
+  int &wakeFd;
+  bool stopped = false;
+
+  void stop() noexcept {
+    if (stopped) return;
+    stopped = true;
+    agent::stopping.store(true);
+    legacy.stop();
+    stopDnsSchedulers();
+    stopMonitorThread();
+    server.stop();
+    setMainWakeFn({});
+    g_mainWakeFd.store(-1, std::memory_order_relaxed);
+    if (wakeFd >= 0) {
+      ::close(wakeFd);
+      wakeFd = -1;
+    }
+  }
+
+  ~PanelRuntimeGuard() { stop(); }
+};
+
+struct Options {
+  std::string root, bind;
+  int port = 0;
+  std::string command;
+  std::string error;
+  bool help = false;
+};
+
+Options parseOptions(int argc, char **argv) {
+  Options o;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--data-dir" || a == "--port" || a == "--bind") {
+      if (i + 1 < argc) {
+        if (a == "--data-dir") o.root = argv[++i];
+        else if (a == "--port") o.port = std::atoi(argv[++i]);
+        else o.bind = argv[++i];
+      } else if (o.error.empty()) {
+        o.error = "Option requires an argument: " + a;
+      }
+    } else if (a == "--help" || a == "-h") {
+      o.help = true;
+    } else if (!a.empty() && a[0] == '-') {
+      if (o.error.empty()) o.error = "Unknown option: " + a;
+    } else if (o.command.empty()) {
+      o.command = a;
+    }
+  }
+  return o;
 }
 
 } // namespace
@@ -318,6 +381,10 @@ int runPanel(int argc, char **argv) {
 #endif
 
   Options opt = parseOptions(argc, argv);
+  if (!opt.error.empty()) {
+    std::cerr << opt.error << "\n";
+    return 2;
+  }
   if (opt.help) {
     std::cout << kUsage;
     return 0;
@@ -354,6 +421,7 @@ int runPanel(int argc, char **argv) {
     return 1;
   }
   cleanupStaleUploads();
+  cleanupStaleUpgradeArchives();
   PanelInfo info = preparePanel(opt.bind, opt.port);
   if (std::getenv("WUSHANG_SYSTEM_SERVICE") == nullptr) printPanelInfo(info);
   if (!info.initialPassword.empty())
@@ -369,10 +437,17 @@ int runPanel(int argc, char **argv) {
   g_mainWakeFd.store(wakeFd, std::memory_order_relaxed);
   setMainWakeFn([] { wakeMainFd(); });
 
+  HttpServer server;
+  server.setHandler(dispatchHttp);
+  server.setWsHandler(handleWs);
+  server.setStreamCheck(checkUploadStream);
+  LegacyMonitor legacyMonitor;
+  PanelRuntimeGuard guard{server, legacyMonitor, wakeFd};
+
   // Website directories and generated assets must be readable by the web worker.
   umask(0022);
   startMonitorThread();
-  startLegacyMonitorAgent();
+  legacyMonitor.start();
 
   registerCoreRoutes();
   auth::registerAuthRoutes();
@@ -385,11 +460,6 @@ int runPanel(int argc, char **argv) {
   registerTerminalRoutes();
   registerDnsRoutes();
   router().setGuard(auth::guard);
-
-  HttpServer server;
-  server.setHandler(dispatchHttp);
-  server.setWsHandler(handleWs);
-  server.setStreamCheck(checkUploadStream);
 
   auto startServer = [&]() -> bool {
     // 默认监听所有地址；开启 IPv6（默认）时使用双栈 "::"，同时服务 IPv4 与 IPv6。
@@ -423,12 +493,7 @@ int runPanel(int argc, char **argv) {
     return true;
   };
   if (!startServer()) {
-    stopMonitorThread();
-    setMainWakeFn({});
-    if (wakeFd >= 0) {
-      g_mainWakeFd.store(-1, std::memory_order_relaxed);
-      ::close(wakeFd);
-    }
+    guard.stop();
     return 1;
   }
 
@@ -439,21 +504,17 @@ int runPanel(int argc, char **argv) {
   while (!agent::stopping.load()) {
     if (wakeFd >= 0) {
       struct pollfd p{wakeFd, POLLIN, 0};
-      ::poll(&p, 1, -1);
+      ::poll(&p, 1, 2000);
       uint64_t val = 0;
       while (::read(wakeFd, &val, sizeof val) > 0) {}
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
+    // Once update.sh exits (success or rollback) it releases the update lock;
+    // clean the snapshot promptly without touching an active rollback.
+    cleanupStaleUpgradeArchives();
     if (restartRequested().exchange(false)) {
-      stopDnsSchedulers();
-      stopMonitorThread();
-      server.stop();
-      setMainWakeFn({});
-      if (wakeFd >= 0) {
-        g_mainWakeFd.store(-1, std::memory_order_relaxed);
-        ::close(wakeFd);
-      }
+      guard.stop();
       std::vector<char *> args;
       for (auto &s : g_argv) args.push_back(const_cast<char *>(s.c_str()));
       args.push_back(nullptr);
@@ -472,14 +533,7 @@ int runPanel(int argc, char **argv) {
       }
     }
   }
-  stopDnsSchedulers();
-  stopMonitorThread();
-  server.stop();
-  setMainWakeFn({});
-  if (wakeFd >= 0) {
-    g_mainWakeFd.store(-1, std::memory_order_relaxed);
-    ::close(wakeFd);
-  }
+  guard.stop();
   return 0;
 }
 

@@ -250,6 +250,9 @@ int runCli(const std::string &command, const std::string &rootOverride) {
     std::cerr << "无法打开面板数据：" << err << "\n";
     return 1;
   }
+  // Lock-guarded: during an active update.sh this is a no-op, so rollback keeps
+  // its snapshot; outside updates it clears leftovers from earlier runs.
+  cleanupStaleUpgradeArchives();
   if (command == "health") return cmdHealth();
   if (command == "info") return cmdInfo(root);
   if (command == "reset-password") return cmdResetPassword(root);

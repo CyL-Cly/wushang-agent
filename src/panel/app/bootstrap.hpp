@@ -42,6 +42,14 @@ std::string panelKeyFile();
 // Ensures a usable certificate/key pair exists; generates a self-signed one.
 bool ensurePanelTls(std::string &err);
 
+// Removes leftover self-upgrade snapshot archives (upgrade.tgz and its .tmp)
+// only when no update.sh process holds the update lock. While update.sh holds
+// the lock its EXIT trap may still roll back panel.db from that snapshot, so the
+// archive must never be unlinked until the lock is free.
+bool cleanupStaleUpgradeArchives(
+    const std::string &lockFile = "/var/run/wushang-update.flock",
+    const std::string &lockDir = "/var/run/wushang-update.lock");
+
 // Extracts an address from a https://lite.ipcheck.ing/ response body. The
 // endpoint answers with a bare address or with `{"ip":"..."}` depending on the
 // client, so both shapes are accepted; anything else yields an empty string.
