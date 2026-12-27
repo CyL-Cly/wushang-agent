@@ -5,6 +5,9 @@
 #include <vector>
 
 namespace panel {
+
+inline constexpr int64_t kMonitorRetentionSec = 7 * 86400;
+
 struct NetAddrCandidate {
   std::string iface;
   std::string ip;
@@ -17,6 +20,7 @@ std::vector<std::string> filterAndSortLocalAddresses(const std::vector<NetAddrCa
 void startMonitorThread();
 void stopMonitorThread();
 void flushMonitorBuffer();
+int64_t pruneMonitorHistory(int64_t nowSec, int batchSize = 1000, int maxBatches = 64);
 void updatePanelPresence(const std::string &tabId, bool visible);
 void touchPanelTab(const std::string &tabId);
 void notifyMonitorCadence();

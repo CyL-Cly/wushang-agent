@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <csignal>
 #include <cstring>
+#include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pty.h>
@@ -14,6 +16,32 @@
 #include <unistd.h>
 
 namespace panel {
+
+namespace {
+
+// Signal every process in the PTY's login session. Job control places background
+// jobs into their own process groups, so kill(-shellPid, ...) reaches only the
+// shell's group and would orphan jobs (e.g. `sleep 300 &`). A SID cannot be reused
+// while any process still belongs to that session, so matching getsid(p) == sid
+// never targets unrelated processes.
+void signalPtySession(pid_t sid, int sig) {
+  DIR *d = ::opendir("/proc");
+  if (d) {
+    while (struct dirent *ent = ::readdir(d)) {
+      if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+      char *end = nullptr;
+      long p = std::strtol(ent->d_name, &end, 10);
+      if (!end || *end != '\0' || p <= 0) continue;
+      pid_t tp = static_cast<pid_t>(p);
+      if (tp == ::getpid() || ::getpgid(tp) == ::getpgrp()) continue;
+      if (::getsid(tp) == sid) ::kill(tp, sig);
+    }
+    ::closedir(d);
+  }
+  ::kill(sid, sig);
+}
+
+} // namespace
 
 void handleTerminalWs(Conn &conn, const Request &req) {
   std::string key = req.header("sec-websocket-key");
@@ -82,7 +110,9 @@ void handleTerminalWs(Conn &conn, const Request &req) {
     ~LiveSessionGuard() { auth::unregisterLiveSession(live); }
   } liveGuard{live};
   const int64_t revalidateEveryMs = 5000;
-  int64_t lastRevalidateMs = util::nowMs();
+  // Re-check on the first loop pass as well: the session may have been revoked
+  // between the handshake check and registerLiveSession above.
+  int64_t lastRevalidateMs = util::nowMs() - revalidateEveryMs;
 
   bool alive = true;
   while (alive) {
@@ -184,11 +214,23 @@ void handleTerminalWs(Conn &conn, const Request &req) {
     }
   }
   if (childPidFd >= 0) ::close(childPidFd);
+  // SIGHUP the whole PTY session (including background job groups), close the PTY
+  // master for kernel hangup, and give jobs a short grace period before SIGKILLing
+  // any session members that ignored SIGHUP. Immediate SIGKILL to only the shell
+  // left orphaned jobs behind; killing only -pid missed job-control groups.
+  signalPtySession(pid, SIGHUP);
   ::close(master);
-  kill(pid, SIGHUP);
-  ::kill(pid, SIGKILL);
-  // Reap the child synchronously: with WNOHANG a freshly SIGKILLed child may
-  // not have exited yet and would stay behind as a zombie.
+  // Keep the child unreaped (WNOWAIT) during the grace period so its PID/SID
+  // cannot be recycled before we finish signalling session members.
+  for (int i = 0; i < 25; ++i) {
+    siginfo_t si{};
+    int r = ::waitid(P_PID, static_cast<id_t>(pid), &si, WEXITED | WNOHANG | WNOWAIT);
+    if (r == 0 && si.si_pid == pid) break;
+    if (r < 0 && errno != EINTR) break;
+    usleep(20000);
+  }
+  signalPtySession(pid, SIGKILL);
+  // Reap the child synchronously so no zombie is left behind.
   while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
   }
   auditLog("terminal.close", req.user, "ok", "ip=" + req.remote_ip, &req);

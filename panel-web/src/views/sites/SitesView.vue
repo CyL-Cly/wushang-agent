@@ -32,6 +32,8 @@ import { useAsync } from '../../composables/useAsync'
 import { useThemeStore } from '../../stores/theme'
 import { useAuthStore } from '../../stores/auth'
 import CodeEditor from '../../components/CodeEditor.vue'
+import ExpiryBadge from '../../components/ExpiryBadge.vue'
+import { certExpiryInfo, certPatterns, domainMatchesPattern, sslModeLabel, stripHostPort, type ExpiryInfo } from '../../utils/certExpiry'
 
 const message = useMessage()
 const theme = useThemeStore()
@@ -41,8 +43,91 @@ const router = useRouter()
 const web = ref<Record<string, any> | null>(null)
 const sites = useAsync(() => siteApi.list())
 const statusFilter = ref<'all' | 'enabled' | 'disabled' | 'ssl' | 'static' | 'proxy' | 'php' | 'baota'>('all')
+const sslExpiryFilter = ref<'all' | 'ok' | 'warning' | 'critical' | 'expired' | 'no_ssl'>('all')
 const keyword = ref('')
 const isNarrow = ref(typeof window !== 'undefined' ? window.innerWidth < 760 : false)
+
+const siteSslMap = ref<Record<string, Record<string, any>>>({})
+const managedCerts = ref<Certificate[]>([])
+let sslSummarySeq = 0
+
+const sslExpiryOptions = [
+  { label: '全部 SSL 状态', value: 'all' },
+  { label: '证书正常 (≥30天)', value: 'ok' },
+  { label: '证书临期 (15–30天)', value: 'warning' },
+  { label: '证书紧急 (<15天)', value: 'critical' },
+  { label: '证书已过期', value: 'expired' },
+  { label: '未开启 HTTPS', value: 'no_ssl' },
+]
+
+function siteManagedCert(row: Site): Certificate | null {
+  for (const c of managedCerts.value) {
+    const cp = certPatterns(c)
+    if ((row.domains || []).some((d) => cp.some((p) => domainMatchesPattern(stripHostPort(d), p)))) return c
+  }
+  return null
+}
+
+function siteExpiryInfoOf(row: Site): ExpiryInfo | null {
+  if (!row.ssl) return null
+  const info = siteSslMap.value[String(row.id)]
+  const certInfo = info?.cert && typeof info.cert === 'object' ? info.cert : null
+  if (certInfo && (typeof certInfo.days_left === 'number' || certInfo.not_after)) {
+    const dl = typeof certInfo.days_left === 'number' ? certInfo.days_left : undefined
+    return certExpiryInfo({ days_left: dl, not_after: dl === undefined ? certInfo.not_after : undefined })
+  }
+  const mc = siteManagedCert(row)
+  if (mc) return certExpiryInfo({ days_left: mc.days_left, expires: mc.expires, not_after: mc.not_after, status: mc.status })
+  return null
+}
+
+function siteSslModeText(row: Site): string {
+  const info = siteSslMap.value[String(row.id)]
+  return sslModeLabel(info?.ssl_mode ?? row.ssl_mode, false, row.source)
+}
+
+function siteForceHttps(row: Site): boolean {
+  const info = siteSslMap.value[String(row.id)]
+  return Boolean(info?.force_https ?? row.force_https)
+}
+
+async function loadSiteSslSummaries() {
+  const seq = ++sslSummarySeq
+  const list = Array.isArray(sites.data.value) ? sites.data.value : []
+  const targets = list.filter((s) => s.ssl && s.source !== 'baota' && Number(s.id) > 0)
+  const [sslResults, certs] = await Promise.all([
+    Promise.all(
+      targets.map(async (s) => {
+        try {
+          const r = await siteApi.ssl(s.id)
+          return r && typeof r === 'object' && !Array.isArray(r) ? ([String(s.id), r] as const) : null
+        } catch {
+          return null
+        }
+      }),
+    ),
+    certApi
+      .list({ status: 'issued' })
+      .then((r) => (Array.isArray(r) ? r : []))
+      .catch(() => [] as Certificate[]),
+  ])
+  if (seq !== sslSummarySeq) return
+  const map: Record<string, Record<string, any>> = {}
+  for (const item of sslResults) if (item) map[item[0]] = item[1]
+  siteSslMap.value = map
+  managedCerts.value = certs
+}
+
+async function refreshSitesList() {
+  await sites.run()
+  await loadSiteSslSummaries()
+}
+
+function resetSiteFilters() {
+  statusFilter.value = 'all'
+  sslExpiryFilter.value = 'all'
+  keyword.value = ''
+}
 
 function onResize() {
   isNarrow.value = window.innerWidth < 760
@@ -50,7 +135,7 @@ function onResize() {
 
 function onGlobalRefresh() {
   void loadWeb()
-  void sites.run()
+  void sites.run().then(() => loadSiteSslSummaries())
 }
 
 const siteCounts = computed(() => {
@@ -76,6 +161,14 @@ const filteredSites = computed(() => {
     if (statusFilter.value === 'ssl' && !s.ssl) return false
     if (['static', 'proxy', 'php'].includes(statusFilter.value) && s.type !== statusFilter.value) return false
     if (statusFilter.value === 'baota' && s.source !== 'baota') return false
+    if (sslExpiryFilter.value !== 'all') {
+      if (sslExpiryFilter.value === 'no_ssl') {
+        if (s.ssl) return false
+      } else {
+        const exp = siteExpiryInfoOf(s)
+        if (!exp || exp.level !== sslExpiryFilter.value) return false
+      }
+    }
     if (!kw) return true
     const hay = `${s.name || ''} ${(s.domains || []).join(' ')} ${s.root || ''} ${s.proxy_target || ''} ${s.remark || ''}`.toLowerCase()
     return hay.includes(kw)
@@ -707,9 +800,12 @@ const columns = computed<DataTableColumns<Site>>(() => [
   {
     title: '状态',
     key: 'state',
-    width: 210,
-    render: (row) =>
-      h(NSpace, { size: 4, wrap: false }, {
+    width: 290,
+    render: (row) => {
+      const exp = siteExpiryInfoOf(row)
+      const modeText = row.ssl ? siteSslModeText(row) : ''
+      const forceHttps = row.ssl && siteForceHttps(row)
+      return h(NSpace, { size: 4, wrap: true }, {
         default: () => [
           h(NTag, { size: 'small', bordered: false, type: row.enabled ? 'success' : 'default' }, { default: () => (row.enabled ? '运行中' : '已停用') }),
           h(
@@ -726,10 +822,24 @@ const columns = computed<DataTableColumns<Site>>(() => [
             },
             { default: () => row.source === 'baota' && !row.config_exists ? 'HTTPS 未知' : row.ssl ? 'HTTPS' : '未部署 SSL' },
           ),
+          exp && exp.daysLeft !== null
+            ? h(ExpiryBadge, {
+                daysLeft: exp.daysLeft,
+                compact: true,
+                size: 'small',
+              })
+            : null,
+          modeText
+            ? h(NTag, { size: 'small', bordered: false, type: 'default', class: 'site-ssl-mode-tag' }, { default: () => modeText })
+            : null,
+          forceHttps
+            ? h(NTag, { size: 'small', bordered: false, type: 'info', class: 'site-force-https-tag' }, { default: () => '强制 HTTPS' })
+            : null,
           row.waf ? h(NTag, { size: 'small', bordered: false, type: 'success' }, { default: () => 'WAF' }) : null,
           row.custom_config ? h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '自定义' }) : null,
         ],
-      }),
+      })
+    },
   },
   {
     title: '操作',
@@ -771,6 +881,7 @@ onMounted(async () => {
   window.addEventListener('ws:refresh', onGlobalRefresh)
   await loadWeb()
   await sites.run()
+  void loadSiteSslSummaries()
 })
 
 onBeforeUnmount(() => {
@@ -787,7 +898,7 @@ onBeforeUnmount(() => {
         <div class="ws-muted head-sub">面板生成站点配置，自动测试并重载<router-link class="ws-link" to="/sites/webserver">Web 服务器</router-link>。可统一管理<router-link class="ws-link" to="/ssl/certificates">SSL 证书</router-link>和<router-link class="ws-link" to="/waf">WAF 规则</router-link>。</div>
       </div>
       <n-space>
-        <n-button secondary @click="sites.run()">
+        <n-button secondary @click="refreshSitesList">
           <template #icon><RefreshCw :size="15" /></template>
           刷新
         </n-button>
@@ -827,9 +938,31 @@ onBeforeUnmount(() => {
           <button v-if="siteCounts.php || statusFilter === 'php'" class="pill-btn" :class="{ active: statusFilter === 'php' }" @click="statusFilter = 'php'">PHP ({{ siteCounts.php }})</button>
           <button v-if="siteCounts.baota || statusFilter === 'baota'" class="pill-btn" :class="{ active: statusFilter === 'baota' }" @click="statusFilter = 'baota'">宝塔 ({{ siteCounts.baota }})</button>
         </div>
-        <n-input v-model:value="keyword" size="small" clearable placeholder="搜索站点名、域名、目录或备注" style="width: 240px">
-          <template #prefix><n-icon :component="Search" :size="14" /></template>
-        </n-input>
+        <div class="site-filter-right">
+          <n-select
+            v-model:value="sslExpiryFilter"
+            :options="sslExpiryOptions"
+            size="small"
+            class="site-ssl-expiry-select"
+            aria-label="SSL 到期状态筛选"
+            style="width: 168px"
+          />
+          <n-input v-model:value="keyword" size="small" clearable placeholder="搜索站点名、域名、目录或备注" style="width: 240px">
+            <template #prefix><n-icon :component="Search" :size="14" /></template>
+          </n-input>
+        </div>
+      </div>
+      <div class="site-filter-meta">
+        <span class="ws-muted filter-summary ws-num">显示 {{ filteredSites.length }} / {{ siteCounts.all }} 个站点</span>
+        <n-button
+          v-if="statusFilter !== 'all' || sslExpiryFilter !== 'all' || keyword"
+          size="tiny"
+          quaternary
+          class="reset-site-filter"
+          @click="resetSiteFilters"
+        >
+          重置筛选
+        </n-button>
       </div>
       <n-data-table
         :columns="columns"
@@ -1462,6 +1595,22 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+.site-filter-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.site-filter-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -4px 0 8px;
+  min-height: 22px;
+}
+.filter-summary {
+  font-size: 12px;
 }
 .pill-btn {
   height: 27px;

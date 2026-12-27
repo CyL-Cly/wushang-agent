@@ -191,6 +191,7 @@ constexpr int64_t kBodyDeadlineMs = 120000;       // complete body of a normal A
 constexpr int64_t kStreamBodyDeadlineMs = 1800000; // complete body of a streamed upload (30 min)
 constexpr int64_t kRateWindowMs = 10000;           // transfer-rate window
 constexpr size_t kMinBytesPerWindow = 10u * 1024u; // ~1 KiB/s average minimum
+constexpr int64_t kQueueDeadlineMs = 10000;        // max time a conn may wait in readyQueue_
 
 bool spawnDetachedSmallStack(void *(*fn)(void *), void *arg) {
   pthread_attr_t attr;
@@ -224,19 +225,70 @@ struct ParsedHead {
   bool ambiguousFraming = false;
 };
 
+bool isTokenChar(unsigned char c) {
+  if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool headerHasToken(const std::string &value, const std::string &token) {
+  for (auto &part : util::split(value, ','))
+    if (util::lower(util::trim(part)) == token) return true;
+  return false;
+}
+
 bool parseHead(const std::string &head, ParsedHead &out) {
-  auto lines = util::splitLines(head);
+  // Every line break in the head must be CRLF. Accepting bare LF (or leaving a
+  // bare CR inside a line) makes our boundaries disagree with strict proxies.
+  for (size_t i = 0; i < head.size(); ++i) {
+    if (head[i] == '\r' && (i + 1 >= head.size() || head[i + 1] != '\n')) return false;
+    if (head[i] == '\n' && (i == 0 || head[i - 1] != '\r')) return false;
+  }
+  std::vector<std::string> lines;
+  size_t start = 0;
+  while (true) {
+    size_t p = head.find("\r\n", start);
+    if (p == std::string::npos) {
+      lines.push_back(head.substr(start));
+      break;
+    }
+    lines.push_back(head.substr(start, p - start));
+    start = p + 2;
+  }
   if (lines.empty()) return false;
-  auto parts = util::split(lines[0], ' ');
-  if (parts.size() != 3) return false;
-  out.method = std::move(parts[0]);
-  out.target = std::move(parts[1]);
-  out.version = std::move(parts[2]);
+  // Request-line = method SP request-target SP HTTP-version, single SP only.
+  const std::string &reqLine = lines[0];
+  size_t sp1 = reqLine.find(' ');
+  if (sp1 == std::string::npos || sp1 == 0) return false;
+  size_t sp2 = reqLine.find(' ', sp1 + 1);
+  if (sp2 == std::string::npos || sp2 == sp1 + 1 || sp2 + 1 >= reqLine.size()) return false;
+  if (reqLine.find(' ', sp2 + 1) != std::string::npos) return false;
+  out.method = reqLine.substr(0, sp1);
+  out.target = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+  out.version = reqLine.substr(sp2 + 1);
+  for (unsigned char ch : out.method)
+    if (!isTokenChar(ch)) return false;
+  for (unsigned char ch : out.target)
+    if (ch <= 0x20 || ch == 0x7f) return false;
+
   for (size_t i = 1; i < lines.size(); ++i) {
-    auto c = lines[i].find(':');
-    if (c == std::string::npos) return false;
-    std::string k = util::lower(util::trim(lines[i].substr(0, c)));
-    std::string v = util::trim(lines[i].substr(c + 1));
+    const std::string &line = lines[i];
+    if (line.empty()) return false;
+    auto c = line.find(':');
+    if (c == std::string::npos || c == 0) return false;
+    // Reject leading whitespace (obs-fold) and whitespace before the colon.
+    for (size_t j = 0; j < c; ++j)
+      if (!isTokenChar((unsigned char)line[j])) return false;
+    std::string k = util::lower(line.substr(0, c));
+    std::string rawValue = line.substr(c + 1);
+    for (unsigned char ch : rawValue)
+      if ((ch < 0x20 && ch != '\t') || ch == 0x7f) return false;
+    std::string v = util::trim(rawValue);
     if (k == "content-length" || k == "transfer-encoding") {
       if (out.headers.count(k)) out.ambiguousFraming = true;
     }
@@ -492,8 +544,13 @@ void HttpServer::enqueueConn(Conn *conn) {
   bool needSpawn = false;
   {
     std::lock_guard lk(poolMu_);
+    conn->idleDeadlineMs = util::nowMs() + kQueueDeadlineMs;
     readyQueue_.push_back(conn);
-    if (idleWorkers_ == 0 && activeWorkers_ < maxWorkers_) {
+    // Spawn based on backlog vs idle workers rather than idleWorkers_ == 0:
+    // a worker woken by notify_one only decrements idleWorkers_ after it
+    // reacquires poolMu_, so back-to-back enqueues could otherwise coalesce
+    // into a single wake-up and leave queued connections without a worker.
+    if (readyQueue_.size() > idleWorkers_ && activeWorkers_ < maxWorkers_) {
       ++activeWorkers_;
       needSpawn = true;
     }
@@ -693,6 +750,13 @@ void HttpServer::workerLoop() {
       conn = readyQueue_.front();
       readyQueue_.pop_front();
     }
+    if (conn->idleDeadlineMs != 0 && util::nowMs() > conn->idleDeadlineMs) {
+      // A connection that waited too long in the queue (e.g. a slow-drip
+      // backlog) must not pin a worker with a fresh head-read budget.
+      releaseConn();
+      delete conn;
+      continue;
+    }
     try {
       handleConn(conn);
     } catch (...) {
@@ -762,33 +826,43 @@ void HttpServer::handleConn(Conn *c) {
       req.query = req.target.substr(qpos + 1);
     }
     req.q = util::parseQuery(req.query);
-    bool keepAlive = ph.version == "HTTP/1.1" && util::lower(req.header("connection")) != "close";
-    if (util::lower(req.header("connection")) == "keep-alive" && ph.version != "HTTP/1.1") keepAlive = true;
+    const std::string &connHeader = req.header("connection");
+    bool keepAlive = ph.version == "HTTP/1.1" && !headerHasToken(connHeader, "close");
+    if (headerHasToken(connHeader, "keep-alive") && !headerHasToken(connHeader, "close")) keepAlive = true;
 
     std::string te = util::lower(req.header("transfer-encoding"));
     size_t contentLength = 0;
-    bool hasLength = false;
-    if (!req.header("content-length").empty()) {
+    bool hasLength = req.hasHeader("content-length");
+    if (hasLength) {
+      // Content-Length = 1*DIGIT: no sign, no commas, and present-but-empty is
+      // invalid rather than "no Content-Length".
+      const std::string &cl = req.header("content-length");
+      if (cl.empty() || cl.size() > 19 || cl.find_first_not_of("0123456789") != std::string::npos) {
+        c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        break;
+      }
       try {
-        size_t used = 0;
-        std::string cl = util::trim(req.header("content-length"));
-        contentLength = std::stoull(cl, &used);
-        if (used != cl.size()) throw std::invalid_argument("trailing characters");
+        contentLength = std::stoull(cl);
       } catch (...) {
         c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         break;
       }
-      hasLength = true;
     }
-    // Refuse every framing a proxy could read differently: an unknown transfer
-    // coding, or Content-Length together with Transfer-Encoding.
-    if (!te.empty() && te != "chunked") {
-      c->writeAll(std::string("HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-      break;
-    }
-    if (!te.empty() && hasLength) {
-      c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-      break;
+    // Refuse every framing a proxy could read differently: an unknown or empty
+    // transfer coding, or Content-Length together with Transfer-Encoding.
+    if (req.hasHeader("transfer-encoding")) {
+      if (hasLength) {
+        c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        break;
+      }
+      if (te.empty()) {
+        c->writeAll(std::string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        break;
+      }
+      if (te != "chunked") {
+        c->writeAll(std::string("HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        break;
+      }
     }
 
     bool streamToDisk = false;
@@ -888,7 +962,12 @@ void HttpServer::handleConn(Conn *c) {
           }
         }
         if (badChunk) break;
-        std::string sizeLine = util::trim(c->buf.substr(c->bufOff, lineEnd - c->bufOff));
+        std::string rawSizeLine = c->buf.substr(c->bufOff, lineEnd - c->bufOff);
+        // No bare CR/LF (also not hidden inside a chunk extension) or controls.
+        for (unsigned char ch : rawSizeLine)
+          if (ch < 0x20 || ch == 0x7f) badChunk = true;
+        if (badChunk) break;
+        std::string sizeLine = util::trim(rawSizeLine);
         c->bufOff = lineEnd + 2;
         c->compactBuf();
         auto semi = sizeLine.find(';');
@@ -924,10 +1003,26 @@ void HttpServer::handleConn(Conn *c) {
               }
               continue;
             }
-            bool blank = (pos == c->bufOff);
+            std::string tline = c->buf.substr(c->bufOff, pos - c->bufOff);
+            bool blank = tline.empty();
             c->bufOff = pos + 2;
             c->compactBuf();
             if (blank) break;
+            auto colon = tline.find(':');
+            bool okLine = (colon != std::string::npos && colon > 0);
+            if (okLine) {
+              for (size_t j = 0; j < colon && okLine; ++j)
+                if (!isTokenChar((unsigned char)tline[j])) okLine = false;
+              for (unsigned char ch : tline)
+                if ((ch < 0x20 && ch != '\t') || ch == 0x7f) okLine = false;
+              // Framing/routing fields are never permitted in trailers.
+              std::string tk = util::lower(tline.substr(0, colon));
+              if (tk == "content-length" || tk == "transfer-encoding" || tk == "host") okLine = false;
+            }
+            if (!okLine) {
+              badChunk = true;
+              break;
+            }
           }
           break;
         }

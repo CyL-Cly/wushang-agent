@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <set>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -3694,6 +3695,289 @@ TEST(PanelMonitor, HistoryDownsamplingAndOnDemandProcesses) {
   EXPECT_GE(total, 1u);
   EXPECT_LE(procs.size(), 5u);
   EXPECT_TRUE(procs.isArray());
+}
+
+namespace {
+
+struct TwoDbFilesGuard {
+  TwoDbFilesGuard(Db *aDb, Db *bDb, const std::string &p) : a(aDb), b(bDb), path(p) {}
+  Db *a = nullptr;
+  Db *b = nullptr;
+  std::string path;
+  ~TwoDbFilesGuard() {
+    if (b) b->close();
+    if (a) a->close();
+    for (const char *suffix : {"", "-wal", "-shm"}) ::unlink((path + suffix).c_str());
+  }
+};
+
+int64_t pragmaIntValue(Db &d, const std::string &name) {
+  auto rows = d.query("PRAGMA " + name);
+  if (rows.empty() || rows[0].cols.empty()) return -1;
+  try {
+    return std::stoll(rows[0].cols.begin()->second);
+  } catch (...) {
+    return -1;
+  }
+}
+
+std::string pragmaTextValue(Db &d, const std::string &name) {
+  auto rows = d.query("PRAGMA " + name);
+  return rows.empty() || rows[0].cols.empty() ? "" : rows[0].cols.begin()->second;
+}
+
+} // namespace
+
+TEST(PanelDb, WalPragmasAndPassiveCheckpoint) {
+  static int seq = 0;
+  const std::string path =
+      "/tmp/wushang-db-wal-test-" + std::to_string(::getpid()) + "-" + std::to_string(seq++) + ".db";
+  Db localDb, secondDb;
+  TwoDbFilesGuard guard(&localDb, &secondDb, path);
+
+  sqlite3 *raw = nullptr;
+  ASSERT_EQ(sqlite3_open(path.c_str(), &raw), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(raw,
+                         "PRAGMA journal_mode=DELETE;"
+                         "CREATE TABLE monitor(t INTEGER PRIMARY KEY,cpu REAL,mem REAL,net_in REAL,net_out REAL,"
+                         "load REAL,io_read REAL,io_write REAL);",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(raw), SQLITE_OK);
+
+  std::string err;
+  ASSERT_TRUE(localDb.open(path, err)) << err;
+  EXPECT_EQ(pragmaTextValue(localDb, "journal_mode"), "wal");
+  EXPECT_EQ(pragmaIntValue(localDb, "synchronous"), 1);
+  EXPECT_GE(pragmaIntValue(localDb, "busy_timeout"), 10000);
+  EXPECT_EQ(pragmaIntValue(localDb, "journal_size_limit"), 67108864);
+  EXPECT_EQ(pragmaIntValue(localDb, "cache_size"), -4096);
+  EXPECT_EQ(pragmaIntValue(localDb, "wal_autocheckpoint"), 200);
+
+  bool insideTxnCheckpoint = true;
+  localDb.transaction([&] { insideTxnCheckpoint = localDb.checkpointWal(); });
+  EXPECT_FALSE(insideTxnCheckpoint);
+
+  localDb.transaction([&] {
+    for (int i = 0; i < 500; ++i) {
+      localDb.insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?,?,1,1,1,1,1,1)",
+                     {std::to_string(100000 + i), "10.5"});
+    }
+  });
+  EXPECT_TRUE(localDb.checkpointWal());
+
+  ASSERT_TRUE(secondDb.open(path, err)) << err;
+  EXPECT_EQ(pragmaTextValue(secondDb, "journal_mode"), "wal");
+  EXPECT_EQ(pragmaIntValue(secondDb, "synchronous"), 1);
+  EXPECT_GE(pragmaIntValue(secondDb, "busy_timeout"), 10000);
+  EXPECT_EQ(pragmaIntValue(secondDb, "journal_size_limit"), 67108864);
+
+  secondDb.insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(999999,1,1,1,1,1,1,1)");
+  EXPECT_EQ(localDb.query("SELECT count(*) AS c FROM monitor WHERE t<=100499 OR t=999999")[0].getInt("c"), 501);
+
+  localDb.close();
+  EXPECT_FALSE(localDb.checkpointWal());
+  secondDb.close();
+}
+
+TEST(PanelMonitor, RetentionBoundedBatchesAndHistoryBounds) {
+  ensureDb();
+  db().exec("DELETE FROM monitor");
+  const int64_t now = util::nowSec();
+  const int64_t cutoff = now - kMonitorRetentionSec;
+  const std::string cutoffStr = std::to_string(cutoff);
+
+  auto monitorCount = [](const std::string &where = std::string()) -> int64_t {
+    const std::string sql = "SELECT count(*) AS c FROM monitor" + (where.empty() ? "" : " WHERE " + where);
+    auto rows = db().query(sql);
+    return rows.empty() ? -1 : rows[0].getInt("c");
+  };
+
+  db().insert("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<4500) "
+              "INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) "
+              "SELECT ?1-n,12.5,1000,1,2,0.5,1,2 FROM t",
+              {cutoffStr});
+  db().insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?1,12.5,1000,1,2,0.5,1,2)",
+              {cutoffStr});
+  db().insert("WITH RECURSIVE t(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM t WHERE n<359) "
+              "INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) "
+              "SELECT ?1-n*30,12.5,1000,1,2,0.5,1,2 FROM t",
+              {std::to_string(now)});
+  db().insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(?1,12.5,1000,1,2,0.5,1,2)",
+              {std::to_string(now + 600)});
+
+  ASSERT_EQ(monitorCount(), 4862);
+  EXPECT_EQ(pruneMonitorHistory(now, 0, 10), 0);
+  EXPECT_EQ(pruneMonitorHistory(now, 128, 0), 0);
+  EXPECT_EQ(monitorCount(), 4862);
+
+  const std::string pruneSql = "DELETE FROM monitor WHERE t IN (SELECT t FROM monitor WHERE t < ? LIMIT ?)";
+  std::string prunePlan;
+  for (const auto &row : db().query("EXPLAIN QUERY PLAN " + pruneSql, {cutoffStr, "128"}))
+    prunePlan += row.get("detail") + "\n";
+  EXPECT_NE(prunePlan.find("INTEGER PRIMARY KEY"), std::string::npos) << prunePlan;
+  EXPECT_EQ(prunePlan.find("SCAN monitor"), std::string::npos) << prunePlan;
+  EXPECT_EQ(prunePlan.find("TEMP B-TREE"), std::string::npos) << prunePlan;
+
+  std::string rangePlan;
+  for (const auto &row : db().query(
+           "EXPLAIN QUERY PLAN SELECT t,cpu,mem,net_in,net_out,load,io_read,io_write FROM monitor WHERE t>=? AND t<=? ORDER BY t",
+           {std::to_string(now - 1800), std::to_string(now)}))
+    rangePlan += row.get("detail") + "\n";
+  EXPECT_NE(rangePlan.find("INTEGER PRIMARY KEY"), std::string::npos) << rangePlan;
+  EXPECT_EQ(rangePlan.find("SCAN monitor"), std::string::npos) << rangePlan;
+  EXPECT_EQ(rangePlan.find("TEMP B-TREE"), std::string::npos) << rangePlan;
+  EXPECT_TRUE(db().query("PRAGMA index_list(monitor)").empty()) << "t is INTEGER PRIMARY KEY (rowid alias); no extra index";
+
+  EXPECT_EQ(pruneMonitorHistory(now, 512, 3), 1536);
+  EXPECT_EQ(monitorCount("t < " + cutoffStr), 4500 - 1536);
+  EXPECT_EQ(monitorCount(), 4862 - 1536);
+  EXPECT_EQ(monitorCount("t = " + cutoffStr), 1) << "exact retention boundary must be kept";
+
+  EXPECT_EQ(pruneMonitorHistory(now, 512, 64), 2964);
+  EXPECT_EQ(monitorCount("t < " + cutoffStr), 0);
+  EXPECT_EQ(monitorCount(), 362);
+  EXPECT_EQ(pruneMonitorHistory(now), 0);
+
+  const int64_t beforeRaw = util::nowSec();
+  Json raw = historyJson(30, 0);
+  const int64_t afterRaw = util::nowSec();
+  ASSERT_GT(raw.size(), 0u);
+  int64_t prevRawT = 0;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    const int64_t t = raw[i].at("t").asInt();
+    EXPECT_GE(t, beforeRaw - 30 * 60);
+    EXPECT_LE(t, afterRaw);
+    if (i > 0) EXPECT_GT(t, prevRawT);
+    prevRawT = t;
+  }
+
+  const int64_t beforeDs = util::nowSec();
+  Json ds = historyJson(30 * 24 * 60, 120);
+  const int64_t afterDs = util::nowSec();
+  EXPECT_GT(ds.size(), 0u);
+  EXPECT_LE(ds.size(), 122u);
+  int64_t prevDsT = 0;
+  for (size_t i = 0; i < ds.size(); ++i) {
+    const int64_t t = ds[i].at("t").asInt();
+    EXPECT_LE(t, afterDs);
+    if (i > 0) EXPECT_GT(t, prevDsT);
+    prevDsT = t;
+  }
+
+  EXPECT_TRUE(historyJson(0, 10).isArray());
+  Json huge = historyJson(std::numeric_limits<int>::max(), 50);
+  EXPECT_TRUE(huge.isArray());
+  EXPECT_LE(huge.size(), 52u);
+  EXPECT_TRUE(historyJson(std::numeric_limits<int>::min(), 50).isArray());
+
+  db().exec("DELETE FROM monitor");
+}
+
+TEST(PanelMonitor, RetentionPruneWithPinnedReaderAndConcurrentWriter) {
+  ensureDb();
+  db().exec("DELETE FROM monitor");
+  std::string dbFile;
+  for (const auto &r : db().query("PRAGMA database_list"))
+    if (r.get("name") == "main") dbFile = r.get("file");
+  ASSERT_FALSE(dbFile.empty());
+
+  const int64_t now = util::nowSec();
+  const int64_t cutoff = now - kMonitorRetentionSec;
+  const std::string cutoffStr = std::to_string(cutoff);
+  db().insert("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<5000) "
+              "INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) "
+              "SELECT ?1-n,12.5,1000,1,2,0.5,1,2 FROM t",
+              {cutoffStr});
+  db().insert("WITH RECURSIVE t(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM t WHERE n<499) "
+              "INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) "
+              "SELECT ?1-1000-n,12.5,1000,1,2,0.5,1,2 FROM t",
+              {std::to_string(now)});
+
+  sqlite3 *reader = nullptr;
+  struct RawHandleGuard {
+    sqlite3 **slot;
+    ~RawHandleGuard() {
+      if (*slot) sqlite3_close(*slot);
+    }
+  } readerGuard{&reader};
+
+  ASSERT_EQ(sqlite3_open_v2(dbFile.c_str(), &reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_busy_timeout(reader, 0), SQLITE_OK); // zero busy timeout: prune must never lock readers out
+  ASSERT_EQ(sqlite3_exec(reader, "BEGIN", nullptr, nullptr, nullptr), SQLITE_OK);
+
+  auto readerCount = [&](long long &out) -> int {
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(reader, "SELECT count(*) FROM monitor", -1, &st, nullptr) != SQLITE_OK) {
+      if (st) sqlite3_finalize(st);
+      return sqlite3_errcode(reader);
+    }
+    const int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) out = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW ? SQLITE_OK : rc;
+  };
+
+  long long snapshotBefore = 0;
+  ASSERT_EQ(readerCount(snapshotBefore), SQLITE_OK);
+  ASSERT_EQ(snapshotBefore, 5500);
+
+  std::atomic<int> writerErrors{0};
+  std::thread writerThread([&] {
+    sqlite3 *w = nullptr;
+    if (sqlite3_open_v2(dbFile.c_str(), &w, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+      if (w) sqlite3_close(w);
+      ++writerErrors;
+      return;
+    }
+    sqlite3_busy_timeout(w, 10000);
+    sqlite3_exec(w, "PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(w,
+                           "INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) "
+                           "VALUES(?1,10,20,30,40,1,50,60)",
+                           -1, &st, nullptr) != SQLITE_OK) {
+      ++writerErrors;
+      if (st) sqlite3_finalize(st);
+      sqlite3_close(w);
+      return;
+    }
+    for (int i = 0; i < 300; ++i) {
+      sqlite3_reset(st);
+      sqlite3_bind_int64(st, 1, now - i);
+      if (sqlite3_step(st) != SQLITE_DONE) ++writerErrors;
+      if (i % 5 == 0) std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+    sqlite3_finalize(st);
+    if (sqlite3_close(w) != SQLITE_OK) ++writerErrors;
+  });
+
+  int64_t pruned = -1;
+  std::string pruneError;
+  try {
+    pruned = pruneMonitorHistory(now, 128, 200);
+  } catch (const std::exception &e) {
+    pruneError = e.what();
+  }
+  writerThread.join();
+
+  EXPECT_EQ(pruned, 5000) << pruneError;
+  EXPECT_EQ(writerErrors.load(), 0);
+
+  long long duringOldSnapshot = -1;
+  EXPECT_EQ(readerCount(duringOldSnapshot), SQLITE_OK);
+  EXPECT_EQ(duringOldSnapshot, 5500) << "pinned reader must keep its consistent pre-prune snapshot";
+
+  ASSERT_EQ(sqlite3_exec(reader, "COMMIT", nullptr, nullptr, nullptr), SQLITE_OK);
+  long long afterCommit = -1;
+  EXPECT_EQ(readerCount(afterCommit), SQLITE_OK);
+  EXPECT_EQ(afterCommit, 800) << "expected 500 seeded recent + 300 concurrent writer rows, 0 expired";
+  EXPECT_EQ(pruneMonitorHistory(now), 0);
+  EXPECT_TRUE(db().checkpointWal());
+
+  EXPECT_EQ(sqlite3_close(reader), SQLITE_OK);
+  reader = nullptr;
+  db().exec("DELETE FROM monitor");
 }
 
 TEST(PanelMonitor, VisibilityAndDashboardSubscriptionCadence) {

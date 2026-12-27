@@ -74,19 +74,32 @@ void setAuthTableChangedHook(std::function<void()> hook) {
 
 bool Db::open(const std::string &path, std::string &err) {
   std::lock_guard lock(mu_);
+  if (db_) close();
   int rc = sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                            nullptr);
   if (rc != SQLITE_OK) {
     err = db_ ? sqlite3_errmsg(db_) : "cannot open database";
     if (db_) {
-      sqlite3_close(db_);
+      if (sqlite3_close(db_) != SQLITE_OK) sqlite3_close_v2(db_);
       db_ = nullptr;
     }
     return false;
   }
-  sqlite3_busy_timeout(db_, 5000);
-  exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; "
-       "PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=200; PRAGMA mmap_size=0;");
+  try {
+    sqlite3_busy_timeout(db_, 10000);
+    std::string mode;
+    for (const auto &row : query("PRAGMA journal_mode=WAL;")) mode = util::lower(row.get("journal_mode"));
+    if (mode == "wal") exec("PRAGMA synchronous=NORMAL;");
+    exec("PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=200; "
+         "PRAGMA journal_size_limit=67108864; PRAGMA mmap_size=0;");
+  } catch (const std::exception &e) {
+    err = e.what();
+    if (db_) {
+      if (sqlite3_close(db_) != SQLITE_OK) sqlite3_close_v2(db_);
+      db_ = nullptr;
+    }
+    return false;
+  }
   invalidateSettingsCache();
   fireDbResetHook();
   return true;
@@ -114,6 +127,14 @@ void Db::close() {
   // defers the release if a statement somehow outlived its call site.
   if (sqlite3_close(db_) != SQLITE_OK) sqlite3_close_v2(db_);
   db_ = nullptr;
+}
+
+bool Db::checkpointWal() {
+  std::lock_guard lock(mu_);
+  if (!db_ || sqlite3_get_autocommit(db_) == 0) return false;
+  int logFrames = -1, checkpointed = -1;
+  return sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointed) ==
+         SQLITE_OK;
 }
 
 void Db::exec(const std::string &sql) {

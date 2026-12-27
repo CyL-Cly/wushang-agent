@@ -157,7 +157,7 @@ Response settingsSet(Request &req) {
       "panel_allowed_ips", "panel_trusted_proxies", "session_timeout", "session_idle",   "password_min_len",
       "password_complexity", "login_max_fail", "login_window",       "login_ban_sec",   "webserver",
       "mail_smtp",        "mail_port",        "mail_user",           "mail_pass",       "mail_to",
-      "mail_tls"};
+      "mail_tls",         "dns_probe_verify_tls"};
   bool rebind = false;
   std::string bind = getSetting("panel_bind", "0.0.0.0");
   auto setting = [&](const std::string &key, const std::string &fallback) {
@@ -193,6 +193,14 @@ Response settingsSet(Request &req) {
       if (t < 300) fail("会话超时至少 300 秒");
     }
     if (k == "panel_name" && util::trim(val).empty()) fail("面板名称不能为空");
+    if (k == "dns_probe_verify_tls") {
+      // HTTPS DNS failover probes verify certificates by default ("1"); "0" is
+      // the explicit opt-out for self-signed / connectivity-only endpoints.
+      std::string lv = util::lower(util::trim(val));
+      check(lv == "0" || lv == "1" || lv == "true" || lv == "false",
+            "dns_probe_verify_tls 只能是 true 或 false");
+      val = (lv == "0" || lv == "false") ? "0" : "1";
+    }
     setSetting(k, val);
     if (k == "panel_port") port = val;
     if (k == "panel_bind") bind = val;

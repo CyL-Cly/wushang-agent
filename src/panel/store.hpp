@@ -54,6 +54,9 @@ public:
   int64_t insert(const std::string &sql, const std::vector<std::string> &params = {});
   int changes();
   int64_t lastInsertId();
+  // Runs a non-blocking PASSIVE WAL checkpoint. Returns false if the connection
+  // is closed or currently inside a transaction on this handle.
+  bool checkpointWal();
   // Keep the connection private from ATTACH through DETACH, including rollback.
   void attachedTransaction(const std::string &path, const std::function<void()> &fn);
 

@@ -50,6 +50,9 @@ std::mutex g_liveMu;
 std::unordered_map<std::string, std::vector<std::weak_ptr<LiveSession>>> g_live;
 
 void signalLive(const std::vector<std::weak_ptr<LiveSession>> &entries) {
+  // Hold g_liveMu while touching wakeFd so a concurrent unregisterLiveSession
+  // cannot close (and let the OS reuse) the fd between check and write.
+  std::lock_guard lk(g_liveMu);
   for (auto &weak : entries) {
     auto live = weak.lock();
     if (!live) continue;
@@ -297,11 +300,12 @@ std::string createSession(const std::string &user, const Request &req) {
 }
 
 void invalidateSessionCache() {
-  {
-    std::lock_guard lk(g_sessCacheMu);
-    g_sessCache.clear();
-  }
+  // Bump the epoch and clear entries inside one lock acquisition. Releasing the
+  // lock before bumping the epoch leaves a window where a reader whose DB query
+  // predates the revoke sees the old epoch and backfills a stale cache entry.
+  std::lock_guard lk(g_sessCacheMu);
   bumpSessionEpoch();
+  g_sessCache.clear();
 }
 
 void pruneExpiredSessions(int64_t now) {
@@ -321,8 +325,8 @@ void pruneExpiredSessions(int64_t now) {
         ++it;
       }
     }
+    if (erased) bumpSessionEpoch();
   }
-  if (erased) bumpSessionEpoch();
 }
 
 Session sessionFromRequest(const Request &req) {
@@ -335,8 +339,10 @@ Session sessionFromRequest(const Request &req) {
   int64_t now = util::nowSec();
   int64_t idleLimit = sessionIdle();
   bool staleCached = false;
+  uint64_t epoch = 0;
   {
     std::lock_guard lk(g_sessCacheMu);
+    epoch = g_sessEpoch.load();
     auto it = g_sessCache.find(hash);
     if (it != g_sessCache.end()) {
       if (it->second.expires < now || now - it->second.lastSeen > idleLimit) {
@@ -353,13 +359,16 @@ Session sessionFromRequest(const Request &req) {
     }
   }
   if (staleCached) {
-    bumpSessionEpoch();
     db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
+    {
+      std::lock_guard lk(g_sessCacheMu);
+      g_sessCache.erase(hash);
+      bumpSessionEpoch();
+    }
     return s;
   }
-  // Capture the epoch before querying: any revocation that happens while the
-  // query is in flight invalidates the result below.
-  uint64_t epoch = g_sessEpoch.load();
+  // Capture the epoch before querying (under g_sessCacheMu): any revocation
+  // that happens while the query is in flight invalidates the result below.
   auto rows = db().query("SELECT s.user, s.expires, s.last_seen, u.role, u.disabled FROM auth_sessions s "
                          "JOIN users u ON u.name=s.user WHERE s.token_hash=?",
                          {hash});
@@ -367,8 +376,12 @@ Session sessionFromRequest(const Request &req) {
   int64_t expires = rows[0].getInt("expires");
   int64_t lastSeen = rows[0].getInt("last_seen");
   if (rows[0].getInt("disabled") == 1 || expires < now || now - lastSeen > idleLimit) {
-    bumpSessionEpoch();
     db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
+    {
+      std::lock_guard lk(g_sessCacheMu);
+      g_sessCache.erase(hash);
+      bumpSessionEpoch();
+    }
     return s;
   }
   s.ok = true;
@@ -390,13 +403,17 @@ Session sessionFromRequest(const Request &req) {
 void touchSession(const std::string &token) {
   std::string hash = tokenHash(token);
   int64_t now = util::nowSec();
+  // Keep the DB last_seen well inside half the idle window: with a short idle
+  // limit (down to 60s) a fixed 60s throttle would let active sessions time out
+  // between the first DB touch and the next one.
+  int64_t touchInterval = std::min<int64_t>(kTouchDbIntervalSec, std::max<int64_t>(5, sessionIdle() / 2));
   bool needDb = true;
   {
     std::lock_guard lk(g_sessCacheMu);
     auto it = g_sessCache.find(hash);
     if (it != g_sessCache.end()) {
       it->second.lastSeen = now;
-      if (now - it->second.lastDbTouch < kTouchDbIntervalSec) {
+      if (now - it->second.lastDbTouch < touchInterval) {
         needDb = false;
       } else {
         it->second.lastDbTouch = now;
@@ -405,32 +422,34 @@ void touchSession(const std::string &token) {
   }
   if (needDb) {
     db().insert("UPDATE auth_sessions SET last_seen=? WHERE token_hash=? AND last_seen < ?",
-                {std::to_string(now), hash, std::to_string(now - kTouchDbIntervalSec)});
+                {std::to_string(now), hash, std::to_string(now - touchInterval)});
   }
 }
 
 void destroySession(const std::string &token) {
   std::string hash = tokenHash(token);
+  // Commit the DB delete before publishing the invalidation: a reader that
+  // captured the previous epoch then either sees no DB row or gets erased here.
+  db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
   {
     std::lock_guard lk(g_sessCacheMu);
     g_sessCache.erase(hash);
+    bumpSessionEpoch();
   }
-  bumpSessionEpoch();
-  db().insert("DELETE FROM auth_sessions WHERE token_hash=?", {hash});
   closeLiveForHash(hash);
 }
 
 void destroyOtherSessions(const std::string &user, const std::string &keepToken) {
   std::string keepHash = tokenHash(keepToken);
+  db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, keepHash});
   {
     std::lock_guard lk(g_sessCacheMu);
     for (auto it = g_sessCache.begin(); it != g_sessCache.end();) {
       if (it->second.user == user && it->first != keepHash) it = g_sessCache.erase(it);
       else ++it;
     }
+    bumpSessionEpoch();
   }
-  bumpSessionEpoch();
-  db().insert("DELETE FROM auth_sessions WHERE user=? AND token_hash<>?", {user, keepHash});
   closeLiveForUser(user, keepHash);
 }
 
@@ -474,10 +493,11 @@ void unregisterLiveSession(const std::shared_ptr<LiveSession> &live) {
                     entries.end());
       if (entries.empty()) g_live.erase(it);
     }
-  }
-  if (live->wakeFd >= 0) {
-    ::close(live->wakeFd);
-    live->wakeFd = -1;
+    // Close under g_liveMu, serialized with signalLive's non-blocking writes.
+    if (live->wakeFd >= 0) {
+      ::close(live->wakeFd);
+      live->wakeFd = -1;
+    }
   }
 }
 
@@ -832,8 +852,8 @@ Response revokeSessionHandler(Request &req) {
   {
     std::lock_guard lk(g_sessCacheMu);
     g_sessCache.erase(hash);
+    bumpSessionEpoch();
   }
-  bumpSessionEpoch();
   closeLiveForHash(hash);
   auditLog("session.revoke", rows[0].get("user"), "ok", "会话 #" + id, &req);
   return Response::ok();

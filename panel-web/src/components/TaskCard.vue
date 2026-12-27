@@ -1,12 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { NButton, NIcon, NProgress, NSpin, NTag, useMessage } from 'naive-ui'
-import { ChevronDown, ChevronRight, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
+import { NButton, NIcon, NInput, NProgress, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
+import { ArrowDownToLine, ChevronDown, ChevronRight, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
 import { errorMessage, formatTime } from '../api/client'
 import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType, useTaskStore } from '../stores/tasks'
+import { useTaskLogPrefs } from '../composables/useTaskLogPrefs'
+import { filterLogItems, highlightSegments, toLogLineItems, type TaskLogLevelFilter } from '../utils/taskLogs'
 
-const props = defineProps<{ task: TaskItem; defaultOpen?: boolean; focusSeq?: number }>()
+const props = defineProps<{
+  task: TaskItem
+  defaultOpen?: boolean
+  focusSeq?: number
+}>()
+
+const { logKeyword: globalLogKeyword, logLevel: globalLogLevel, autoScroll } = useTaskLogPrefs()
 const tasks = useTaskStore()
 const card = ref<HTMLElement | null>(null)
 const destination = computed(() => {
@@ -35,6 +43,7 @@ const message = useMessage()
 const DETAIL_POLL_MS = 1000
 // 任务刚结束时稍等片刻再取最终日志，确保结束提示行已经写入。
 const FINAL_REFRESH_DELAY_MS = 200
+const MAX_RENDERED_LOG_LINES = 2000
 
 const expanded = ref(!!props.defaultOpen)
 const detail = ref<TaskDetail | null>(null)
@@ -42,6 +51,17 @@ const loadingDetail = ref(false)
 const busy = ref('')
 const followLog = ref(true)
 const logPre = ref<HTMLElement | null>(null)
+
+const localLogKeyword = ref('')
+const localLevel = ref<TaskLogLevelFilter>('all')
+const highlightRawIndex = ref<number | null>(null)
+let highlightTimer: number | null = null
+
+const levelButtons: Array<{ key: TaskLogLevelFilter; label: string; title: string }> = [
+  { key: 'all', label: '全部', title: '显示全部日志行' },
+  { key: 'warn', label: '警告', title: '显示警告与错误日志' },
+  { key: 'error', label: '错误', title: '仅显示错误日志' },
+]
 
 let detailTimer: number | null = null
 let detailBusy = false
@@ -59,6 +79,27 @@ const logText = computed(() => detail.value?.log || '')
 const resultText = computed(() => detail.value?.result || '')
 const children = computed(() => detail.value?.children || [])
 const liveLogging = computed(() => expanded.value && active.value)
+
+const allLogItems = computed(() => toLogLineItems(logText.value))
+const globalFilteredLogItems = computed(() =>
+  filterLogItems(allLogItems.value, globalLogKeyword.value, globalLogLevel.value),
+)
+const filteredLogItems = computed(() =>
+  filterLogItems(globalFilteredLogItems.value, localLogKeyword.value, localLevel.value),
+)
+const visibleLogItems = computed(() => filteredLogItems.value.slice(0, MAX_RENDERED_LOG_LINES))
+const highlightKeyword = computed(() => localLogKeyword.value.trim() || globalLogKeyword.value.trim())
+const isFilteringLog = computed(
+  () =>
+    !!localLogKeyword.value.trim() ||
+    localLevel.value !== 'all' ||
+    !!globalLogKeyword.value.trim() ||
+    globalLogLevel.value !== 'all',
+)
+
+function lineSegments(text: string) {
+  return highlightSegments(text, highlightKeyword.value)
+}
 
 const canCancel = computed(() => ['pending', 'running', 'retry_wait', 'paused'].includes(state.value))
 const canPause = computed(() => ['pending', 'running'].includes(state.value))
@@ -139,11 +180,22 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
 async function copyLog() {
   if (!logText.value) return
   try {
-    await navigator.clipboard.writeText(logText.value)
+    await navigator.clipboard.writeText(isFilteringLog.value ? filteredLogItems.value.map((l) => l.text).join('\n') : logText.value)
     message.success('日志已复制')
   } catch {
     message.warning('复制失败，请手动选择复制')
   }
+}
+
+function scrollToBottomNow() {
+  const el = logPre.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+function onAutoScrollToggle(value: boolean) {
+  autoScroll.value = value
+  followLog.value = value
+  if (value) void nextTick(() => scrollToBottomNow())
 }
 
 function onLogScroll() {
@@ -152,13 +204,54 @@ function onLogScroll() {
   followLog.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
 }
 
+function scrollToRawLine(rawIndex: number): boolean {
+  const el = logPre.value
+  if (!el) return false
+  const target = el.querySelector<HTMLElement>(`.task-log-line[data-line-index="${rawIndex}"]`)
+  if (!target) return false
+  const top = target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - (el.clientHeight - target.offsetHeight) / 2
+  el.scrollTop = Math.max(0, top)
+  followLog.value = false
+  return true
+}
+
+async function jumpToLine(rawIndex: number) {
+  expanded.value = true
+  localLogKeyword.value = ''
+  localLevel.value = 'all'
+  highlightRawIndex.value = rawIndex
+  if (!detail.value && !detailBusy) void loadDetail(false)
+  await nextTick()
+  if (!scrollToRawLine(rawIndex)) {
+    const stop = watch(visibleLogItems, async () => {
+      await nextTick()
+      if (scrollToRawLine(rawIndex)) stop()
+    })
+    window.setTimeout(() => stop(), 3000)
+  }
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
+  highlightTimer = window.setTimeout(() => {
+    highlightRawIndex.value = null
+    highlightTimer = null
+  }, 2600)
+  await nextTick()
+  card.value?.scrollIntoView({ block: 'nearest' })
+}
+
+defineExpose({
+  jumpToLine,
+  scrollToBottom: () => scrollToBottomNow(),
+})
+
 watch(
   () => props.task.id,
   () => {
     stopPolling()
     detailSeq++
     detail.value = null
-    followLog.value = true
+    followLog.value = autoScroll.value
+    localLogKeyword.value = ''
+    localLevel.value = 'all'
     if (expanded.value) {
       void loadDetail()
       schedulePoll()
@@ -168,11 +261,18 @@ watch(
 
 watch(expanded, (open) => {
   if (open) {
-    followLog.value = isTaskActive(props.task)
+    followLog.value = autoScroll.value
     void loadDetail()
     schedulePoll()
   } else {
     stopPolling()
+  }
+})
+
+watch(autoScroll, (on) => {
+  if (on) {
+    followLog.value = true
+    void nextTick(() => scrollToBottomNow())
   }
 })
 
@@ -201,8 +301,8 @@ watch(
     await nextTick()
     const el = logPre.value
     if (!el) return
-    if (!wasOpen) followLog.value = active.value
-    if (followLog.value) el.scrollTop = el.scrollHeight
+    if (!wasOpen) followLog.value = autoScroll.value
+    if (autoScroll.value && followLog.value) el.scrollTop = el.scrollHeight
   },
 )
 
@@ -216,7 +316,7 @@ watch(() => props.focusSeq, focusCard)
 onMounted(() => {
   focusCard()
   if (expanded.value) {
-    followLog.value = isTaskActive(props.task)
+    followLog.value = autoScroll.value
     void loadDetail()
     schedulePoll()
   }
@@ -224,11 +324,12 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPolling()
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
 })
 </script>
 
 <template>
-  <div ref="card" class="task-card" :class="{ active }">
+  <div ref="card" class="task-card" :class="{ active }" :data-task-id="String(task.id)">
     <div class="task-row" @click="toggle">
       <n-icon :component="expanded ? ChevronDown : ChevronRight" :size="16" class="ws-muted task-caret" />
       <div class="task-main">
@@ -276,12 +377,63 @@ onBeforeUnmount(() => {
           <div class="task-block-title ws-muted task-block-head">
             <span>日志</span>
             <span v-if="liveLogging" class="task-live"><i class="task-live-dot" />实时刷新中</span>
+            <span v-if="allLogItems.length" class="card-log-count ws-num">{{ visibleLogItems.length }}<template v-if="visibleLogItems.length !== allLogItems.length"> / {{ allLogItems.length }}</template> 行</span>
             <n-button v-if="logText" size="tiny" quaternary style="margin-left: auto" @click="copyLog">
               <template #icon><n-icon :component="Copy" :size="12" /></template>复制
             </n-button>
           </div>
-          <pre v-if="logText" ref="logPre" class="task-pre" @scroll.passive="onLogScroll">{{ logText }}</pre>
-          <div v-else class="ws-muted task-empty">暂无日志输出</div>
+          <div class="task-log-toolbar">
+            <n-input
+              v-model:value="localLogKeyword"
+              size="tiny"
+              clearable
+              placeholder="过滤当前任务日志"
+              class="card-log-search"
+            />
+            <div class="card-level-btns" role="group" aria-label="当前任务日志级别">
+              <button
+                v-for="lv in levelButtons"
+                :key="lv.key"
+                type="button"
+                class="card-level-btn"
+                :class="{ active: localLevel === lv.key }"
+                :data-level="lv.key"
+                :title="lv.title"
+                @click="localLevel = lv.key"
+              >
+                {{ lv.label }}
+              </button>
+            </div>
+            <span class="card-auto-scroll-wrap">
+              <n-switch
+                :value="autoScroll"
+                size="small"
+                class="card-auto-scroll-switch"
+                aria-label="自动吸底"
+                @update:value="onAutoScrollToggle"
+              />
+              <span class="auto-scroll-txt" @click="onAutoScrollToggle(!autoScroll)">自动吸底</span>
+            </span>
+            <n-button size="tiny" quaternary class="card-jump-bottom" title="滚动到日志底部并继续跟随" @click="onAutoScrollToggle(true)">
+              <template #icon><n-icon :component="ArrowDownToLine" :size="12" /></template>回到底部
+            </n-button>
+          </div>
+          <div
+            v-if="visibleLogItems.length"
+            ref="logPre"
+            class="task-pre task-log-pre"
+            role="log"
+            @scroll.passive="onLogScroll"
+          ><div
+            v-for="line in visibleLogItems"
+            :key="line.rawIndex"
+            class="task-log-line"
+            :class="[`lv-${line.level}`, { 'is-jump-target': highlightRawIndex === line.rawIndex }]"
+            :data-line-index="line.rawIndex"
+            :data-level="line.level"
+            :data-ln="line.rawIndex + 1"
+          ><template v-for="(seg, si) in lineSegments(line.text)" :key="si"><mark v-if="seg.hit" class="log-hl">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></div></div>
+          <div v-else class="ws-muted task-empty task-log-empty">{{ logText ? '没有匹配的日志行（可调整关键词或级别筛选）' : '暂无日志输出' }}</div>
         </div>
         <div v-if="children.length" class="task-block">
           <div class="task-block-title ws-muted">子任务（{{ children.length }}）</div>
@@ -373,6 +525,56 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.card-log-count {
+  font-size: 11.5px;
+}
+.task-log-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.card-log-search {
+  width: 170px;
+  flex: none;
+}
+.card-level-btns {
+  display: inline-flex;
+  border: 1px solid var(--ws-border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--ws-bg-card);
+}
+.card-level-btn {
+  border: none;
+  background: transparent;
+  color: var(--ws-text-2);
+  font-size: 11.5px;
+  line-height: 22px;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.card-level-btn + .card-level-btn {
+  border-left: 1px solid var(--ws-border);
+}
+.card-level-btn.active {
+  background: var(--ws-primary-soft);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.card-auto-scroll-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ws-text-2);
+}
+.auto-scroll-txt {
+  cursor: pointer;
+  user-select: none;
 }
 .task-live {
   display: inline-flex;
@@ -409,6 +611,54 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ws-border);
   border-radius: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.task-log-pre {
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+.task-log-line {
+  min-height: 18px;
+  padding: 0 4px 0 0;
+  border-left: 2px solid transparent;
+  border-radius: 2px;
+}
+.task-log-line::before {
+  content: attr(data-ln) "  ";
+  display: inline-block;
+  min-width: 34px;
+  margin-right: 8px;
+  text-align: right;
+  color: var(--ws-text-2);
+  opacity: 0.55;
+  font-size: 11px;
+  user-select: none;
+}
+.task-log-line.lv-warn {
+  border-left-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.06);
+  color: #b45309;
+}
+.task-log-line.lv-error {
+  border-left-color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+  color: #dc2626;
+}
+.task-log-line.is-jump-target {
+  background: rgba(37, 99, 235, 0.18);
+  outline: 1px solid rgba(37, 99, 235, 0.45);
+}
+:global(html[data-theme='dark'] .task-log-line.lv-warn) {
+  color: #fbbf24;
+}
+:global(html[data-theme='dark'] .task-log-line.lv-error) {
+  color: #f87171;
+}
+.log-hl {
+  background: rgba(250, 204, 21, 0.45);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0;
 }
 .task-empty {
   font-size: 12px;

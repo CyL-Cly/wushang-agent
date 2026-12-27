@@ -4,6 +4,14 @@
 #include <condition_variable>
 #include <openssl/sha.h>
 namespace agent::accessip {
+namespace {
+void checkpointAccessWal(sqlite3 *handle) {
+  if (!handle || sqlite3_get_autocommit(handle) == 0)
+    return;
+  sqlite3_wal_checkpoint_v2(handle, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+}
+} // namespace
+
 Store::Store(const fs::path &dir) {
   fs::create_directories(dir);
   auto path = dir / "access.sqlite";
@@ -11,11 +19,29 @@ Store::Store(const fs::path &dir) {
     throw std::runtime_error("invalid db");
   try {
     if (sqlite3_open_v2(utf8(path).c_str(), &db,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW |
+                            SQLITE_OPEN_FULLMUTEX,
                         nullptr) != SQLITE_OK)
       throw std::runtime_error("db open");
-    sqlite3_busy_timeout(db, 3000);
-    exec("CREATE TABLE IF NOT EXISTS access_ips(ip TEXT PRIMARY KEY,visits INTEGER,region TEXT,first_seen "
+    sqlite3_busy_timeout(db, 10000);
+    {
+      Query mode(db, "PRAGMA journal_mode=WAL;");
+      if (!mode.start())
+        throw std::runtime_error("db wal");
+      string name = mode.str();
+      for (char &ch : name)
+        if (ch >= 'A' && ch <= 'Z')
+          ch = char(ch - 'A' + 'a');
+      if (name != "wal")
+        throw std::runtime_error("db wal");
+    }
+    exec("PRAGMA synchronous=NORMAL;"
+         "PRAGMA journal_size_limit=33554432;"
+         "PRAGMA cache_size=-4096;"
+         "PRAGMA temp_store=MEMORY;"
+         "PRAGMA wal_autocheckpoint=200;"
+         "PRAGMA mmap_size=0;"
+         "CREATE TABLE IF NOT EXISTS access_ips(ip TEXT PRIMARY KEY,visits INTEGER,region TEXT,first_seen "
          "INTEGER,last_seen INTEGER,seq INTEGER);"
          "CREATE INDEX IF NOT EXISTS changes ON access_ips(seq);"
          "CREATE INDEX IF NOT EXISTS pending ON access_ips(ip) WHERE region='';"
@@ -25,6 +51,7 @@ Store::Store(const fs::path &dir) {
          "INTEGER,t INTEGER);"
          "CREATE TABLE IF NOT EXISTS access_state(k TEXT PRIMARY KEY,v TEXT);"
          "CREATE TABLE IF NOT EXISTS attempts(at INTEGER);");
+    checkpointAccessWal(db);
   } catch (...) {
     sqlite3_close(db);
     throw;
@@ -167,6 +194,7 @@ void run(std::stop_token stop) {
   bool previous = false;
   unsigned seenGeneration = 0;
   Number due = 0;
+  Clock::time_point lastWalCheckpoint = Clock::now();
   string warning;
   while (!stop.stop_requested() && !stopping) {
     std::unique_lock lock(registry);
@@ -334,6 +362,10 @@ void run(std::stop_token stop) {
           c->pending = f;
           c->sent = {};
         }
+      if (db && Clock::now() - lastWalCheckpoint >= 60s) {
+        checkpointAccessWal(db->db);
+        lastWalCheckpoint = Clock::now();
+      }
     } catch (...) {
       db.reset();
       if (!cancel()) {

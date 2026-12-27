@@ -348,6 +348,8 @@ HealthResult defaultProbe(const std::string &proto, const std::string &ip, int p
   curl_easy_setopt(c, CURLOPT_USERAGENT, "WushangPanel-HealthCheck/1.0");
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, probeWrite);
   curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+  char curlErr[CURL_ERROR_SIZE] = {0};
+  curl_easy_setopt(c, CURLOPT_ERRORBUFFER, curlErr);
   CURLcode rc = curl_easy_perform(c);
   long status = 0;
   curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
@@ -356,15 +358,20 @@ HealthResult defaultProbe(const std::string &proto, const std::string &ip, int p
   out.latencyMs = int(util::nowMs() - start);
   out.statusCode = int(status);
   if (rc != CURLE_OK) {
+    // Error buffer gives the concrete cause (expired, self-signed, hostname
+    // mismatch), whereas curl_easy_strerror is the same generic text for all.
+    std::string detail = curlErr[0] ? std::string(curlErr) : std::string(curl_easy_strerror(rc));
     switch (rc) {
     case CURLE_PEER_FAILED_VERIFICATION:
     case CURLE_SSL_CACERT_BADFILE:
     case CURLE_SSL_CERTPROBLEM:
+      out.error = std::string("TLS 证书校验失败：") + detail;
+      break;
     case CURLE_SSL_CONNECT_ERROR:
-      out.error = std::string("TLS 校验失败：") + curl_easy_strerror(rc);
+      out.error = std::string("TLS 握手失败：") + detail;
       break;
     default:
-      out.error = std::string("请求失败：") + curl_easy_strerror(rc);
+      out.error = std::string("请求失败：") + detail;
       break;
     }
     return out;

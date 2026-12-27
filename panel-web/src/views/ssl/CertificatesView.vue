@@ -22,10 +22,20 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { RefreshCw, Plus, Upload, RotateCw, ServerCog, History, Trash2, Download, KeyRound, ShieldCheck } from 'lucide-vue-next'
-import { certApi, dnsApi, type Certificate, type DnsAccount, type DnsZone } from '../../api/modules'
+import { certApi, dnsApi, siteApi, type Certificate, type DnsAccount, type DnsZone, type Site } from '../../api/modules'
 import { apiUrl, errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useTaskStore } from '../../stores/tasks'
+import ExpiryBadge from '../../components/ExpiryBadge.vue'
+import {
+  certExpiryInfo,
+  certPatterns,
+  compareCertExpiry,
+  domainMatchesPattern,
+  isWildcardCert,
+  sslModeLabel,
+  stripHostPort,
+} from '../../utils/certExpiry'
 
 const message = useMessage()
 const dialog = useDialog()
@@ -39,10 +49,223 @@ const statusFilter = ref<string | null>(null)
 const keyword = ref(typeof route.query.domain === 'string' ? route.query.domain : '')
 const checked = ref<number[]>([])
 const renewal = ref<Record<string, any> | null>(null)
+const expiryFilter = ref<'all' | 'ok' | 'warning' | 'critical' | 'expired'>('all')
+
+const siteList = ref<Site[]>([])
+const siteSslMap = ref<Record<string, Record<string, any>>>({})
+const loadingBindings = ref(false)
+const bindingsKeyword = ref('')
 
 const certs = useAsync(() =>
   certApi.list({ status: statusFilter.value || undefined, q: keyword.value.trim() || undefined }),
 )
+
+function certBoundDomains(cert: Certificate): string[] {
+  const patterns = certPatterns(cert)
+  if (!patterns.length || !siteList.value.length) return []
+  const hosts = new Set<string>()
+  for (const s of siteList.value) {
+    if (!s.ssl) continue
+    for (const raw of s.domains || []) {
+      const host = stripHostPort(raw)
+      if (host && patterns.some((p) => domainMatchesPattern(host, p))) hosts.add(host)
+    }
+  }
+  return Array.from(hosts)
+}
+
+function boundDomainCountOf(cert: Certificate): number {
+  if (siteList.value.length) return certBoundDomains(cert).length
+  return Number(cert.deployed_sites ?? 0)
+}
+
+const allCerts = computed<Certificate[]>(() => (Array.isArray(certs.data.value) ? certs.data.value : []))
+
+const displayCerts = computed<Certificate[]>(() => {
+  const q = keyword.value.trim().toLowerCase()
+  return allCerts.value
+    .filter((c) => {
+      if (expiryFilter.value !== 'all' && certExpiryInfo(c).level !== expiryFilter.value) return false
+      if (!q) return true
+      const hay = [c.domain, c.covers, c.san, c.account_name, c.provider_name, c.provider, c.ca, c.issuer, c.algorithm]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(q)
+    })
+    .slice()
+    .sort(compareCertExpiry)
+})
+
+const expiryFilterNames: Record<string, string> = {
+  all: '全部到期状态',
+  ok: '正常（≥30天）',
+  warning: '临期（15–30天）',
+  critical: '紧急（<15天）',
+  expired: '已过期',
+}
+
+const certHealth = computed(() => {
+  const c = { ok: 0, warning: 0, critical: 0, expired: 0, wildcard: 0 }
+  for (const cert of allCerts.value) {
+    const lv = certExpiryInfo(cert).level
+    if (lv === 'ok' || lv === 'warning' || lv === 'critical' || lv === 'expired') c[lv] += 1
+    if (isWildcardCert(cert)) c.wildcard += 1
+  }
+  return c
+})
+
+const healthTiles = computed(() => {
+  const total = allCerts.value.length
+  const hStats = certHealth.value
+  return [
+    { key: 'all' as const, label: '全部证书', count: total, sub: `泛域名证书 ${hStats.wildcard} 张` },
+    { key: 'ok' as const, label: '正常', count: hStats.ok, sub: '剩余 ≥ 30 天' },
+    { key: 'warning' as const, label: '临期', count: hStats.warning, sub: '15–29 天内到期' },
+    { key: 'critical' as const, label: '紧急', count: hStats.critical, sub: '不足 15 天到期' },
+    { key: 'expired' as const, label: '已过期', count: hStats.expired, sub: '需立即处理' },
+  ]
+})
+
+const distSegments = computed(() => {
+  const total = Math.max(1, allCerts.value.length)
+  const hStats = certHealth.value
+  return [
+    { key: 'ok', pct: (hStats.ok / total) * 100, color: '#22c55e', title: `正常 ${hStats.ok}` },
+    { key: 'warning', pct: (hStats.warning / total) * 100, color: '#f59e0b', title: `临期 ${hStats.warning}` },
+    { key: 'critical', pct: (hStats.critical / total) * 100, color: '#ef4444', title: `紧急 ${hStats.critical}` },
+    { key: 'expired', pct: (hStats.expired / total) * 100, color: '#b91c1c', title: `已过期 ${hStats.expired}` },
+  ].filter((s) => s.pct > 0)
+})
+
+const soonestCerts = computed(() => [...allCerts.value].sort(compareCertExpiry).slice(0, 4))
+
+const totalBoundDomains = computed(() => {
+  if (siteList.value.length) {
+    const hosts = new Set<string>()
+    for (const c of allCerts.value) for (const h of certBoundDomains(c)) hosts.add(h)
+    return hosts.size
+  }
+  return allCerts.value.reduce((sum, c) => sum + Number(c.deployed_sites || 0), 0)
+})
+
+const totalDeployedSites = computed(() => allCerts.value.reduce((sum, c) => sum + Number(c.deployed_sites || 0), 0))
+
+function toggleExpiryFilter(key: 'all' | 'ok' | 'warning' | 'critical' | 'expired') {
+  expiryFilter.value = key === 'all' || expiryFilter.value === key ? 'all' : key
+}
+
+function focusCertInTable(domain: string) {
+  expiryFilter.value = 'all'
+  keyword.value = domain
+  if (statusFilter.value) {
+    statusFilter.value = null
+    void certs.run()
+  }
+}
+
+function resetCertFilters() {
+  keyword.value = ''
+  expiryFilter.value = 'all'
+  if (statusFilter.value) {
+    statusFilter.value = null
+    void certs.run()
+  }
+}
+
+interface SiteBindingRow {
+  key: string
+  site: Site
+  name: string
+  typeLabel: string
+  domainsText: string
+  ssl: boolean
+  sslModeText: string
+  forceHttps: boolean
+  notAfter: string
+  daysLeft: number | null
+  hasExpiry: boolean
+  issuer: string
+  matchedCert: Certificate | null
+  sortDays: number
+}
+
+const siteBindingRows = computed<SiteBindingRow[]>(() => {
+  const all = allCerts.value
+  return siteList.value
+    .map((s) => {
+      const info = siteSslMap.value[String(s.id)] || {}
+      const certInfo = info.cert && typeof info.cert === 'object' ? info.cert : null
+      const matchedCert = all.find((c) => {
+        const patterns = certPatterns(c)
+        return (s.domains || []).some((d) => patterns.some((p) => domainMatchesPattern(stripHostPort(d), p)))
+      }) || null
+      const ssl = !!s.ssl
+      const daysLeft =
+        certInfo && typeof certInfo.days_left === 'number'
+          ? certInfo.days_left
+          : matchedCert?.days_left !== undefined
+            ? matchedCert.days_left
+            : null
+      const notAfter = (certInfo?.not_after as string) || matchedCert?.not_after || (matchedCert?.expires ? formatTime(matchedCert.expires) : '')
+      const modeText = sslModeLabel(info.ssl_mode ?? s.ssl_mode, info.force_https ?? s.force_https, s.source)
+      const forceHttps = Boolean(info.force_https ?? s.force_https)
+      return {
+        key: String(s.id),
+        site: s,
+        name: s.name,
+        typeLabel: s.type === 'proxy' ? '反向代理' : s.type === 'php' ? 'PHP' : '静态网站',
+        domainsText: (s.domains || []).join('、'),
+        ssl,
+        sslModeText: modeText || (ssl ? 'HTTPS' : ''),
+        forceHttps,
+        notAfter,
+        daysLeft,
+        hasExpiry: ssl && (daysLeft !== null || !!notAfter),
+        issuer: (certInfo?.issuer as string) || matchedCert?.ca || matchedCert?.issuer || '-',
+        matchedCert,
+        sortDays: !ssl ? Number.POSITIVE_INFINITY : daysLeft === null ? Number.POSITIVE_INFINITY - 1000 : daysLeft,
+      }
+    })
+    .sort((a, b) => a.sortDays - b.sortDays || a.name.localeCompare(b.name))
+})
+
+const filteredBindingRows = computed<SiteBindingRow[]>(() => {
+  const q = bindingsKeyword.value.trim().toLowerCase()
+  if (!q) return siteBindingRows.value
+  return siteBindingRows.value.filter((r) =>
+    `${r.name} ${r.domainsText} ${r.typeLabel} ${r.issuer} ${r.matchedCert?.domain || ''}`.toLowerCase().includes(q),
+  )
+})
+
+const sslBoundSiteCount = computed(() => siteList.value.filter((s) => s.ssl).length)
+
+async function loadSiteBindings() {
+  loadingBindings.value = true
+  try {
+    const raw = await siteApi.list()
+    const list = Array.isArray(raw) ? raw : []
+    siteList.value = list
+    const targets = list.filter((s) => s.ssl && s.source !== 'baota' && Number(s.id) > 0)
+    const results = await Promise.all(
+      targets.map(async (s) => {
+        try {
+          const r = await siteApi.ssl(s.id)
+          return r && typeof r === 'object' && !Array.isArray(r) ? ([String(s.id), r] as const) : null
+        } catch {
+          return null
+        }
+      }),
+    )
+    const next: Record<string, Record<string, any>> = {}
+    for (const item of results) if (item) next[item[0]] = item[1]
+    siteSslMap.value = next
+  } catch {
+    siteList.value = []
+  } finally {
+    loadingBindings.value = false
+  }
+}
 
 const accountOptions = computed(() => accounts.value.map((a) => ({ label: `${a.name}（${a.provider_name}）`, value: a.id })))
 const zoneOptionsFor = (accountId: number | null) =>
@@ -402,21 +625,42 @@ const columns = computed<DataTableColumns<Certificate>>(() => [
   {
     title: '到期',
     key: 'expires',
-    minWidth: 190,
+    minWidth: 180,
+    defaultSortOrder: 'ascend',
+    sorter: (a, b) => compareCertExpiry(a, b),
     render: (row) =>
-      h('div', null, [
-        h('div', null, row.not_after || (row.expires ? formatTime(row.expires) : '-')),
-        row.days_left !== undefined
-          ? h(
-              'div',
-              { class: 'cert-sub', style: { color: row.days_left <= 7 ? '#ef4444' : row.days_left <= 30 ? '#f59e0b' : 'var(--ws-text-2)' } },
-              `剩余 ${row.days_left} 天`,
-            )
-          : null,
+      h('div', { class: 'cert-expiry-cell' }, [
+        h('div', { class: 'cert-not-after ws-num' }, row.not_after || (row.expires ? formatTime(row.expires) : '-')),
+        h('div', { class: 'cert-expiry-badge-wrap' }, [
+          h(ExpiryBadge, {
+            daysLeft: row.days_left,
+            expires: row.expires,
+            notAfter: row.not_after,
+            status: row.status,
+            size: 'small',
+          }),
+        ]),
       ]),
   },
-  { title: '状态', key: 'status', minWidth: 150, render: (row) => statusTag(row) },
-  { title: '已部署', key: 'deployed_sites', width: 90, render: (row) => String(row.deployed_sites ?? 0) },
+  { title: '状态', key: 'status', minWidth: 130, render: (row) => statusTag(row) },
+  {
+    title: '绑定 / 部署',
+    key: 'deployed_sites',
+    width: 130,
+    sorter: (a, b) => boundDomainCountOf(a) - boundDomainCountOf(b) || Number(a.deployed_sites || 0) - Number(b.deployed_sites || 0),
+    render: (row) =>
+      h(
+        'div',
+        {
+          class: 'cert-bind-cell',
+          title: certBoundDomains(row).length ? `覆盖绑定域名：${certBoundDomains(row).join('、')}` : '证书绑定与部署站点数量',
+        },
+        [
+          h('div', { class: 'cert-bound-domains ws-num' }, `绑定域名 ${boundDomainCountOf(row)}`),
+          h('div', { class: 'ws-muted cert-sub ws-num' }, `部署站点 ${row.deployed_sites ?? 0}`),
+        ],
+      ),
+  },
   {
     title: '自动续期',
     key: 'auto_renew',
@@ -502,7 +746,82 @@ function openIssueFromSite(host: string) {
   issuer.domains = [zone.domain]
 }
 
+const bindingColumns = computed<DataTableColumns<SiteBindingRow>>(() => [
+  {
+    title: '站点',
+    key: 'name',
+    minWidth: 160,
+    render: (row) =>
+      h('div', null, [
+        h('div', { style: 'font-weight: 500' }, row.name),
+        h('div', { class: 'ws-muted cert-sub' }, row.typeLabel),
+      ]),
+  },
+  { title: '绑定域名', key: 'domainsText', minWidth: 220, render: (row) => row.domainsText || '-' },
+  {
+    title: 'SSL 模式',
+    key: 'sslModeText',
+    width: 150,
+    render: (row) =>
+      h(NSpace, { size: 4 }, () => {
+        if (!row.ssl) return [h(NTag, { size: 'small', bordered: false, type: 'default' }, () => '未开启 HTTPS')]
+        const tags = [
+          h(NTag, { size: 'small', bordered: false, type: 'info' }, () => row.sslModeText || 'HTTPS'),
+        ]
+        if (row.forceHttps) tags.push(h(NTag, { size: 'small', bordered: false, type: 'warning' }, () => '强制 HTTPS'))
+        return tags
+      }),
+  },
+  {
+    title: '证书到期',
+    key: 'notAfter',
+    minWidth: 200,
+    render: (row) =>
+      row.ssl
+        ? h('div', null, [
+            h('div', { class: 'cert-sub ws-num' }, row.notAfter || '有效期读取中…'),
+            h('div', { style: 'margin-top: 4px' }, [
+              h(ExpiryBadge, {
+                daysLeft: row.daysLeft ?? undefined,
+                notAfter: row.daysLeft === null ? row.notAfter : undefined,
+                size: 'small',
+              }),
+            ]),
+          ])
+        : h('span', { class: 'ws-muted' }, '—'),
+  },
+  {
+    title: '关联证书',
+    key: 'matchedCert',
+    minWidth: 150,
+    render: (row) =>
+      row.matchedCert
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'ws-link cert-link-btn',
+              title: '在上方证书列表中定位该证书',
+              onClick: () => focusCertInTable(row.matchedCert!.domain),
+            },
+            row.matchedCert.domain,
+          )
+        : h('span', { class: 'ws-muted' }, '站点本地证书'),
+  },
+])
+
+function onGlobalRefresh() {
+  void certs.run()
+  void loadSiteBindings()
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('ws:refresh', onGlobalRefresh)
+})
+
 onMounted(async () => {
+  window.addEventListener('ws:refresh', onGlobalRefresh)
+  void loadSiteBindings()
   await loadMeta()
   await certs.run()
   const issue = typeof route.query.issue === 'string' ? route.query.issue.trim() : ''
@@ -565,22 +884,116 @@ onMounted(async () => {
       </div>
     </n-card>
 
-    <n-card :bordered="true" content-style="padding: 12px">
+    <n-card
+      v-if="allCerts.length"
+      :bordered="true"
+      size="small"
+      class="cert-health-card"
+      data-testid="cert-health-summary"
+      style="margin-bottom: 12px"
+      content-style="padding: 12px 14px"
+    >
+      <div class="health-head">
+        <div class="health-title-wrap">
+          <span class="health-title">证书到期健康度</span>
+          <span class="ws-muted health-sub">按剩余天数从近到远排序 · 点击卡片即时筛选</span>
+        </div>
+        <div class="health-bind-stats ws-muted">
+          <span>绑定域名 <strong class="bind-num ws-num">{{ totalBoundDomains }}</strong></span>
+          <span>托管证书部署站点 <strong class="bind-num ws-num">{{ totalDeployedSites }}</strong></span>
+          <span>开启 HTTPS 站点 <strong class="bind-num ws-num">{{ sslBoundSiteCount }}</strong></span>
+        </div>
+      </div>
+      <div class="health-stats-grid">
+        <button
+          v-for="tile in healthTiles"
+          :key="tile.key"
+          type="button"
+          class="health-stat"
+          :class="[`tone-${tile.key}`, { active: expiryFilter === tile.key }]"
+          :data-bucket="tile.key"
+          @click="toggleExpiryFilter(tile.key)"
+        >
+          <span class="health-stat-label">{{ tile.label }}</span>
+          <span class="health-stat-val ws-num">{{ tile.count }}</span>
+          <span class="ws-muted health-stat-sub">{{ tile.sub }}</span>
+        </button>
+      </div>
+      <div class="health-dist-bar" aria-hidden="true">
+        <div
+          v-for="seg in distSegments"
+          :key="seg.key"
+          class="health-dist-seg"
+          :style="{ width: seg.pct + '%', background: seg.color }"
+          :title="seg.title"
+        />
+      </div>
+      <div v-if="soonestCerts.length" class="soonest-strip">
+        <span class="ws-muted soonest-label">最快到期优先：</span>
+        <button
+          v-for="c in soonestCerts"
+          :key="c.id"
+          type="button"
+          class="soonest-chip"
+          :title="`点击在下方证书列表中查看 ${c.domain}`"
+          @click="focusCertInTable(c.domain)"
+        >
+          <span class="soonest-domain">{{ c.domain }}（{{ boundDomainCountOf(c) }} 个绑定域）</span>
+          <ExpiryBadge :days-left="c.days_left" :expires="c.expires" :not-after="c.not_after" :status="c.status" size="tiny" />
+        </button>
+      </div>
+    </n-card>
+
+    <n-card :bordered="true" content-style="padding: 12px" class="cert-main-card">
       <div class="toolbar">
-        <n-space>
+        <n-space align="center">
           <n-select v-model:value="statusFilter" :options="statusOptions" placeholder="状态" clearable style="width: 140px" @update:value="certs.run()" />
-          <n-input v-model:value="keyword" placeholder="搜索域名" clearable style="width: 220px" @keyup.enter="certs.run()" />
+          <n-input v-model:value="keyword" placeholder="搜索域名" clearable style="width: 220px" title="即时筛选域名、SAN、CA 或服务商；回车查询服务端" @keyup.enter="certs.run()" />
           <n-button quaternary @click="certs.run()">查询</n-button>
+          <n-tag v-if="expiryFilter !== 'all'" size="small" type="warning" closable :bordered="false" class="active-expiry-filter" @close="expiryFilter = 'all'">
+            {{ expiryFilterNames[expiryFilter] }}
+          </n-tag>
+        </n-space>
+        <n-space align="center" :size="8">
+          <span class="ws-muted cert-filter-summary ws-num">显示 {{ displayCerts.length }} / {{ allCerts.length }} 张 · 最快到期在前</span>
+          <n-button v-if="keyword || expiryFilter !== 'all'" size="tiny" quaternary class="reset-cert-filter" @click="resetCertFilters">重置筛选</n-button>
         </n-space>
       </div>
       <n-data-table
         v-model:checked-row-keys="checked"
         :columns="columns"
-        :data="certs.data.value || []"
+        :data="displayCerts"
         :loading="certs.loading.value"
         :row-key="(r: Certificate) => r.id"
         size="small"
         style="margin-top: 12px; min-height: 240px"
+      />
+    </n-card>
+
+    <n-card
+      v-if="siteList.length"
+      :bordered="true"
+      size="small"
+      class="cert-bindings-card"
+      style="margin-top: 12px"
+      content-style="padding: 12px"
+    >
+      <div class="bindings-head">
+        <div class="bindings-title-wrap">
+          <strong>站点证书绑定（{{ siteBindingRows.length }}）</strong>
+          <span class="ws-muted bindings-sub">对应 {{ siteBindingRows.length }} 个站点域名绑定关系（{{ sslBoundSiteCount }} 个已开启 HTTPS），按证书到期优先排列</span>
+        </div>
+        <n-input v-model:value="bindingsKeyword" size="small" clearable placeholder="搜索绑定域名或站点" style="width: 220px" />
+      </div>
+      <n-data-table
+        class="bindings-table"
+        :columns="bindingColumns"
+        :data="filteredBindingRows"
+        :loading="loadingBindings && !filteredBindingRows.length"
+        :row-key="(r: SiteBindingRow) => r.key"
+        :pagination="false"
+        size="small"
+        style="margin-top: 10px"
       />
     </n-card>
 
@@ -792,5 +1205,171 @@ onMounted(async () => {
   font-size: 12px;
   margin-top: 2px;
   word-break: break-all;
+}
+.health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.health-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.health-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.health-sub {
+  font-size: 12px;
+}
+.health-bind-stats {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.bind-num {
+  color: var(--ws-text);
+  font-size: 14px;
+  margin-left: 2px;
+}
+.health-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(110px, 1fr));
+  gap: 10px;
+}
+.health-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg-soft);
+  cursor: pointer;
+  text-align: left;
+  color: var(--ws-text);
+  transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+}
+.health-stat:hover {
+  border-color: var(--ws-primary);
+}
+.health-stat.active {
+  border-color: var(--ws-primary);
+  box-shadow: 0 0 0 1px var(--ws-primary);
+  background: var(--ws-bg-card);
+}
+.health-stat-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.health-stat-val {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.health-stat-sub {
+  font-size: 11.5px;
+}
+.tone-ok .health-stat-val,
+.tone-ok .health-stat-label {
+  color: #16a34a;
+}
+.tone-warning .health-stat-val,
+.tone-warning .health-stat-label {
+  color: #d97706;
+}
+.tone-critical .health-stat-val,
+.tone-critical .health-stat-label {
+  color: #dc2626;
+}
+.tone-expired .health-stat-val,
+.tone-expired .health-stat-label {
+  color: #b91c1c;
+}
+.health-dist-bar {
+  display: flex;
+  height: 5px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--ws-bg-soft);
+  margin-top: 10px;
+  gap: 1px;
+}
+.health-dist-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.soonest-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.soonest-label {
+  font-size: 12px;
+  flex: none;
+}
+.soonest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg-soft);
+  cursor: pointer;
+  color: var(--ws-text);
+  font-size: 12px;
+}
+.soonest-chip:hover {
+  border-color: var(--ws-primary);
+  background: var(--ws-bg-card);
+}
+.soonest-domain {
+  font-weight: 500;
+}
+.cert-expiry-badge-wrap {
+  margin-top: 4px;
+}
+.cert-bound-domains {
+  font-weight: 500;
+  font-size: 12.5px;
+}
+.bindings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bindings-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bindings-sub {
+  font-size: 12px;
+}
+.cert-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+@media (max-width: 900px) {
+  .health-stats-grid {
+    grid-template-columns: repeat(2, minmax(120px, 1fr));
+  }
 }
 </style>

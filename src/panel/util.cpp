@@ -487,8 +487,13 @@ bool readFileFull(const std::string &path, std::string &out, size_t maxBytes, st
 }
 
 bool writeFileAtomic(const std::string &path, const std::string &content, int mode, std::string *err) {
-  std::string tmp = path + ".tmp." + randomHex(4);
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode_t(mode));
+  std::string tmp;
+  int fd = -1;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    tmp = path + ".tmp." + randomHex(4);
+    fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(mode));
+    if (fd >= 0 || errno != EEXIST) break;
+  }
   if (fd < 0) {
     if (err) *err = std::strerror(errno);
     return false;
@@ -505,8 +510,15 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
     }
     off += size_t(n);
   }
-  // A silent fsync/close failure would report success for data that is not on
-  // disk yet, which is exactly the case a rollback cannot recover from.
+  // Apply permissions before fsync so file data AND mode are flushed together,
+  // and use fchmod on the open fd rather than a path lookup. A silent fsync/close
+  // failure must never be reported as success during a rollback.
+  if (::fchmod(fd, mode_t(mode)) != 0) {
+    if (err) *err = std::string("fchmod 失败：") + std::strerror(errno);
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    return false;
+  }
   if (::fsync(fd) != 0) {
     if (err) *err = std::string("fsync 失败：") + std::strerror(errno);
     ::close(fd);
@@ -515,11 +527,6 @@ bool writeFileAtomic(const std::string &path, const std::string &content, int mo
   }
   if (::close(fd) != 0) {
     if (err) *err = std::string("close 失败：") + std::strerror(errno);
-    ::unlink(tmp.c_str());
-    return false;
-  }
-  if (::chmod(tmp.c_str(), mode_t(mode)) != 0) {
-    if (err) *err = std::string("chmod 失败：") + std::strerror(errno);
     ::unlink(tmp.c_str());
     return false;
   }
@@ -580,13 +587,15 @@ FileBackup backupFile(const std::string &path, size_t maxBytes) {
 }
 
 bool restoreFile(const std::string &path, const FileBackup &backup, int mode, std::string *err) {
+  (void)mode;
   if (backup.failed) {
     if (err) *err = backup.error.empty() ? std::string("备份不可用") : backup.error;
     return false;
   }
   if (backup.existed) {
     std::string writeErr;
-    if (!writeFileAtomic(path, backup.content, backup.mode ? backup.mode : mode, &writeErr)) {
+    // backup.mode is always captured when backup.existed is true (0 included).
+    if (!writeFileAtomic(path, backup.content, backup.mode, &writeErr)) {
       if (err) *err = writeErr;
       return false;
     }

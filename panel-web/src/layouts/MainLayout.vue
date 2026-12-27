@@ -59,6 +59,7 @@ import { useAuthStore } from '../stores/auth'
 import { ACCENT_PRESETS, useThemeStore, type AccentKey, type ThemeMode } from '../stores/theme'
 import { useTaskStore } from '../stores/tasks'
 import { api } from '../api'
+import { backupApi, cronApi, dnsApi } from '../api/modules'
 import { apiUrl, errorMessage, reportPresence } from '../api/client'
 import { findMenuByPath, findMenuTrail, menuItems, type MenuItem } from '../router/menu'
 import CommandPalette, { type PaletteAction } from '../components/CommandPalette.vue'
@@ -196,13 +197,101 @@ const iconMap: Record<string, unknown> = {
   settings: Settings,
 }
 
+// 生产库中规则数为 0 的低频模块：保留全部入口，仅用弱化样式和轻量计数角标渐进呈现。
+const USAGE_BADGE_KEYS = new Set(['ddns', 'health', 'failover', 'cron', 'backup'])
+const navUsage = ref<Record<string, number>>({
+  ddns: 0,
+  health: 0,
+  failover: 0,
+  cron: 0,
+  backup: 0,
+})
+
+function isUsageTracked(key: string): boolean {
+  return USAGE_BADGE_KEYS.has(key)
+}
+
+function isIdleMenuItem(it: MenuItem): boolean {
+  return isUsageTracked(it.key) && Number(navUsage.value[it.key] ?? 0) === 0
+}
+
+function buildLeafLabel(it: MenuItem) {
+  if (!isUsageTracked(it.key)) return it.label
+  return () => {
+    const count = Number(navUsage.value[it.key] ?? 0)
+    const idle = count === 0
+    return h(
+      'div',
+      {
+        class: 'nav-leaf-label-wrap',
+        'data-nav-key': it.key,
+        title: idle ? '当前未配置规则，点击仍可正常使用该功能' : `当前共 ${count} 项`,
+      },
+      [
+        h('span', { class: ['nav-leaf-text', { 'is-idle': idle }] }, it.label),
+        h('span', { class: ['nav-count-badge', { 'is-zero': idle }], 'data-count': String(count) }, String(count)),
+      ],
+    )
+  }
+}
+
 function buildMenuOption(it: MenuItem): MenuOption {
+  let children: MenuOption[] | undefined
+  if (it.children) {
+    children = []
+    const hasActive = it.children.some((c) => !isIdleMenuItem(c))
+    let insertedIdleDivider = false
+    for (const child of it.children) {
+      if (hasActive && !insertedIdleDivider && isIdleMenuItem(child)) {
+        children.push({ type: 'divider', key: `nav-divider:${it.key}` })
+        insertedIdleDivider = true
+      }
+      children.push(buildMenuOption(child))
+    }
+  }
   return {
     key: it.path || it.key,
-    label: it.label,
+    label: buildLeafLabel(it),
     icon: it.icon && iconMap[it.icon] ? () => h(NIcon, { component: iconMap[it.icon!] as never }) : undefined,
-    children: it.children ? it.children.map(buildMenuOption) : undefined,
+    children,
   }
+}
+
+async function loadNavUsage() {
+  if (!auth.isAdmin) return
+  const [ddnsRes, failoverRes, cronRes, backupRes] = await Promise.allSettled([
+    dnsApi.ddns(),
+    dnsApi.failover(),
+    cronApi.list(),
+    backupApi.list(),
+  ])
+  const next = { ...navUsage.value }
+  if (ddnsRes.status === 'fulfilled' && Array.isArray(ddnsRes.value?.rules)) {
+    next.ddns = ddnsRes.value.rules.length
+  }
+  if (failoverRes.status === 'fulfilled' && Array.isArray(failoverRes.value?.rules)) {
+    const n = failoverRes.value.rules.length
+    next.failover = n
+    // 解析监控统计的是故障切换策略的健康检查记录；无策略时两者同为空闲。
+    next.health = n
+  }
+  if (cronRes.status === 'fulfilled' && Array.isArray(cronRes.value)) {
+    next.cron = cronRes.value.length
+  }
+  if (backupRes.status === 'fulfilled' && Array.isArray(backupRes.value)) {
+    next.backup = backupRes.value.length
+  }
+  navUsage.value = next
+}
+
+let navUsageTimer: number | null = null
+function scheduleNavUsageRefresh(delay = 900) {
+  if (!auth.isAdmin) return
+  if (navUsageTimer !== null) window.clearTimeout(navUsageTimer)
+  navUsageTimer = window.setTimeout(() => {
+    navUsageTimer = null
+    void loadNavUsage()
+  }, delay)
 }
 
 const visibleMenu = computed(() => auth.isAdmin ? menuItems : menuItems.filter(item => ['dashboard', 'monitor'].includes(item.key)))
@@ -246,12 +335,17 @@ function syncExpandedForPath(path: string) {
   expandedKeys.value = Array.from(next)
 }
 
+const USAGE_ROUTE_PREFIXES = ['/domains/ddns', '/domains/failover', '/domains/health', '/cron', '/backup']
+
 watch(
   () => route.path,
-  (p) => {
+  (p, prev) => {
     mobileNav.value = false
     syncExpandedForPath(p)
     ensureTab(p)
+    if (prev && prev !== p && USAGE_ROUTE_PREFIXES.some((prefix) => prev.startsWith(prefix))) {
+      scheduleNavUsageRefresh(1200)
+    }
   },
   { immediate: true },
 )
@@ -441,7 +535,10 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', onPageHide)
   reportPresence(document.visibilityState === 'visible')
-  if (auth.isAdmin) tasks.startPolling(4000)
+  if (auth.isAdmin) {
+    tasks.startPolling(4000)
+    scheduleNavUsageRefresh(900)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -451,6 +548,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', onPageHide)
   reportPresence(false)
   message.destroyAll()
+  if (navUsageTimer !== null) window.clearTimeout(navUsageTimer)
   tasks.stopPolling()
 })
 </script>
@@ -904,6 +1002,54 @@ onBeforeUnmount(() => {
 :deep(.sider .n-menu .n-menu-item-content--child-active .n-menu-item-content-header),
 :deep(.sider .n-menu .n-menu-item-content--child-active .n-menu-item-content__icon) {
   color: #f1f5f9;
+}
+:deep(.nav-leaf-label-wrap) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+:deep(.nav-leaf-text) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:deep(.nav-leaf-text.is-idle) {
+  color: rgba(148, 163, 184, 0.72);
+}
+:deep(.sider .n-menu-item-content:hover .nav-leaf-text.is-idle),
+:deep(.sider .n-menu-item-content--selected .nav-leaf-text.is-idle),
+:deep(.sider .n-menu-item-content--child-active .nav-leaf-text.is-idle) {
+  color: inherit;
+}
+:deep(.nav-count-badge) {
+  flex: none;
+  min-width: 20px;
+  height: 17px;
+  line-height: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.2);
+  font-variant-numeric: tabular-nums;
+}
+:deep(.nav-count-badge.is-zero) {
+  color: rgba(148, 163, 184, 0.72);
+  background: rgba(148, 163, 184, 0.1);
+  font-weight: 500;
+}
+:deep(.sider.collapsed .nav-count-badge) {
+  display: none;
+}
+:deep(.sider .n-menu .n-menu-item-divider) {
+  margin: 4px 12px !important;
+  background-color: rgba(148, 163, 184, 0.16) !important;
 }
 
 .main {
