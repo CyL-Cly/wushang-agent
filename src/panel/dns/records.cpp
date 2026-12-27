@@ -72,11 +72,17 @@ std::unique_ptr<DnsProvider> providerFor(const ZoneRef &zone, std::string &err) 
 }
 
 void cacheRow(const ZoneRef &zone, const Record &rec) {
+  Json vals = Json::array();
+  if (!rec.values.empty()) {
+    for (auto &v : rec.values) vals.push(v);
+  } else {
+    vals.push(rec.value);
+  }
   db().insert("INSERT OR REPLACE INTO dns_records(zone_id,account_id,record_id,type,name,value,ttl,priority,line,"
-              "weight,proxied,status,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              "weight,proxied,status,updated_at,values_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
               {zone.id, zone.accountId, rec.id, upperStr(rec.type), lowerStr(rec.name), rec.value,
                std::to_string(rec.ttl), std::to_string(rec.priority), rec.line, std::to_string(rec.weight),
-               std::to_string(rec.proxied), "active", std::to_string(util::nowSec())});
+               std::to_string(rec.proxied), "active", std::to_string(util::nowSec()), vals.dump()});
 }
 
 Record rowToRecord(const Db::Row &r) {
@@ -91,6 +97,12 @@ Record rowToRecord(const Db::Row &r) {
   rec.line = r.get("line");
   rec.weight = int(r.getInt("weight"));
   rec.proxied = int(r.getInt("proxied", -1));
+  std::string valuesJson = r.get("values_json");
+  if (!valuesJson.empty()) {
+    Json arr = Json::parseOr(valuesJson, Json::array());
+    for (auto &v : arr.arr()) rec.values.push_back(v.str());
+    if (rec.value.empty() && !rec.values.empty()) rec.value = rec.values.front();
+  }
   return rec;
 }
 
@@ -111,6 +123,7 @@ bool loadZone(const std::string &zoneRowId, ZoneRef &out, std::string &err) {
   out.provider = rows[0].get("account_type", rows[0].get("provider"));
   out.authoritative = rows[0].getInt("authoritative") == 1;
   out.lost = rows[0].getInt("lost") == 1;
+  out.recordsSyncedAt = rows[0].getInt("records_synced_at");
   if (out.provider.empty()) {
     err = "域名未关联 DNS 账号";
     return false;
@@ -237,8 +250,11 @@ bool validateRecord(const ZoneRef &zone, const Record &rec, std::string &err) {
       return false;
     }
   }
-  if (rec.ttl != 0 && (rec.ttl < 60 || rec.ttl > 86400)) {
-    err = "TTL 需为 0（使用服务商默认）或 60 到 86400 之间的秒数";
+  bool isCloudflare = lowerStr(zone.provider) == "cloudflare";
+  bool validTtl = rec.ttl == 0 || (isCloudflare && rec.ttl == 1) || (rec.ttl >= 60 && rec.ttl <= 86400);
+  if (!validTtl) {
+    err = isCloudflare ? "TTL 需为 0 或 1（自动）或 60 到 86400 之间的秒数"
+                       : "TTL 需为 0（使用服务商默认）或 60 到 86400 之间的秒数";
     return false;
   }
   if (rec.priority < 0 || rec.priority > 65535) {
@@ -259,6 +275,13 @@ std::vector<std::string> unsupportedFields(const ZoneRef &zone) {
   return provider->unsupportedRecordFields();
 }
 
+bool supportsRecords(const ZoneRef &zone) {
+  auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {zone.accountId});
+  if (rows.empty()) return false;
+  auto provider = makeProvider(rows[0].get("type"), loadCredentials(rows[0]));
+  return provider && provider->supportsRecords();
+}
+
 bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &err) {
   auto provider = providerFor(zone, err);
   if (!provider) return false;
@@ -268,6 +291,8 @@ bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &
     err = res.error;
     return false;
   }
+  size_t totalCount = 0;
+  for (auto &rec : records) totalCount += std::max<size_t>(1, rec.values.size());
   // Replace the cached rows atomically so concurrent readers never observe a
   // half-refreshed zone. Hold the database lock across all statements.
   db().transaction([&] {
@@ -277,7 +302,8 @@ bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &
       while (!rec.name.empty() && rec.name.back() == '.') rec.name.pop_back();
       cacheRow(zone, rec);
     }
-    db().insert("UPDATE dns_zones SET record_count=? WHERE id=?", {std::to_string(records.size()), zone.id});
+    db().insert("UPDATE dns_zones SET record_count=?, records_synced_at=? WHERE id=?",
+                {std::to_string(totalCount), std::to_string(util::nowSec()), zone.id});
     return 0;
   });
   out = records;
@@ -341,6 +367,10 @@ bool updateRecord(const ZoneRef &zone, const Record &rec, const std::string &old
       if (c.id != rec.id) continue;
       std::string previous = oldValue.empty() ? c.value : oldValue;
       if (c.values.size() < 2) break;
+      if (upperStr(c.type) != r.type || lowerStr(c.name) != r.name) {
+        err = "该记录集包含多个值，不能直接修改名称或类型；请删除该值后新增记录";
+        return false;
+      }
       std::vector<std::string> merged;
       bool replaced = false;
       for (auto &v : c.values) {
@@ -525,7 +555,14 @@ bool replaceAddress(const ZoneRef &zone, const std::string &oldIp, const std::st
   for (auto &rec : records) {
     std::string type = upperStr(rec.type);
     if (type != "A" && type != "AAAA") continue;
-    if (rec.value != oldValue) continue;
+    bool hasMatch = false;
+    if (!rec.values.empty()) {
+      for (auto &v : rec.values)
+        if (util::trim(v) == oldValue) hasMatch = true;
+    } else {
+      hasMatch = (rec.value == oldValue);
+    }
+    if (!hasMatch) continue;
     out.matched++;
     if (dryRun) continue;
     if ((type == "A" && !validIpv4(newValue)) || (type == "AAAA" && !validIpv6(newValue))) {

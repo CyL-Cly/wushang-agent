@@ -2,7 +2,7 @@
 
 [面板使用指南](linux-panel.md) · [项目首页](../README.md)
 
-无伤 Linux 服务器管理面板支持 DNS 解析记录管理、批量操作、DDNS、解析健康检查与主备故障切换。所有操作都通过统一的 DNS 服务商适配层（Cloudflare、阿里云、腾讯云、华为云，以及兼容保留的旧版 DNSPod / GoDaddy）完成。
+无伤 Linux 服务器管理面板支持 DNS 解析记录管理、批量操作、DDNS、解析健康检查与主备故障切换。所有操作都通过统一的 DNS 服务商适配层（Cloudflare、阿里云、腾讯云、华为云、旧版 DNSPod 与 GoDaddy）完成。
 
 ## 1. 解析记录管理
 
@@ -10,7 +10,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/dns/records?zone_id=&type=&line=&q=&refresh=1` | 列出记录（默认读本地缓存；`refresh=1` 先从服务商拉取并刷新缓存） |
+| GET | `/api/dns/records?zone_id=&type=&line=&q=&refresh=1` | 列出记录（默认读本地缓存；首次未同步且服务商支持记录管理时自动拉取一次；`refresh=1` 强制刷新缓存；`cache_only=1` 仅读本地缓存） |
 | POST | `/api/dns/records/sync` | 立即从服务商同步记录到本地缓存 |
 | POST | `/api/dns/records` | 新增记录，`dry_run=true` 时只预览并返回冲突 |
 | POST | `/api/dns/records/:id` | 修改记录，支持 `dry_run` 与 `old_value`（用于保留服务商记录集中的其他值） |
@@ -22,7 +22,9 @@
 | POST | `/api/dns/records/check` | 解析结果检测（`{"domain":"www.example.com","type":"A"}`） |
 | POST | `/api/dns/records/replace-ip` | 批量替换 A / AAAA 记录中的服务器 IP，支持 `dry_run` 预览 |
 
-支持的记录类型：A、AAAA、CNAME、MX、TXT、NS、SRV、CAA；支持 TTL、优先级、线路、权重与 Cloudflare 代理状态。服务商不支持的字段会通过 `unsupported_fields` 明确返回并禁用。
+- 支持的记录类型：A、AAAA、CNAME、MX、TXT、NS、SRV、CAA；支持 TTL、优先级、线路、权重与 Cloudflare 代理状态。服务商不支持的字段会通过 `unsupported_fields` 明确返回并在前端禁用且不提交。
+- Cloudflare Auto TTL（`ttl = 1`）支持直接保存与编辑；开启代理时强制使用自动 TTL。
+- 多值记录集（华为云、GoDaddy）会通过 `values_json` 完整缓存在本地数据库，前端逐条展开以便单独编辑或删除，导出时也保留全部记录值。
 
 - 记录名称支持 `@`、相对名（`www`）和完整域名；写入前统一转为完整小写名称并校验是否属于该托管域名。
 - 修改前冲突检测：CNAME 不能与其他记录共存，重复记录会被提示。

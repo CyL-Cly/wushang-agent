@@ -343,6 +343,7 @@ CREATE INDEX IF NOT EXISTS idx_dns_certs_status ON dns_certs(status);
 )SQL"},
     {15, "certificate-acme-ca", ""},
     {16, "login-account-index", "CREATE INDEX IF NOT EXISTS idx_login_events_user ON login_events(user,ok,t)"},
+    {17, "dns-records-enhancements", ""},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }
@@ -457,6 +458,9 @@ void runMigrations() {
                      std::to_string(util::nowSec())});
       } else if (m.version == 15) {
         addColumnIfMissing("dns_certs", "acme_ca", "TEXT NOT NULL DEFAULT 'letsencrypt'");
+      } else if (m.version == 17) {
+        addColumnIfMissing("dns_records", "values_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing("dns_zones", "records_synced_at", "INTEGER NOT NULL DEFAULT 0");
       }
       db().insert("INSERT INTO schema_migrations(version,name,applied_at) VALUES(?,?,?)",
                  {std::to_string(m.version), m.name, std::to_string(util::nowSec())});

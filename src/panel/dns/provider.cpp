@@ -66,6 +66,12 @@ std::string lower(std::string s) {
   return s;
 }
 
+int64_t safeStoll(const std::string &s) {
+  if (s.empty()) return 0;
+  char *end = nullptr;
+  return std::strtoll(s.c_str(), &end, 10);
+}
+
 std::string utcStamp(const char *fmt) {
   time_t t = time(nullptr);
   struct tm tmv {};
@@ -195,6 +201,20 @@ public:
         rec.value = x.at("content").str();
         rec.ttl = int(x.at("ttl").asInt());
         rec.priority = int(x.at("priority").asInt());
+        if (rec.type == "SRV") {
+          if (x.contains("data") && x.at("data").isObject()) {
+            const Json &d = x.at("data");
+            if (d.contains("priority")) rec.priority = int(d.at("priority").asInt());
+            rec.value = std::to_string(d.at("weight").asInt()) + " " + std::to_string(d.at("port").asInt()) + " " +
+                        d.at("target").str();
+          } else {
+            std::replace(rec.value.begin(), rec.value.end(), '\t', ' ');
+          }
+        } else if (rec.type == "CAA" && rec.value.empty() && x.contains("data") && x.at("data").isObject()) {
+          const Json &d = x.at("data");
+          rec.value = std::to_string(d.at("flags").asInt()) + " " + d.at("tag").str() + " \"" + d.at("value").str() +
+                      "\"";
+        }
         rec.proxied = x.contains("proxied") ? (x.at("proxied").asBool() ? 1 : 0) : -1;
         out.push_back(rec);
       }
@@ -281,10 +301,47 @@ private:
     Json body = Json::object();
     body["type"] = rec.type;
     body["name"] = rec.name;
-    body["content"] = rec.value;
-    body["ttl"] = rec.ttl > 0 ? rec.ttl : 1;
-    if (rec.priority > 0) body["priority"] = rec.priority;
-    if (rec.proxied >= 0) body["proxied"] = rec.proxied == 1;
+    bool proxiable = (rec.type == "A" || rec.type == "AAAA" || rec.type == "CNAME");
+    bool proxiedOn = proxiable && rec.proxied == 1;
+    body["ttl"] = (proxiedOn || rec.ttl <= 0) ? 1 : rec.ttl;
+    if (rec.type == "MX") {
+      body["priority"] = rec.priority;
+    } else if (rec.priority > 0) {
+      body["priority"] = rec.priority;
+    }
+    if (proxiable && rec.proxied >= 0) body["proxied"] = (rec.proxied == 1);
+    if (rec.type == "SRV") {
+      auto parts = util::split(util::trim(rec.value), ' ');
+      if (parts.size() == 3) {
+        Json data = Json::object();
+        data["priority"] = rec.priority;
+        data["weight"] = safeStoll(parts[0]);
+        data["port"] = safeStoll(parts[1]);
+        data["target"] = parts[2];
+        body["data"] = data;
+      } else {
+        body["content"] = rec.value;
+      }
+    } else if (rec.type == "CAA") {
+      std::string trimmed = util::trim(rec.value);
+      auto sp1 = trimmed.find(' ');
+      auto sp2 = sp1 != std::string::npos ? trimmed.find(' ', sp1 + 1) : std::string::npos;
+      if (sp1 != std::string::npos && sp2 != std::string::npos) {
+        std::string flags = trimmed.substr(0, sp1);
+        std::string tag = util::trim(trimmed.substr(sp1 + 1, sp2 - sp1 - 1));
+        std::string val = util::trim(trimmed.substr(sp2 + 1));
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+        Json data = Json::object();
+        data["flags"] = safeStoll(flags);
+        data["tag"] = tag;
+        data["value"] = val;
+        body["data"] = data;
+      } else {
+        body["content"] = rec.value;
+      }
+    } else {
+      body["content"] = rec.value;
+    }
     std::string url = base + "/zones/" + rec.zoneId + "/dns_records";
     if (!recordId.empty()) url += "/" + recordId;
     auto r = call(method, url, jsonHeaders(), body.dump());
@@ -349,7 +406,7 @@ public:
   }
   Result listZones(std::vector<Zone> &out) override { return describeDomains(out, 100); }
   std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
-  std::vector<std::string> unsupportedRecordFields() const override { return {"proxied"}; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"weight", "proxied"}; }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int page = 1; page <= 500; ++page) {
@@ -539,7 +596,7 @@ public:
   }
   Result listZones(std::vector<Zone> &out) override { return domainList(out, 100); }
   std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
-  std::vector<std::string> unsupportedRecordFields() const override { return {"proxied"}; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"weight", "proxied"}; }
 
   Result listRecords(const Zone &zone, std::vector<Record> &out) override {
     for (int offset = 0; offset < 50000; offset += 100) {
@@ -587,7 +644,7 @@ public:
   Result updateRecord(const Record &rec) override {
     Json p = Json::object();
     p["Domain"] = rec.zoneId;
-    p["RecordId"] = std::stoll(rec.id.empty() ? "0" : rec.id);
+    p["RecordId"] = safeStoll(rec.id);
     p["SubDomain"] = subDomain(rec.zoneId, rec.name);
     p["RecordType"] = rec.type;
     p["RecordLine"] = rec.line.empty() ? "默认" : rec.line;
@@ -602,7 +659,7 @@ public:
   Result deleteRecord(const Zone &zone, const std::string &recordId) override {
     Json p = Json::object();
     p["Domain"] = zone.domain;
-    p["RecordId"] = std::stoll(recordId.empty() ? "0" : recordId);
+    p["RecordId"] = safeStoll(recordId);
     Json j;
     return api("DeleteRecord", p, j);
   }
@@ -933,17 +990,133 @@ public:
   explicit DnsPodLegacy(Json c) : cred_(std::move(c)) {}
   std::string type() const override { return "dnspod"; }
   std::string displayName() const override { return "DNSPod（旧版接口）"; }
-  bool supportsRecords() const override { return false; }
 
   Result testCredentials() override {
     std::vector<Zone> z;
     return list(z, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return list(out, 100); }
+  std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"proxied"}; }
+
+  Result listRecords(const Zone &zone, std::vector<Record> &out) override {
+    for (int offset = 0; offset < 50000; offset += 3000) {
+      Json j;
+      std::string code;
+      auto res = postForm("Record.List",
+                          {{"domain", zone.domain}, {"offset", std::to_string(offset)}, {"length", "3000"}}, j, code);
+      if (!res.ok) {
+        // DNSPod returns status.code == "10" when the zone has no records.
+        if (code == "10") return Result();
+        return res;
+      }
+      auto arr = j.at("records").arr();
+      for (auto &x : arr) {
+        Record rec;
+        rec.zoneId = zone.domain;
+        const Json &idVal = x.at("id");
+        rec.id = idVal.isString() ? idVal.str() : std::to_string(idVal.asInt());
+        rec.type = x.at("type").str();
+        std::string name = lower(x.at("name").str());
+        rec.name = (name == "@" || name.empty()) ? zone.domain : name + "." + zone.domain;
+        rec.value = x.at("value").str();
+        rec.ttl = int(x.at("ttl").asInt());
+        rec.priority = int(x.at("mx").asInt());
+        rec.line = x.at("line").str();
+        rec.weight = int(x.at("weight").asInt());
+        out.push_back(rec);
+      }
+      if (arr.empty() || int(arr.size()) < 3000) break;
+    }
+    return Result();
+  }
+
+  Result createRecord(const Record &rec) override {
+    Json j;
+    std::string code;
+    std::map<std::string, std::string> p = {{"domain", rec.zoneId},
+                                            {"sub_domain", subDomain(rec.zoneId, rec.name)},
+                                            {"record_type", rec.type},
+                                            {"record_line", rec.line.empty() ? "默认" : rec.line},
+                                            {"value", rec.value}};
+    if (rec.ttl > 0) p["ttl"] = std::to_string(rec.ttl);
+    if (rec.priority > 0) p["mx"] = std::to_string(rec.priority);
+    if (rec.weight > 0) p["weight"] = std::to_string(rec.weight);
+    return postForm("Record.Create", p, j, code);
+  }
+
+  Result updateRecord(const Record &rec) override {
+    Json j;
+    std::string code;
+    std::map<std::string, std::string> p = {{"domain", rec.zoneId},
+                                            {"record_id", rec.id},
+                                            {"sub_domain", subDomain(rec.zoneId, rec.name)},
+                                            {"record_type", rec.type},
+                                            {"record_line", rec.line.empty() ? "默认" : rec.line},
+                                            {"value", rec.value}};
+    if (rec.ttl > 0) p["ttl"] = std::to_string(rec.ttl);
+    if (rec.priority > 0) p["mx"] = std::to_string(rec.priority);
+    if (rec.weight > 0) p["weight"] = std::to_string(rec.weight);
+    return postForm("Record.Modify", p, j, code);
+  }
+
+  Result deleteRecord(const Zone &zone, const std::string &recordId) override {
+    Json j;
+    std::string code;
+    return postForm("Record.Remove", {{"domain", zone.domain}, {"record_id", recordId}}, j, code);
+  }
+
+  Result addChallengeTxt(const std::string &domain, const std::string &value) override {
+    std::vector<Zone> zones;
+    auto res = listZones(zones);
+    if (!res.ok) return res;
+    const Zone *z = zoneFor(zones, challengeBase(domain));
+    if (!z) {
+      Result r;
+      r.ok = false;
+      r.error = "DNSPod 账号中未找到托管域名 " + domain;
+      return r;
+    }
+    Record rec;
+    rec.zoneId = z->domain;
+    rec.type = "TXT";
+    rec.name = challengeName(*z, challengeBase(domain));
+    rec.value = value;
+    rec.ttl = 600;
+    return createRecord(rec);
+  }
+
+  Result removeChallengeTxt(const std::string &domain, const std::string &value) override {
+    std::vector<Zone> zones;
+    auto res = listZones(zones);
+    if (!res.ok) return res;
+    const Zone *z = zoneFor(zones, challengeBase(domain));
+    if (!z) return Result();
+    std::vector<Record> records;
+    res = listRecords(*z, records);
+    if (!res.ok) return res;
+    std::string want = challengeName(*z, challengeBase(domain));
+    for (auto &rec : records) {
+      if (rec.type != "TXT" || rec.name != want || rec.value != value) continue;
+      auto d = deleteRecord(*z, rec.id);
+      if (!d.ok) return d;
+    }
+    return Result();
+  }
 
 private:
   Json cred_;
-  Result list(std::vector<Zone> &out, int length) {
+
+  static std::string subDomain(const std::string &zone, const std::string &name) {
+    if (name == zone) return "@";
+    if (name.size() > zone.size() && name.compare(name.size() - zone.size() - 1, zone.size() + 1, "." + zone) == 0)
+      return name.substr(0, name.size() - zone.size() - 1);
+    return name;
+  }
+
+  Result postForm(const std::string &endpoint, const std::map<std::string, std::string> &params, Json &out,
+                  std::string &codeOut) {
+    codeOut.clear();
     std::string id = cred(cred_, "login_token_id"), token = cred(cred_, "login_token");
     if (id.empty() || token.empty()) {
       Result r;
@@ -951,22 +1124,31 @@ private:
       r.error = "请填写 DNSPod 的 ID 与 Token";
       return r;
     }
+    std::string post = "login_token=" + util::urlEncode(id + "," + token) + "&format=json&lang=cn";
+    for (auto &[k, v] : params) post += "&" + util::urlEncode(k) + "=" + util::urlEncode(v);
+    auto r = call("POST", "https://dnsapi.cn/" + endpoint, {"Content-Type: application/x-www-form-urlencoded"}, post);
+    if (!r.error.empty()) return transportError(r);
+    out = Json::parseOr(r.body, Json::object());
+    codeOut = out.at("status").at("code").str();
+    if (codeOut != "1") {
+      Result res;
+      res.ok = false;
+      res.code = int(r.code);
+      res.error = "DNSPod：" + out.at("status").at("message").str();
+      if (res.error.find("权限") != std::string::npos || res.error.find("登录") != std::string::npos)
+        res.permission = true;
+      return res;
+    }
+    return Result();
+  }
+
+  Result list(std::vector<Zone> &out, int length) {
     for (int offset = 0; offset < 50000; offset += length) {
-      std::string post = "login_token=" + util::urlEncode(id + "," + token) +
-                         "&format=json&lang=cn&offset=" + std::to_string(offset) + "&length=" + std::to_string(length);
-      auto r = call("POST", "https://dnsapi.cn/Domain.List", {"Content-Type: application/x-www-form-urlencoded"},
-                    post);
-      if (!r.error.empty()) return transportError(r);
-      Json j = Json::parseOr(r.body, Json::object());
-      if (j.at("status").at("code").str() != "1") {
-        Result res;
-        res.ok = false;
-        res.code = int(r.code);
-        res.error = "DNSPod：" + j.at("status").at("message").str();
-        if (res.error.find("权限") != std::string::npos || res.error.find("登录") != std::string::npos)
-          res.permission = true;
-        return res;
-      }
+      Json j;
+      std::string code;
+      auto res = postForm("Domain.List", {{"offset", std::to_string(offset)}, {"length", std::to_string(length)}}, j,
+                          code);
+      if (!res.ok) return res;
       auto arr = j.at("domains").arr();
       for (auto &d : arr) {
         Zone z;
@@ -988,16 +1170,278 @@ public:
   explicit GoDaddy(Json c) : cred_(std::move(c)) {}
   std::string type() const override { return "godaddy"; }
   std::string displayName() const override { return "GoDaddy"; }
-  bool supportsRecords() const override { return false; }
 
   Result testCredentials() override {
     std::vector<Zone> z;
     return list(z, 1);
   }
   Result listZones(std::vector<Zone> &out) override { return list(out, 500); }
+  std::string recordZoneKey(const Zone &zone) const override { return zone.domain; }
+  std::vector<std::string> unsupportedRecordFields() const override { return {"line", "weight", "proxied"}; }
+
+  Result listRecords(const Zone &zone, std::vector<Record> &out) override {
+    std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
+    if (key.empty() || secret.empty()) {
+      Result r;
+      r.ok = false;
+      r.error = "请填写 GoDaddy 的 API Key 与 API Secret";
+      return r;
+    }
+    // Group records sharing (type, subName) into a single record set preserving insertion order.
+    std::map<std::string, size_t> indexByKey;
+    for (int offset = 0; offset < 100000; offset += 500) {
+      std::string url = "https://api.godaddy.com/v1/domains/" + util::urlEncode(zone.domain) +
+                        "/records?limit=500&offset=" + std::to_string(offset);
+      auto r = call("GET", url, authHeaders(false));
+      if (!r.error.empty()) return transportError(r);
+      if (r.code >= 400) return httpError(r, "GoDaddy");
+      Json j = Json::parseOr(r.body, Json());
+      if (!j.isArray()) {
+        Result res;
+        res.ok = false;
+        res.error = "GoDaddy 返回了无法解析的响应";
+        return res;
+      }
+      auto arr = j.arr();
+      for (auto &x : arr) {
+        std::string type = x.at("type").str();
+        std::string sub = lower(x.at("name").str());
+        if (sub.empty()) sub = "@";
+        std::string val = x.at("data").str();
+        if (type == "SRV") {
+          std::string svc = x.at("service").str();
+          std::string proto = x.at("protocol").str();
+          if (!svc.empty() && !proto.empty()) {
+            sub = lower(svc + "." + proto + (sub == "@" ? "" : "." + sub));
+          }
+          val = std::to_string(x.at("weight").asInt()) + " " + std::to_string(x.at("port").asInt()) + " " + val;
+        }
+        std::string id = type + ":" + sub;
+        auto it = indexByKey.find(id);
+        if (it == indexByKey.end()) {
+          Record rec;
+          rec.zoneId = zone.domain;
+          rec.id = id;
+          rec.type = type;
+          rec.name = (sub == "@") ? zone.domain : sub + "." + zone.domain;
+          rec.ttl = int(x.at("ttl").asInt());
+          rec.priority = int(x.at("priority").asInt());
+          rec.value = val;
+          rec.values.push_back(val);
+          indexByKey[id] = out.size();
+          out.push_back(std::move(rec));
+        } else {
+          out[it->second].values.push_back(val);
+        }
+      }
+      if (arr.empty() || int(arr.size()) < 500) break;
+    }
+    return Result();
+  }
+
+  Result createRecord(const Record &rec) override {
+    std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
+    if (key.empty() || secret.empty()) {
+      Result r;
+      r.ok = false;
+      r.error = "请填写 GoDaddy 的 API Key 与 API Secret";
+      return r;
+    }
+    std::string sub = subDomain(rec.zoneId, rec.name);
+    Json items = Json::array();
+    items.push(toGoDaddyItem(rec, sub, rec.value));
+    std::string url = "https://api.godaddy.com/v1/domains/" + util::urlEncode(rec.zoneId) + "/records";
+    auto r = call("PATCH", url, authHeaders(true), items.dump());
+    if (!r.error.empty()) return transportError(r);
+    if (r.code >= 400) return httpError(r, "GoDaddy");
+    return Result();
+  }
+
+  Result updateRecord(const Record &rec) override {
+    std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
+    if (key.empty() || secret.empty()) {
+      Result r;
+      r.ok = false;
+      r.error = "请填写 GoDaddy 的 API Key 与 API Secret";
+      return r;
+    }
+    std::string oldType, oldSub;
+    parseRecordId(rec.id, oldType, oldSub);
+    std::string newSub = subDomain(rec.zoneId, rec.name);
+    Json items = Json::array();
+    if (!rec.values.empty()) {
+      for (auto &v : rec.values) items.push(toGoDaddyItem(rec, newSub, v));
+    } else {
+      items.push(toGoDaddyItem(rec, newSub, rec.value));
+    }
+    if (!oldType.empty() && !oldSub.empty() && (oldType != rec.type || oldSub != newSub)) {
+      std::string patchUrl = "https://api.godaddy.com/v1/domains/" + util::urlEncode(rec.zoneId) + "/records";
+      auto pr = call("PATCH", patchUrl, authHeaders(true), items.dump());
+      if (!pr.error.empty()) return transportError(pr);
+      if (pr.code >= 400) return httpError(pr, "GoDaddy");
+      std::string delUrl = "https://api.godaddy.com/v1/domains/" + util::urlEncode(rec.zoneId) + "/records/" +
+                           util::urlEncode(oldType) + "/" + util::urlEncode(oldSub);
+      auto dr = call("DELETE", delUrl, authHeaders(false));
+      if (!dr.error.empty()) return transportError(dr);
+      if (dr.code >= 400) return httpError(dr, "GoDaddy");
+      return Result();
+    }
+    std::string url = "https://api.godaddy.com/v1/domains/" + util::urlEncode(rec.zoneId) + "/records/" +
+                      util::urlEncode(rec.type) + "/" + util::urlEncode(newSub);
+    auto r = call("PUT", url, authHeaders(true), items.dump());
+    if (!r.error.empty()) return transportError(r);
+    if (r.code >= 400) return httpError(r, "GoDaddy");
+    return Result();
+  }
+
+  Result deleteRecord(const Zone &zone, const std::string &recordId) override {
+    std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
+    if (key.empty() || secret.empty()) {
+      Result r;
+      r.ok = false;
+      r.error = "请填写 GoDaddy 的 API Key 与 API Secret";
+      return r;
+    }
+    std::string oldType, oldSub;
+    parseRecordId(recordId, oldType, oldSub);
+    if (oldType.empty() || oldSub.empty()) {
+      Result r;
+      r.ok = false;
+      r.error = "GoDaddy 记录编号无效";
+      return r;
+    }
+    std::string url = "https://api.godaddy.com/v1/domains/" + util::urlEncode(zone.domain) + "/records/" +
+                      util::urlEncode(oldType) + "/" + util::urlEncode(oldSub);
+    auto r = call("DELETE", url, authHeaders(false));
+    if (!r.error.empty()) return transportError(r);
+    if (r.code >= 400) return httpError(r, "GoDaddy");
+    return Result();
+  }
+
+  Result addChallengeTxt(const std::string &domain, const std::string &value) override {
+    std::vector<Zone> zones;
+    auto res = listZones(zones);
+    if (!res.ok) return res;
+    const Zone *z = zoneFor(zones, challengeBase(domain));
+    if (!z) {
+      Result r;
+      r.ok = false;
+      r.error = "GoDaddy 账号中未找到托管域名 " + domain;
+      return r;
+    }
+    Record rec;
+    rec.zoneId = z->domain;
+    rec.type = "TXT";
+    rec.name = challengeName(*z, challengeBase(domain));
+    rec.value = value;
+    rec.ttl = 600;
+    return createRecord(rec);
+  }
+
+  Result removeChallengeTxt(const std::string &domain, const std::string &value) override {
+    std::vector<Zone> zones;
+    auto res = listZones(zones);
+    if (!res.ok) return res;
+    const Zone *z = zoneFor(zones, challengeBase(domain));
+    if (!z) return Result();
+    std::vector<Record> records;
+    res = listRecords(*z, records);
+    if (!res.ok) return res;
+    std::string want = challengeName(*z, challengeBase(domain));
+    for (auto &rec : records) {
+      if (rec.type != "TXT" || rec.name != want) continue;
+      if (rec.values.size() > 1) {
+        std::vector<std::string> remaining;
+        bool removed = false;
+        for (auto &v : rec.values) {
+          if (!removed && v == value) {
+            removed = true;
+            continue;
+          }
+          remaining.push_back(v);
+        }
+        if (!removed) continue;
+        if (!remaining.empty()) {
+          Record upd = rec;
+          upd.values = remaining;
+          upd.value = remaining.front();
+          auto u = updateRecord(upd);
+          if (!u.ok) return u;
+          continue;
+        }
+      } else if (rec.value != value) {
+        continue;
+      }
+      auto d = deleteRecord(*z, rec.id);
+      if (!d.ok) return d;
+    }
+    return Result();
+  }
 
 private:
   Json cred_;
+
+  std::vector<std::string> authHeaders(bool json) const {
+    std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
+    std::vector<std::string> h = {"Authorization: sso-key " + key + ":" + secret, "Accept: application/json"};
+    if (json) h.push_back("Content-Type: application/json");
+    return h;
+  }
+
+  static std::string subDomain(const std::string &zone, const std::string &name) {
+    if (name == zone) return "@";
+    if (name.size() > zone.size() && name.compare(name.size() - zone.size() - 1, zone.size() + 1, "." + zone) == 0)
+      return name.substr(0, name.size() - zone.size() - 1);
+    return name;
+  }
+
+  static void parseRecordId(const std::string &id, std::string &typeOut, std::string &subOut) {
+    auto pos = id.find(':');
+    if (pos == std::string::npos) {
+      typeOut.clear();
+      subOut.clear();
+      return;
+    }
+    typeOut = id.substr(0, pos);
+    subOut = id.substr(pos + 1);
+  }
+
+  static Json toGoDaddyItem(const Record &rec, const std::string &subName, const std::string &val) {
+    Json item = Json::object();
+    item["type"] = rec.type;
+    item["name"] = subName;
+    item["data"] = val;
+    item["ttl"] = rec.ttl > 0 ? rec.ttl : 600;
+    if (rec.type == "MX") {
+      item["priority"] = rec.priority;
+    } else if (rec.type == "SRV") {
+      auto parts = util::split(util::trim(val), ' ');
+      if (parts.size() == 3) {
+        item["priority"] = rec.priority;
+        item["weight"] = safeStoll(parts[0]);
+        item["port"] = safeStoll(parts[1]);
+        item["data"] = parts[2];
+      }
+      auto nameParts = util::split(subName, '.');
+      if (nameParts.size() >= 2 && !nameParts[0].empty() && nameParts[0][0] == '_' && !nameParts[1].empty() &&
+          nameParts[1][0] == '_') {
+        item["service"] = nameParts[0];
+        item["protocol"] = nameParts[1];
+        if (nameParts.size() > 2) {
+          std::string rest;
+          for (size_t i = 2; i < nameParts.size(); ++i) {
+            if (!rest.empty()) rest += ".";
+            rest += nameParts[i];
+          }
+          item["name"] = rest;
+        } else {
+          item["name"] = "@";
+        }
+      }
+    }
+    return item;
+  }
+
   Result list(std::vector<Zone> &out, int limit) {
     std::string key = cred(cred_, "api_key"), secret = cred(cred_, "api_secret");
     if (key.empty() || secret.empty()) {
@@ -1010,7 +1454,7 @@ private:
       auto r = call("GET",
                     "https://api.godaddy.com/v1/domains?limit=" + std::to_string(limit) + "&offset=" +
                         std::to_string(offset) + "&statuses=ACTIVE",
-                    {"Authorization: sso-key " + key + ":" + secret, "Accept: application/json"});
+                    authHeaders(false));
       if (!r.error.empty()) return transportError(r);
       if (r.code >= 400) return httpError(r, "GoDaddy");
       Json j = Json::parseOr(r.body, Json());

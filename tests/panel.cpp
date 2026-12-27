@@ -628,6 +628,140 @@ TEST(PanelDns, HuaweiCloudSignsAndPaginates) {
   EXPECT_EQ(zones[0].domain, "hw0.com");
 }
 
+TEST(PanelDns, DnsPodLegacyRecordCrud) {
+  std::string lastUrl, lastBody;
+  bool emptyList = true;
+  StubHttp stub;
+  stub.handler = [&](const std::string &, const std::string &url, const std::vector<std::string> &,
+                     const std::string &body) {
+    lastUrl = url;
+    lastBody = body;
+    Json j = Json::object();
+    Json st = Json::object();
+    st["code"] = "1";
+    st["message"] = "ok";
+    if (url.find("/Record.List") != std::string::npos) {
+      if (emptyList) {
+        st["code"] = "10";
+        st["message"] = "记录列表为空";
+      } else {
+        Json arr = Json::array();
+        Json r = Json::object();
+        r["id"] = "101";
+        r["type"] = "A";
+        r["name"] = "www";
+        r["value"] = "1.2.3.4";
+        r["ttl"] = 600;
+        r["mx"] = 0;
+        r["line"] = "默认";
+        r["weight"] = 0;
+        arr.push(r);
+        j["records"] = arr;
+      }
+    } else if (url.find("/Domain.List") != std::string::npos) {
+      Json arr = Json::array();
+      Json d = Json::object();
+      d["name"] = "example.com";
+      d["status"] = "enable";
+      arr.push(d);
+      j["domains"] = arr;
+    }
+    j["status"] = st;
+    return jsonResponse(j);
+  };
+  stub.install();
+
+  Json cred = Json::object();
+  cred["login_token_id"] = "123";
+  cred["login_token"] = "secret";
+  auto provider = dns::makeProvider("dnspod", cred);
+  ASSERT_TRUE(provider != nullptr);
+  EXPECT_TRUE(provider->supportsRecords());
+
+  dns::Zone z;
+  z.domain = "example.com";
+  z.zoneId = "example.com";
+  std::vector<dns::Record> recs;
+  EXPECT_TRUE(provider->listRecords(z, recs).ok);
+  EXPECT_TRUE(recs.empty());
+
+  emptyList = false;
+  EXPECT_TRUE(provider->listRecords(z, recs).ok);
+  ASSERT_EQ(recs.size(), 1u);
+  EXPECT_EQ(recs[0].name, "www.example.com");
+
+  dns::Record rec = recs[0];
+  rec.zoneId = "example.com";
+  rec.value = "5.6.7.8";
+  EXPECT_TRUE(provider->createRecord(rec).ok);
+  EXPECT_NE(lastUrl.find("/Record.Create"), std::string::npos);
+  EXPECT_TRUE(provider->updateRecord(rec).ok);
+  EXPECT_NE(lastUrl.find("/Record.Modify"), std::string::npos);
+  EXPECT_TRUE(provider->deleteRecord(z, "101").ok);
+  EXPECT_NE(lastUrl.find("/Record.Remove"), std::string::npos);
+}
+
+TEST(PanelDns, GoDaddyRecordCrudAndMultiValue) {
+  std::vector<std::pair<std::string, std::string>> calls;
+  StubHttp stub;
+  stub.handler = [&](const std::string &method, const std::string &url, const std::vector<std::string> &,
+                     const std::string &) {
+    calls.emplace_back(method, url);
+    if (method == "GET" && url.find("/records") != std::string::npos) {
+      Json arr = Json::array();
+      for (const char *ip : {"1.1.1.1", "2.2.2.2"}) {
+        Json r = Json::object();
+        r["type"] = "A";
+        r["name"] = "www";
+        r["data"] = ip;
+        r["ttl"] = 600;
+        arr.push(r);
+      }
+      return jsonResponse(arr);
+    }
+    dns::HttpResponse resp;
+    resp.code = 200;
+    resp.body = "{}";
+    return resp;
+  };
+  stub.install();
+
+  Json cred = Json::object();
+  cred["api_key"] = "gdkey";
+  cred["api_secret"] = "gdsec";
+  auto provider = dns::makeProvider("godaddy", cred);
+  ASSERT_TRUE(provider != nullptr);
+  EXPECT_TRUE(provider->supportsRecords());
+
+  dns::Zone z;
+  z.domain = "example.com";
+  z.zoneId = "example.com";
+  std::vector<dns::Record> recs;
+  ASSERT_TRUE(provider->listRecords(z, recs).ok);
+  ASSERT_EQ(recs.size(), 1u);
+  EXPECT_EQ(recs[0].id, "A:www");
+  ASSERT_EQ(recs[0].values.size(), 2u);
+
+  dns::Record rec = recs[0];
+  rec.zoneId = "example.com";
+  ASSERT_TRUE(provider->createRecord(rec).ok);
+  EXPECT_EQ(calls.back().first, "PATCH");
+  ASSERT_TRUE(provider->updateRecord(rec).ok);
+  EXPECT_EQ(calls.back().first, "PUT");
+
+  // Renaming triggers PATCH new + DELETE old.
+  dns::Record renamed = rec;
+  renamed.name = "api.example.com";
+  ASSERT_TRUE(provider->updateRecord(renamed).ok);
+  ASSERT_GE(calls.size(), 2u);
+  EXPECT_EQ(calls[calls.size() - 2].first, "PATCH");
+  EXPECT_EQ(calls.back().first, "DELETE");
+  EXPECT_NE(calls.back().second.find("/records/A/www"), std::string::npos);
+
+  ASSERT_TRUE(provider->deleteRecord(z, "A:api").ok);
+  EXPECT_EQ(calls.back().first, "DELETE");
+}
+
 TEST(PanelDns, ChallengeTxtOnlyTouchesItsOwnValue) {
   StubHttp stub;
   stub.handler = [](const std::string &method, const std::string &url, const std::vector<std::string> &,
@@ -1109,6 +1243,12 @@ TEST(PanelDnsRecords, NamesValidationAndConflicts) {
   EXPECT_FALSE(dns::validateRecord(zone, txt, err));
   txt.ttl = 300;
   EXPECT_TRUE(dns::validateRecord(zone, txt, err)) << err;
+  // Cloudflare allows Auto TTL (1), rejects other values below 60.
+  txt.ttl = 1;
+  EXPECT_TRUE(dns::validateRecord(zone, txt, err)) << err;
+  dns::ZoneRef aliZone = zone;
+  aliZone.provider = "aliyun";
+  EXPECT_FALSE(dns::validateRecord(aliZone, txt, err));
 
   std::vector<dns::Record> existing;
   dns::Record cname;
@@ -1234,6 +1374,9 @@ TEST(PanelDnsRecords, CrudReplaceAndHistory) {
   ASSERT_EQ(live.size(), 1u);
   EXPECT_EQ(live[0].name, "www.example.com");
   EXPECT_EQ(dns::cachedRecords(zone).size(), 1u);
+  EXPECT_GT(db().query("SELECT records_synced_at FROM dns_zones WHERE id=?", {std::to_string(zoneRow)})[0]
+                .getInt("records_synced_at"),
+            0);
 
   dns::Record upd = live[0];
   upd.value = "1.2.3.5";

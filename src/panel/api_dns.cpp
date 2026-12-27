@@ -344,7 +344,10 @@ Response dnsZones(Request &req) {
     o["auto_issue"] = r.getInt("auto_issue") == 1;
     o["lost"] = r.getInt("lost") == 1;
     o["synced_at"] = r.getInt("synced_at");
+    o["records_synced_at"] = r.getInt("records_synced_at");
     o["record_count"] = r.getInt("record_count");
+    std::string ptype = r.get("provider");
+    o["supports_records"] = ptype != "generic" && dns::findProvider(ptype) != nullptr;
     Json ns = Json::array();
     for (auto &n : util::split(r.get("name_servers"), ','))
       if (!n.empty()) ns.push(n);
@@ -428,6 +431,8 @@ Json zoneJson(const dns::ZoneRef &zone) {
   o["provider"] = zone.provider;
   o["authoritative"] = zone.authoritative;
   o["lost"] = zone.lost;
+  o["supports_records"] = dns::supportsRecords(zone);
+  o["records_synced_at"] = zone.recordsSyncedAt;
   Json unsupported = Json::array();
   for (auto &f : dns::unsupportedFields(zone)) unsupported.push(f);
   o["unsupported_fields"] = unsupported;
@@ -458,9 +463,19 @@ Json conflictsJson(const std::vector<dns::Conflict> &conflicts) {
 bool matchesFilter(const dns::Record &r, const std::string &type, const std::string &line, const std::string &q) {
   if (!type.empty() && util::upper(r.type) != type) return false;
   if (!line.empty() && r.line != line) return false;
-  if (!q.empty() && util::lower(r.name).find(q) == std::string::npos &&
-      util::lower(r.value).find(q) == std::string::npos)
-    return false;
+  if (!q.empty()) {
+    bool match = util::lower(r.name).find(q) != std::string::npos ||
+                 util::lower(r.value).find(q) != std::string::npos;
+    if (!match) {
+      for (auto &v : r.values) {
+        if (util::lower(v).find(q) != std::string::npos) {
+          match = true;
+          break;
+        }
+      }
+    }
+    if (!match) return false;
+  }
   return true;
 }
 
@@ -471,8 +486,15 @@ Response dnsRecords(Request &req) {
   if (req.queryParam("refresh") == "1") {
     bool ok = dns::refreshRecords(zone, records, err);
     check(ok, err);
+    zone.recordsSyncedAt = util::nowSec();
   } else {
     records = dns::cachedRecords(zone);
+    if (req.queryParam("cache_only") != "1" && records.empty() && zone.recordsSyncedAt == 0 &&
+        dns::supportsRecords(zone)) {
+      bool ok = dns::refreshRecords(zone, records, err);
+      check(ok, err);
+      zone.recordsSyncedAt = util::nowSec();
+    }
   }
   std::string type = util::upper(util::trim(req.queryParam("type")));
   std::string line = req.queryParam("line");
@@ -731,16 +753,31 @@ Response dnsRecordsExport(Request &req) {
   }
   Json arr = Json::array();
   for (auto &r : records) {
-    Json o = Json::object();
-    o["type"] = r.type;
-    o["name"] = r.name;
-    o["value"] = r.value;
-    o["ttl"] = r.ttl;
-    o["priority"] = r.priority;
-    o["line"] = r.line;
-    o["weight"] = r.weight;
-    if (r.proxied >= 0) o["proxied"] = r.proxied == 1;
-    arr.push(o);
+    if (r.values.size() > 1) {
+      for (auto &v : r.values) {
+        Json o = Json::object();
+        o["type"] = r.type;
+        o["name"] = r.name;
+        o["value"] = v;
+        o["ttl"] = r.ttl;
+        o["priority"] = r.priority;
+        o["line"] = r.line;
+        o["weight"] = r.weight;
+        if (r.proxied >= 0) o["proxied"] = r.proxied == 1;
+        arr.push(o);
+      }
+    } else {
+      Json o = Json::object();
+      o["type"] = r.type;
+      o["name"] = r.name;
+      o["value"] = r.value;
+      o["ttl"] = r.ttl;
+      o["priority"] = r.priority;
+      o["line"] = r.line;
+      o["weight"] = r.weight;
+      if (r.proxied >= 0) o["proxied"] = r.proxied == 1;
+      arr.push(o);
+    }
   }
   Json data = Json::object();
   data["domain"] = zone.domain;

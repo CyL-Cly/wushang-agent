@@ -49,7 +49,9 @@ export interface DnsZone extends Row {
   auto_issue: boolean
   lost: boolean
   synced_at: number
+  records_synced_at?: number
   record_count: number
+  supports_records?: boolean
   name_servers: string[]
   cert_status: string
   cert_expires: number

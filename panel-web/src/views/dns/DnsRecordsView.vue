@@ -5,7 +5,6 @@ import {
   NAlert,
   NButton,
   NCard,
-  NCheckbox,
   NDataTable,
   NDrawer,
   NDrawerContent,
@@ -39,6 +38,7 @@ const filterType = ref<string | null>(null)
 const keyword = ref('')
 const checkedKeys = ref<string[]>([])
 const zoneInfo = ref<Record<string, any> | null>(null)
+const syncing = ref(false)
 
 const records = useAsync(async () => {
   if (!zoneId.value) return { zone: {}, records: [] as DnsRecord[] }
@@ -58,10 +58,39 @@ const zoneOptions = computed(() =>
 
 const unsupported = computed<string[]>(() => (zoneInfo.value?.unsupported_fields as string[]) || [])
 const isCloudflare = computed(() => String(zoneInfo.value?.provider || '') === 'cloudflare')
+const supportsRecords = computed(() => zoneInfo.value?.supports_records !== false)
+
+const UNSUPPORTED_LABELS: Record<string, string> = {
+  line: '线路 (line)',
+  weight: '权重 (weight)',
+  priority: '优先级 (priority)',
+  proxied: '代理 (proxied)',
+}
+const unsupportedLabels = computed(() => unsupported.value.map((f) => UNSUPPORTED_LABELS[f] || f))
+const isFieldUnsupported = (f: string) => unsupported.value.includes(f)
+const isProxiableType = (t: string) => ['A', 'AAAA', 'CNAME'].includes(t)
+const isEditableType = (t: string) => RECORD_TYPES.includes(t)
 
 const rowKey = (r: DnsRecord) => `${r.record_id}|${r.value}`
 
-const data = computed(() => records.data.value?.records || [])
+// Expand multi-value record sets (e.g. HuaweiCloud, GoDaddy) so each value
+// can be edited or deleted individually using its own old_value / value.
+const data = computed<DnsRecord[]>(() => {
+  const rows = records.data.value?.records || []
+  const out: DnsRecord[] = []
+  for (const r of rows) {
+    if (Array.isArray(r.values) && r.values.length > 1) {
+      for (const v of r.values) {
+        out.push({ ...r, value: v })
+      }
+    } else {
+      out.push(r)
+    }
+  }
+  return out
+})
+
+const isMultiValueEditing = computed(() => Boolean(editor.editing && (editor.editing.values?.length || 0) > 1))
 
 // ------------------------- 新增 / 编辑 -------------------------
 
@@ -86,7 +115,16 @@ const editor = reactive({
 function openAdd() {
   editor.editing = null
   editor.conflicts = []
-  editor.form = { type: 'A', name: '', value: '', ttl: 600, priority: 0, line: '', weight: 0, proxied: false }
+  editor.form = {
+    type: 'A',
+    name: '',
+    value: '',
+    ttl: isCloudflare.value ? 1 : 600,
+    priority: 0,
+    line: '',
+    weight: 0,
+    proxied: false,
+  }
   editor.show = true
 }
 
@@ -97,7 +135,7 @@ function openEdit(row: DnsRecord) {
     type: row.type,
     name: row.name,
     value: row.value,
-    ttl: row.ttl || 600,
+    ttl: row.ttl ?? (isCloudflare.value ? 1 : 600),
     priority: row.priority || 0,
     line: row.line || '',
     weight: row.weight || 0,
@@ -113,7 +151,7 @@ function duplicate(row: DnsRecord) {
     type: row.type,
     name: row.name,
     value: row.value,
-    ttl: row.ttl || 600,
+    ttl: row.ttl ?? (isCloudflare.value ? 1 : 600),
     priority: row.priority || 0,
     line: row.line || '',
     weight: row.weight || 0,
@@ -122,6 +160,20 @@ function duplicate(row: DnsRecord) {
   editor.show = true
 }
 
+watch(
+  () => editor.form.proxied,
+  (on) => {
+    if (on && isCloudflare.value) editor.form.ttl = 1
+  },
+)
+
+watch(
+  () => editor.form.type,
+  (t) => {
+    if (!isProxiableType(t)) editor.form.proxied = false
+  },
+)
+
 function buildPayload(dryRun: boolean) {
   const f = editor.form
   const body: Record<string, any> = {
@@ -129,13 +181,21 @@ function buildPayload(dryRun: boolean) {
     type: f.type,
     name: f.name,
     value: f.value,
-    ttl: f.ttl,
-    priority: f.priority,
-    line: f.line,
-    weight: f.weight,
+    ttl: f.ttl ?? 0,
     dry_run: dryRun,
   }
-  if (isCloudflare.value) body.proxied = f.proxied
+  if (!isFieldUnsupported('priority') && ['MX', 'SRV'].includes(f.type)) {
+    body.priority = f.priority ?? 0
+  }
+  if (!isFieldUnsupported('line')) {
+    body.line = f.line
+  }
+  if (!isFieldUnsupported('weight')) {
+    body.weight = f.weight ?? 0
+  }
+  if (isCloudflare.value && isProxiableType(f.type)) {
+    body.proxied = f.proxied
+  }
   if (editor.editing) {
     body.record_id = editor.editing.record_id
     body.old_value = editor.editing.value
@@ -201,13 +261,16 @@ async function batchDelete() {
 }
 
 async function syncRecords() {
-  if (!zoneId.value) return
+  if (!zoneId.value || !supportsRecords.value) return
+  syncing.value = true
   try {
     const r = await dnsApi.syncRecords(zoneId.value)
     message.success(`已从服务商同步 ${r.count} 条记录`)
     await records.run()
   } catch (e) {
     message.error('同步失败：' + errorMessage(e))
+  } finally {
+    syncing.value = false
   }
 }
 
@@ -326,7 +389,16 @@ const columns = computed<DataTableColumns<DnsRecord>>(() => [
     minWidth: 220,
     render: (r) => h('span', { class: 'ws-mono' }, r.value),
   },
-  { title: 'TTL', key: 'ttl', width: 80, render: (r) => String(r.ttl || '-') },
+  {
+    title: 'TTL',
+    key: 'ttl',
+    width: 80,
+    render: (r) => {
+      if (isCloudflare.value && r.ttl === 1) return '自动'
+      if (!r.ttl) return '默认'
+      return String(r.ttl)
+    },
+  },
   {
     title: '附加',
     key: 'extra',
@@ -344,21 +416,23 @@ const columns = computed<DataTableColumns<DnsRecord>>(() => [
     title: '操作',
     key: 'actions',
     width: 190,
-    render: (row) =>
-      h(NSpace, { size: 4, wrap: false }, {
+    render: (row) => {
+      const canEdit = supportsRecords.value && isEditableType(row.type)
+      return h(NSpace, { size: 4, wrap: false }, {
         default: () => [
-          h(NButton, { size: 'tiny', quaternary: true, onClick: () => openEdit(row) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' }),
-          h(NButton, { size: 'tiny', quaternary: true, onClick: () => duplicate(row) }, { icon: () => h(Copy, { size: 13 }), default: () => '复制' }),
+          h(NButton, { size: 'tiny', quaternary: true, disabled: !canEdit, onClick: () => openEdit(row) }, { icon: () => h(Pencil, { size: 13 }), default: () => '编辑' }),
+          h(NButton, { size: 'tiny', quaternary: true, disabled: !canEdit, onClick: () => duplicate(row) }, { icon: () => h(Copy, { size: 13 }), default: () => '复制' }),
           h(
             NPopconfirm,
-            { onPositiveClick: () => remove(row) },
+            { disabled: !canEdit, onPositiveClick: () => remove(row) },
             {
-              trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error' }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
+              trigger: () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', disabled: !canEdit }, { icon: () => h(Trash2, { size: 13 }), default: () => '删除' }),
               default: () => `确认删除 ${row.type} ${row.name} → ${row.value}？`,
             },
           ),
         ],
-      }),
+      })
+    },
   },
 ])
 
@@ -375,6 +449,7 @@ async function loadZones() {
 
 watch(zoneId, () => {
   checkedKeys.value = []
+  zoneInfo.value = null
   if (zoneId.value) void records.run()
 })
 
@@ -390,7 +465,7 @@ onMounted(loadZones)
       </div>
       <n-space>
         <n-select v-model:value="zoneId" :options="zoneOptions" placeholder="选择域名" style="width: 260px" />
-        <n-button secondary :disabled="!zoneId" @click="syncRecords">
+        <n-button secondary :disabled="!zoneId || !supportsRecords" :loading="syncing" @click="syncRecords">
           <template #icon><RefreshCw :size="15" /></template>
           同步
         </n-button>
@@ -400,8 +475,11 @@ onMounted(loadZones)
     <n-alert v-if="!zoneId" type="info" :show-icon="true" style="margin-bottom: 12px">
       请选择域名。如果列表为空，请先<router-link class="ws-link" to="/domains/accounts">添加 DNS 账号</router-link>并等待同步。
     </n-alert>
-    <n-alert v-if="unsupported.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
-      当前服务商不支持以下字段，已禁用：{{ unsupported.join('、') }}
+    <n-alert v-if="zoneInfo && !supportsRecords" type="error" :show-icon="true" style="margin-bottom: 12px">
+      当前 DNS 服务商仅用于证书签发，不支持在此管理解析记录。
+    </n-alert>
+    <n-alert v-if="unsupportedLabels.length" type="warning" :show-icon="true" style="margin-bottom: 12px">
+      当前服务商不支持以下字段，已禁用：{{ unsupportedLabels.join('、') }}
     </n-alert>
     <n-alert v-if="records.error.value" type="error" :show-icon="true" style="margin-bottom: 12px">
       {{ records.error.value }}
@@ -410,13 +488,13 @@ onMounted(loadZones)
     <n-card :bordered="true" content-style="padding: 12px">
       <div class="toolbar">
         <n-space>
-          <n-button type="primary" :disabled="!zoneId" @click="openAdd">
+          <n-button type="primary" :disabled="!zoneId || !supportsRecords" @click="openAdd">
             <template #icon><Plus :size="15" /></template>
             添加记录
           </n-button>
-          <n-popconfirm :disabled="!checkedKeys.length" @positive-click="batchDelete">
+          <n-popconfirm :disabled="!checkedKeys.length || !supportsRecords" @positive-click="batchDelete">
             <template #trigger>
-              <n-button secondary :disabled="!checkedKeys.length">批量删除（{{ checkedKeys.length }}）</n-button>
+              <n-button secondary :disabled="!checkedKeys.length || !supportsRecords">批量删除（{{ checkedKeys.length }}）</n-button>
             </template>
             确认删除选中的 {{ checkedKeys.length }} 条记录？
           </n-popconfirm>
@@ -428,15 +506,15 @@ onMounted(loadZones)
             <template #icon><Search :size="15" /></template>
             查询
           </n-button>
-          <n-button quaternary :disabled="!zoneId" @click="importer.show = true">
+          <n-button quaternary :disabled="!zoneId || !supportsRecords" @click="importer.show = true">
             <template #icon><Upload :size="15" /></template>
             导入
           </n-button>
-          <n-button quaternary :disabled="!zoneId" :loading="exporter.busy" @click="exportRecords">
+          <n-button quaternary :disabled="!zoneId || !supportsRecords" :loading="exporter.busy" @click="exportRecords">
             <template #icon><Download :size="15" /></template>
             导出
           </n-button>
-          <n-button quaternary :disabled="!zoneId" @click="replace.show = true">
+          <n-button quaternary :disabled="!zoneId || !supportsRecords" @click="replace.show = true">
             <template #icon><Replace :size="15" /></template>
             替换 IP
           </n-button>
@@ -466,24 +544,57 @@ onMounted(loadZones)
     <n-modal v-model:show="editor.show" preset="card" :title="editor.editing ? '修改解析记录' : '添加解析记录'" style="width: min(520px, 94vw)">
       <n-form label-placement="top">
         <n-form-item label="类型">
-          <n-select v-model:value="editor.form.type" :options="typeOptions" />
+          <n-select v-model:value="editor.form.type" :options="typeOptions" :disabled="isMultiValueEditing" />
+          <template v-if="isMultiValueEditing" #feedback>多值记录集仅支持修改当前值或 TTL</template>
         </n-form-item>
         <n-form-item label="名称">
-          <n-input v-model:value="editor.form.name" placeholder="例如 www 或 @（主域名）" />
+          <n-input v-model:value="editor.form.name" :disabled="isMultiValueEditing" placeholder="例如 www 或 @（主域名）" />
+          <template v-if="isMultiValueEditing" #feedback>多值记录集仅支持修改当前值或 TTL</template>
         </n-form-item>
         <n-form-item label="值">
           <n-input v-model:value="editor.form.value" placeholder="A/AAAA 填 IP，CNAME 填目标域名，TXT 填文本" />
         </n-form-item>
         <n-form-item label="TTL（秒）">
-          <n-input-number v-model:value="editor.form.ttl" :min="1" :max="86400" style="width: 100%" />
+          <n-input-number
+            v-model:value="editor.form.ttl"
+            :min="0"
+            :max="86400"
+            :disabled="isCloudflare && isProxiableType(editor.form.type) && editor.form.proxied"
+            style="width: 100%"
+          />
+          <template #feedback>
+            {{ isCloudflare ? '1 为自动（代理开启时强制自动），自定义 60–86400 秒' : '0 为服务商默认，自定义 60–86400 秒' }}
+          </template>
         </n-form-item>
         <n-form-item v-if="['MX', 'SRV'].includes(editor.form.type)" label="优先级">
-          <n-input-number v-model:value="editor.form.priority" :min="0" :max="65535" style="width: 100%" />
+          <n-input-number
+            v-model:value="editor.form.priority"
+            :min="0"
+            :max="65535"
+            :disabled="isFieldUnsupported('priority')"
+            style="width: 100%"
+          />
+          <template v-if="isFieldUnsupported('priority')" #feedback>当前服务商需在记录值开头填写优先级，例如 10 mail.example.com</template>
         </n-form-item>
-        <n-form-item label="线路（服务商支持时生效）">
-          <n-input v-model:value="editor.form.line" placeholder="留空使用默认线路" />
+        <n-form-item label="线路">
+          <n-input
+            v-model:value="editor.form.line"
+            :disabled="isFieldUnsupported('line')"
+            :placeholder="isFieldUnsupported('line') ? '当前服务商不支持线路设置' : '留空使用默认线路'"
+          />
+          <template v-if="isFieldUnsupported('line')" #feedback>当前服务商不支持线路字段</template>
         </n-form-item>
-        <n-form-item v-if="isCloudflare" label="Cloudflare 代理">
+        <n-form-item label="权重">
+          <n-input-number
+            v-model:value="editor.form.weight"
+            :min="0"
+            :max="65535"
+            :disabled="isFieldUnsupported('weight')"
+            style="width: 100%"
+          />
+          <template v-if="isFieldUnsupported('weight')" #feedback>当前服务商不支持权重字段</template>
+        </n-form-item>
+        <n-form-item v-if="isCloudflare && isProxiableType(editor.form.type)" label="Cloudflare 代理">
           <n-switch v-model:value="editor.form.proxied" />
         </n-form-item>
       </n-form>

@@ -22,6 +22,7 @@ struct ZoneRef {
   std::string provider;  // provider type of the owning account
   bool authoritative = true;
   bool lost = false;
+  int64_t recordsSyncedAt = 0;
 };
 
 // Loads a zone row; returns false and fills `err` when it does not exist.
@@ -43,6 +44,9 @@ bool validateRecord(const ZoneRef &zone, const Record &rec, std::string &err);
 
 // Fields the provider ignores, so the interface can disable them and say why.
 std::vector<std::string> unsupportedFields(const ZoneRef &zone);
+
+// True when the zone's owning provider supports record management.
+bool supportsRecords(const ZoneRef &zone);
 
 // Reads the live records from the provider and refreshes the local cache.
 bool refreshRecords(const ZoneRef &zone, std::vector<Record> &out, std::string &err);
