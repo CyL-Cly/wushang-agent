@@ -11,15 +11,35 @@
 #include "ssh.hpp"
 #include "openwrt.hpp"
 #include "wol.hpp"
+#include "netlink_watch.hpp"
 #include <libwebsockets.h>
+#include <condition_variable>
+#include <cstring>
 #include <iostream>
-#include <random>
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <net/if.h>
+#include <ifaddrs.h>
+#endif
 namespace agent {
 #ifdef OPENWRT
 // A paired dashboard's cursor survives WebSocket reconnects. Its worker owns
 // this reference, so removing the pairing releases it automatically.
 static thread_local std::shared_ptr<openwrt::Channel> pairedLan;
 #endif
+namespace {
+struct SessionSignals {
+  std::atomic_bool probeNow{false};
+};
+struct ConnectionLogState {
+  ThrottleGate nullConnectLog{3, 10, std::chrono::minutes(10)};
+  ThrottleGate connErrorLog{3, 10, std::chrono::minutes(10)};
+  ThrottleGate serviceErrorLog{3, 10, std::chrono::minutes(10)};
+  unsigned attempts = 0;
+  unsigned failedAttempts = 0;
+};
+} // namespace
 struct Connection {
   explicit Connection(std::shared_ptr<ProbeBudget> budget) : probeBudget(std::move(budget)) {}
   Collector collector;
@@ -47,6 +67,9 @@ struct Connection {
   bool compress = false, idleHeartbeat = false;
   std::chrono::seconds heartbeatInterval{8s}, readTimeout{25s};
   lws *active = nullptr;
+  int ifindex = 0;
+  SessionSignals *signals = nullptr;
+  ConnectionLogState *logs = nullptr;
   Clock::time_point ping{}, received = Clock::now();
   void enqueue(const Frame &f) {
     auto size = f.ByteSizeLong();
@@ -310,10 +333,26 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       break;
     }
     case LWS_CALLBACK_TIMER:
+      if (s->signals && s->signals->probeNow.exchange(false, std::memory_order_relaxed) &&
+          !s->session.empty())
+        s->ping = Clock::now();
       s->tick(w);
       if (s->closed)
         return -1;
       s->schedule(w);
+      break;
+    case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
+      // Serialized inside lws_service on the socket thread; only our own active
+      // wsi carries session timers, never vhost or stale wsi pointers.
+      if (s->active == w && s->signals &&
+          s->signals->probeNow.exchange(false, std::memory_order_relaxed) && !s->session.empty()) {
+        s->ping = Clock::now();
+        s->sleeping = false;
+        s->tick(w);
+        if (s->closed)
+          return -1;
+        s->schedule(w);
+      }
       break;
     case LWS_CALLBACK_CLIENT_RECEIVE: {
       if (!lws_frame_is_binary(w) || s->buffer.size() + len > 65536)
@@ -361,6 +400,12 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
         // or command. The updater verifies the pinned release key and refuses
         // rollback; its device-wide cooldown also covers this path.
         (void)update::request("security-update-required");
+      } else if (s->logs && s->logs->connErrorLog.allow(Clock::now())) {
+        auto status = lws_http_client_http_response(w);
+        std::cerr << config.host << ":" << config.port << " WebSocket connection error";
+        if (status)
+          std::cerr << " (HTTP " << status << ")";
+        std::cerr << " [failures=" << s->logs->connErrorLog.total() << "]\n";
       }
       [[fallthrough]];
     case LWS_CALLBACK_CLIENT_CLOSED:
@@ -382,31 +427,154 @@ void closeContext(lws_context *ctx) {
   std::lock_guard lock(contexts);
   lws_context_destroy(ctx);
 }
-void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget) {
+
+// Coordinates wakeups for all lws_service loops owned by serve() threads without
+// touching Connection state from foreign threads. ctx entries are removed under
+// the same mutex before lws_context_destroy so lws_cancel_service never races a
+// context teardown.
+class NetWakeHub {
+public:
+  void addContext(lws_context *ctx) {
+    if (!ctx)
+      return;
+    std::lock_guard lock(mu_);
+    ctxs_.insert(ctx);
+  }
+  void removeContext(lws_context *ctx) {
+    std::lock_guard lock(mu_);
+    ctxs_.erase(ctx);
+  }
+  void wakeAll() {
+    std::lock_guard lock(mu_);
+    cv_.notify_all();
+    for (auto *ctx : ctxs_)
+      lws_cancel_service(ctx);
+  }
+  template <class Rep, class Period, class Pred>
+  bool waitFor(std::chrono::duration<Rep, Period> duration, Pred pred) {
+    std::unique_lock lock(mu_);
+    return cv_.wait_for(lock, duration, std::move(pred));
+  }
+
+private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::set<lws_context *> ctxs_;
+};
+
+#if defined(__linux__)
+int socketIfindex(lws *w) {
+  if (!w)
+    return 0;
+  const int fd = static_cast<int>(lws_get_socket_fd(w));
+  if (fd < 0)
+    return 0;
+  sockaddr_storage ss{};
+  socklen_t sl = sizeof(ss);
+  if (getsockname(fd, reinterpret_cast<sockaddr *>(&ss), &sl) != 0)
+    return 0;
+  ifaddrs *list = nullptr;
+  if (getifaddrs(&list) != 0 || !list)
+    return 0;
+  int found = 0;
+  for (const ifaddrs *it = list; it && !found; it = it->ifa_next) {
+    if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != ss.ss_family)
+      continue;
+    if (ss.ss_family == AF_INET) {
+      const auto *a = reinterpret_cast<const sockaddr_in *>(&ss);
+      const auto *b = reinterpret_cast<const sockaddr_in *>(it->ifa_addr);
+      if (a->sin_addr.s_addr == b->sin_addr.s_addr)
+        found = static_cast<int>(if_nametoindex(it->ifa_name));
+    } else if (ss.ss_family == AF_INET6) {
+      const auto *a = reinterpret_cast<const sockaddr_in6 *>(&ss);
+      const auto *b = reinterpret_cast<const sockaddr_in6 *>(it->ifa_addr);
+      if (memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(in6_addr)) == 0)
+        found = static_cast<int>(if_nametoindex(it->ifa_name));
+    }
+  }
+  freeifaddrs(list);
+  return found;
+}
+#else
+int socketIfindex(lws *) { return 0; }
+#endif
+
+void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget, NetWakeHub &hub,
+           NetworkEventWatcher &watcher) {
   auto done = [&] { return stopping || stop.stop_requested(); };
   unsigned delay = 1;
-  std::mt19937 gen(std::random_device{}());
   // Destroying the last libwebsockets context may call OPENSSL_cleanup().
   // Keep TLS alive across reconnects, but never carry a session or its queued results over.
   Connection s{probeBudget};
+  ConnectionLogState logs;
+  SessionSignals sessionSignals;
+  s.logs = &logs;
+  s.signals = &sessionSignals;
+  uint64_t lastEpoch = watcher.epoch();
+  std::stop_callback wakeOnStop(stop, [&hub] { hub.wakeAll(); });
   lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
-  lws_context_creation_info info{};
-  info.port = CONTEXT_PORT_NO_LISTEN;
-  info.protocols = protocols;
-  info.user = &s;
-  info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-  info.fd_limit_per_thread = 8;
-  info.connect_timeout_secs = 10;
-  if (!config.ca.empty())
-    info.client_ssl_ca_filepath = config.ca.c_str();
-  std::unique_lock lock(contexts);
-  std::unique_ptr<lws_context, decltype(&closeContext)> context(lws_create_context(&info), closeContext);
-  lock.unlock();
-  auto *ctx = context.get();
-  if (!ctx)
-    throw std::runtime_error("TLS initialization failed");
-  std::stop_callback wakeOnStop(stop, [ctx] { lws_cancel_service(ctx); });
+  ThrottleGate contextCreateLog(3, 10, std::chrono::minutes(10));
+  std::unique_ptr<lws_context, decltype(&closeContext)> context(nullptr, closeContext);
+  auto destroyContext = [&] {
+    if (context) {
+      hub.removeContext(context.get());
+      context.reset();
+    }
+  };
+  struct ContextCleanup {
+    decltype(context) &ctx;
+    NetWakeHub &hub;
+    ~ContextCleanup() {
+      if (ctx) {
+        hub.removeContext(ctx.get());
+        ctx.reset();
+      }
+    }
+  } cleanup{context, hub};
+
+  auto resetSession = [&] {
+    s = Connection{probeBudget};
+    s.logs = &logs;
+    s.signals = &sessionSignals;
+    sessionSignals.probeNow.store(false, std::memory_order_relaxed);
+  };
+
+  bool wantFreshContext = true;
   while (!done()) {
+    if (!context || wantFreshContext) {
+      destroyContext();
+      wantFreshContext = false;
+      resetSession();
+      lws_context_creation_info info{};
+      info.port = CONTEXT_PORT_NO_LISTEN;
+      info.protocols = protocols;
+      info.user = &s;
+      info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+      // 8 fd slots leaves too little headroom once internal cancel/DNS fds share the
+      // pool on OpenWrt musl; 32 keeps slot exhaustion from starving new connects.
+      info.fd_limit_per_thread = 32;
+      info.connect_timeout_secs = 10;
+      if (!config.ca.empty())
+        info.client_ssl_ca_filepath = config.ca.c_str();
+      {
+        std::lock_guard guard(contexts);
+        context.reset(lws_create_context(&info));
+      }
+      if (!context) {
+        if (contextCreateLog.allow(Clock::now()))
+          std::cerr << config.host << ": failed to create lws_context (retrying with backoff)\n";
+        const unsigned waitSec = delay;
+        hub.waitFor(std::chrono::seconds(waitSec), [&] { return done(); });
+        delay = std::min(60u, delay * 2);
+        wantFreshContext = true;
+        continue;
+      }
+      hub.addContext(context.get());
+      logs.failedAttempts = 0; // fresh context gets a fresh failure budget
+      watcher.changesSince(lastEpoch); // already fresh; drop backlog from before creation
+    }
+
+    auto *ctx = context.get();
     s.received = Clock::now();
     lws_client_connect_info cc{};
     cc.context = ctx;
@@ -418,7 +586,20 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
     cc.protocol = protocols[0].name;
     cc.alpn = "http/1.1";
     cc.ssl_connection = LCCSCF_USE_SSL | LCCSCF_HTTP_NO_FOLLOW_REDIRECT;
-    if (lws_client_connect_via_info(&cc)) {
+    ++logs.attempts;
+    bool connectReturnedNull = false;
+    bool serviceBroken = false;
+    bool networkRecreate = false;
+
+    if (!lws_client_connect_via_info(&cc)) {
+      connectReturnedNull = true;
+      if (logs.nullConnectLog.allow(Clock::now())) {
+        std::cerr << config.host << ":" << config.port
+                  << " connect failed: lws_client_connect_via_info returned null (attempt "
+                  << logs.attempts << ", null #" << logs.nullConnectLog.total()
+                  << "), recreating lws_context\n";
+      }
+    } else {
       while (!done() && !s.closed) {
         // The timeout argument of lws_service is ignored. Schedule an
         // explicit wake-up while a connection is still being negotiated.
@@ -427,29 +608,100 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
           lws_sul_schedule(ctx, 0, &wake, [](lws_sorted_usec_list_t *) {}, 1000000);
         const auto result = lws_service(ctx, 0);
         lws_sul_cancel(&wake);
-        if (result < 0)
-          throw std::runtime_error("socket service failed");
+        if (done() || s.closed)
+          break;
+        if (result < 0) {
+          if (logs.serviceErrorLog.allow(Clock::now()))
+            std::cerr << config.host << ": socket service failed (" << result
+                      << "), recreating lws_context\n";
+          serviceBroken = true;
+          s.closed = true;
+          break;
+        }
+
+        if (!s.session.empty() && s.ifindex == 0 && s.active)
+          s.ifindex = socketIfindex(s.active);
+        bool probeNow = sessionSignals.probeNow.exchange(false, std::memory_order_relaxed);
+        if (watcher.epoch() != lastEpoch) {
+          const NetChange change = watcher.changesSince(lastEpoch);
+          const LinkPhase phase = s.session.empty() ? LinkPhase::Negotiating : LinkPhase::Connected;
+          const NetReaction reaction = decideNetworkReaction(phase, change, s.ifindex);
+          if (reaction.closeSession || reaction.recreateContext) {
+            networkRecreate = true;
+            s.closed = true; // close or abandon session on serve thread; fresh ctx next
+            break;
+          }
+          probeNow = probeNow || reaction.probeNow;
+        }
+        if (probeNow && !s.session.empty() && s.active) {
+          s.ping = Clock::now();
+          s.sleeping = false;
+          lws_set_timer_usecs(s.active, 1);
+        }
       }
     }
     if (done())
       break;
-    if (!s.session.empty())
+
+    if (!s.session.empty()) {
       delay = 1;
-    s = Connection{probeBudget};
-    for (unsigned i = delay * 10 + gen() % 10; i && !done(); --i)
-      std::this_thread::sleep_for(100ms);
-    delay = std::min(60u, delay * 2);
+      logs.failedAttempts = 0;
+    } else {
+      ++logs.failedAttempts;
+      if (networkRecreate)
+        delay = 1;
+    }
+    ContextPolicyInput policy;
+    policy.connectReturnedNull = connectReturnedNull;
+    policy.consecutiveFailures = logs.failedAttempts;
+    policy.contextBroken = serviceBroken;
+    policy.networkRecreate = networkRecreate;
+    wantFreshContext = shouldRecreateContext(policy);
+    if (wantFreshContext)
+      destroyContext();
+    resetSession();
+
+    // Interruptible backoff: link-down only refreshes the next context and lets
+    // backoff run quietly; cable plug-in / new IP / default route skips remaining
+    // backoff and reconnects immediately on a brand-new lws_context.
+    bool immediateReconnect = false;
+    const auto deadline = Clock::now() + std::chrono::seconds(delay);
+    while (!done()) {
+      const auto now = Clock::now();
+      if (now >= deadline)
+        break;
+      hub.waitFor(std::chrono::ceil<std::chrono::milliseconds>(deadline - now),
+                  [&] { return done() || watcher.epoch() != lastEpoch; });
+      if (done())
+        break;
+      if (watcher.epoch() == lastEpoch)
+        continue;
+      const NetChange change = watcher.changesSince(lastEpoch);
+      if (!change.any())
+        continue;
+      wantFreshContext = true;
+      if (change.has(kChangeLinkUp | kChangeAddrAdded | kChangeDefaultRouteAdded | kChangeOverflow)) {
+        delay = 1;
+        immediateReconnect = true;
+        break;
+      }
+    }
+    if (done())
+      break;
+    if (!immediateReconnect)
+      delay = std::min(60u, delay * 2);
   }
+  destroyContext();
 }
-void worker(std::stop_token stop, Config server, std::shared_ptr<ProbeBudget> budget) {
+void worker(std::stop_token stop, Config server, std::shared_ptr<ProbeBudget> budget, NetWakeHub &hub,
+            NetworkEventWatcher &watcher) {
   config = std::move(server);
   while (!stop.stop_requested() && !stopping) {
     try {
-      serve(stop, budget);
+      serve(stop, budget, hub, watcher);
     } catch (const std::exception &e) {
       std::cerr << config.host << ": " << e.what() << "\n";
-      for (int i = 0; i < 50 && !stop.stop_requested() && !stopping; ++i)
-        std::this_thread::sleep_for(100ms);
+      hub.waitFor(5s, [&] { return stop.stop_requested() || stopping; });
     }
   }
 }
@@ -463,10 +715,14 @@ void run(const std::vector<Config> &servers) {
   info.port = CONTEXT_PORT_NO_LISTEN;
   info.protocols = protocols;
   info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-  info.fd_limit_per_thread = 8;
+  info.fd_limit_per_thread = 32;
   if (!lws_create_context(&info))
     throw std::runtime_error("TLS initialization failed");
   auto budget = std::make_shared<ProbeBudget>();
+  // Declared before workers so exception unwinding joins workers before destroying hub/watcher.
+  NetWakeHub hub;
+  NetworkEventWatcher watcher([&hub] { hub.wakeAll(); }, 700ms);
+  watcher.start();
 #ifdef WUSHANG_ACCESS_IP
   std::jthread accessWorker(accessip::run);
 #endif
@@ -483,7 +739,11 @@ void run(const std::vector<Config> &servers) {
                   [&](const auto &item) { return std::ranges::find(next, item.second.first) == next.end(); });
     for (const auto &server : next) {
       if (server.credential.size() == 64 && !workers.contains(server.token))
-        workers.try_emplace(server.token, server, std::jthread(worker, server, budget));
+        workers.try_emplace(
+            server.token, server,
+            std::jthread([server, budget, &hub, &watcher](std::stop_token st) {
+              worker(st, server, budget, hub, watcher);
+            }));
     }
   };
   apply(servers);
@@ -507,5 +767,9 @@ void run(const std::vector<Config> &servers) {
       warned = true;
     }
   }
+  // Join every worker before stopping the watcher so worker threads never touch
+  // a destroyed NetworkEventWatcher, and watcher is joined before run() returns.
+  workers.clear();
+  watcher.stop();
 }
 } // namespace agent
