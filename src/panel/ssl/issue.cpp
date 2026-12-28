@@ -184,6 +184,37 @@ std::string buildAcmeBootstrapScript(const std::string &home, const std::string 
   return s;
 }
 
+// acme.sh shares a domain directory across all curves (and another across RSA
+// sizes). Resolve conflicts under the bootstrap lock, before acme.sh writes it.
+std::string prepareDomainKeyScript(const IssueOptions &opt) {
+  bool ecc = isEcKeyType(opt.keyType);
+  // The API calls RSA sizes rsa2048 etc. acme.sh expects a bare bit count.
+  std::string length = util::startsWith(opt.keyType, "rsa") ? opt.keyType.substr(3) : opt.keyType;
+  std::string s = "KEY_LENGTH=" + util::shellEscapeArg(length) + "\n";
+  if (opt.force) return s;
+
+  std::string home = acmeConfigHome(opt.staging, opt.ca);
+  s += "CACHE_DIR=" + util::shellEscapeArg(home + "/" + opt.domain + (ecc ? "_ecc" : "")) + "\n";
+  s += "CACHE_BASE=\"$CACHE_DIR\"/" + util::shellEscapeArg(opt.domain) + "\n";
+  // Read only a known length from the matching family. Never source the file.
+  s += ecc ? "KEY_PATTERN='ec-256|ec-384'\n" : "KEY_PATTERN='2048|3072|4096'\n";
+  s += R"SH(if [ -s "$CACHE_BASE.key" ] && [ -f "$CACHE_BASE.conf" ]; then
+  SAVED_LENGTH=$(sed -nE "s/^Le_Keylength=['\"]?($KEY_PATTERN)['\"]?$/\1/p" "$CACHE_BASE.conf")
+  if [ -n "$SAVED_LENGTH" ] && [ "$SAVED_LENGTH" != "$KEY_LENGTH" ]; then
+    if [ -s "$CACHE_BASE.cer" ] || [ -s "$CACHE_DIR/fullchain.cer" ]; then
+      echo "[面板] 沿用已签发证书的密钥规格 $SAVED_LENGTH，切换到 $KEY_LENGTH 请使用强制重新签发"
+      KEY_LENGTH=$SAVED_LENGTH
+    else
+      BACKUP=$(mktemp -d "$(dirname "$CACHE_DIR")/.key-backup-XXXXXXXX")
+      mv -- "$CACHE_DIR" "$BACKUP/"
+      echo "[面板] 已将未签发的 $SAVED_LENGTH 密钥缓存备份到 $BACKUP，本次使用 $KEY_LENGTH"
+    fi
+  fi
+fi
+)SH";
+  return s;
+}
+
 std::string buildIssueScript(const dns::Provider &p, const Json &cred, const IssueOptions &opt,
                              const std::string &outDir) {
   std::string ca = normalizeCa(opt.ca);
@@ -198,12 +229,15 @@ std::string buildIssueScript(const dns::Provider &p, const Json &cred, const Iss
   }
   for (auto &[k, v] : dns::envFor(p, cred)) s += "export " + k + "=" + util::shellEscapeArg(v) + "\n";
   std::string plugin = dns::pluginFor(p, cred);
+  s += prepareDomainKeyScript(opt);
   // acme.sh exits with 2 when a valid certificate is already present and not
   // due for renewal (e.g. a retry after issuance succeeded but installing the
   // exported files failed). That is not an error: continue to --install-cert.
   s += "set +e\n";
   s += "\"$ACME\" --issue --dns " + util::shellEscapeArg(plugin) + " -d " + util::shellEscapeArg(opt.domain) +
-       " -d " + util::shellEscapeArg("*." + opt.domain) + " --keylength " + util::shellEscapeArg(opt.keyType);
+       " -d " + util::shellEscapeArg("*." + opt.domain) + " --keylength \"$KEY_LENGTH\"";
+  // GTS rejects CSRs containing clientAuth, which acme.sh 3.1.0 adds by default.
+  if (ca == "google") s += " --extended-key-usage serverAuth";
   // --force is only used when the operator explicitly asks for a re-issuance.
   if (opt.force) s += " --force";
   s += " --accountemail " + util::shellEscapeArg(opt.contactEmail());

@@ -951,6 +951,86 @@ TEST(PanelSsl, DetectsAcmeLimitsWithoutMatchingDnsErrors) {
   EXPECT_FALSE(ssl::isAcmeRateLimit("urn:ietf:params:acme:error:unauthorized"));
 }
 
+TEST(PanelSsl, AcmeKeyChangeBacksUpOnlyUnissuedState) {
+  ensureDb();
+  const auto *cf = dns::findProvider("cloudflare");
+  ASSERT_NE(cf, nullptr);
+  ssl::IssueOptions opt;
+  opt.domain = "key-change.example.org";
+  opt.ca = "google";
+  opt.keyType = "ec-256";
+  char tmp[] = "/tmp/wushang-acme-XXXXXX";
+  ASSERT_NE(::mkdtemp(tmp), nullptr);
+  std::string home = tmp;
+  // Exercise the generated bash, including the lock and the install after a
+  // cached result, without contacting a CA or using the machine's ACME home.
+  std::string stub = "#!/bin/sh\n"
+                     "case \"$1\" in\n"
+                     "  --version) echo v" + ssl::pinnedAcmeVersion() + ";;\n"
+                     "  --issue) echo \"$@\"; exit 2;;\n"
+                     "  --install-cert) echo \"$@\";;\n"
+                     "  *) exit 1;;\n"
+                     "esac\n";
+  ASSERT_TRUE(util::writeFileAtomic(home + "/acme.sh", stub, 0700));
+  auto run = [&] {
+    auto script = ssl::buildIssueScriptForTest(*cf, Json::object(), opt, home + "/out");
+    script = util::replaceAll(script, ssl::acmeHome(false), home);
+    // Even if the stub cannot run, keep bootstrap writes local and fail offline.
+    script = util::replaceAll(script, kServerDir, home);
+    return util::execArgs({"bash", "-c", "curl() { return 1; }\n" + script});
+  };
+  std::string dir = home + "/google/" + opt.domain + "_ecc";
+  std::string base = dir + "/" + opt.domain;
+  ASSERT_TRUE(util::mkdirp(dir));
+  ASSERT_TRUE(util::writeFileAtomic(base + ".key", "old key", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(base + ".conf", "Le_Keylength='ec-256'\n", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(base + ".csr", "old csr", 0600));
+  auto same = run();
+  ASSERT_EQ(same.code, 0) << same.out;
+  EXPECT_EQ(util::readSmall(base + ".key"), "old key");
+
+  opt.keyType = "ec-384";
+  auto retry = run();
+  ASSERT_EQ(retry.code, 0) << retry.out;
+  EXPECT_NE(retry.out.find("--keylength ec-384"), std::string::npos);
+  EXPECT_NE(retry.out.find("--extended-key-usage serverAuth"), std::string::npos);
+  EXPECT_EQ(retry.out.find("--force"), std::string::npos);
+  EXPECT_NE(retry.out.find("--install-cert --ecc"), std::string::npos);
+  EXPECT_FALSE(util::exists(dir));
+  int backups = 0;
+  for (auto &entry : std::filesystem::directory_iterator(home + "/google")) {
+    if (!util::startsWith(entry.path().filename().string(), ".key-backup-")) continue;
+    ++backups;
+    auto saved = entry.path().string() + "/" + opt.domain + "_ecc/" + opt.domain;
+    EXPECT_EQ(util::readSmall(saved + ".key"), "old key");
+    EXPECT_EQ(util::readSmall(saved + ".csr"), "old csr");
+  }
+  EXPECT_EQ(backups, 1);
+
+  ASSERT_TRUE(util::mkdirp(dir));
+  ASSERT_TRUE(util::writeFileAtomic(base + ".key", "issued key", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(base + ".conf", "Le_Keylength='ec-256'\n", 0600));
+  ASSERT_TRUE(util::writeFileAtomic(dir + "/fullchain.cer", "issued cert", 0644));
+  auto renew = run();
+  ASSERT_EQ(renew.code, 0) << renew.out;
+  EXPECT_NE(renew.out.find("--keylength ec-256"), std::string::npos);
+  EXPECT_EQ(renew.out.find("--force"), std::string::npos);
+  EXPECT_EQ(util::readSmall(base + ".key"), "issued key");
+  opt.force = true;
+  auto forced = run();
+  ASSERT_EQ(forced.code, 0) << forced.out;
+  EXPECT_NE(forced.out.find("--keylength ec-384"), std::string::npos);
+  EXPECT_NE(forced.out.find("--force"), std::string::npos);
+
+  opt.force = false;
+  opt.keyType = "rsa3072";
+  auto rsa = run();
+  ASSERT_EQ(rsa.code, 0) << rsa.out;
+  EXPECT_NE(rsa.out.find("--keylength 3072"), std::string::npos);
+  EXPECT_EQ(rsa.out.find("--ecc"), std::string::npos);
+  std::filesystem::remove_all(home);
+}
+
 TEST(PanelSsl, WildcardCoversExactlyOneLabel) {
   ssl::CertInfo info;
   info.valid = true;

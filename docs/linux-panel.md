@@ -95,6 +95,8 @@
 
 在「SSL 证书 → 申请证书」中可直接选择 ZeroSSL。使用 Let's Encrypt 正式签发时，如果 ACME 返回限流错误，面板会在同一次任务中改用 ZeroSSL 尝试一次，成功后沿用 ZeroSSL 续期。测试环境和普通 DNS 验证错误不会触发切换。已有有效证书时，若要立即更换颁发机构，需开启「强制重新签发」。
 
+同一 CA 下，ECC 的不同曲线共用一个域名缓存目录，RSA 的不同密钥长度也共用一个。普通续期遇到同类密钥规格变化时，面板沿用已签发证书的规格。要从 P-256 切换到 P-384，请在申请时选择 P-384 并开启「强制重新签发」。如果上次申请只生成了密钥，尚未签发证书，面板会先将规格冲突的缓存移至同级的私有目录 `.key-backup-*`，再按所选规格申请。任务日志会显示备份位置。
+
 未指定联系邮箱时，面板会按申请的主域名生成 `admin@域名`，批量申请时逐个生成。请确保相应邮箱能收信。首次向 ZeroSSL 申请时，[acme.sh 会使用邮箱注册账号](https://github.com/acmesh-official/acme.sh/wiki/ZeroSSL.com-CA)，之后复用该账号。
 
 使用 Google Trust Services 时，在目标 Google Cloud 项目启用 Public CA API，执行 `gcloud publicca external-account-keys create`。在「SSL 证书 → CA 设置」填入 `keyId` 和 `b64MacKey`，保存后确认显示「已注册」。[Google 要求在 7 天内使用 EAB 凭据](https://cloud.google.com/certificate-manager/docs/public-ca-tutorial)。如果关闭立即注册，面板会加密保存待用的 HMAC，首次签发时完成注册。
