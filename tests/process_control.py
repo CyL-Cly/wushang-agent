@@ -57,7 +57,7 @@ async def exercise(binary, work):
                 if os.name == "nt":
                     assert "install-qwenwork-v1" in hello.capabilities
                 # Never request an authorized install in this test.
-                await send(ws, action=dict(id=uuid.uuid4().hex, session=session,
+                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
                                            key="invalid" if enabled else "", action=INSTALL_QWENWORK))
                 assert (await receive(ws, "result")).status == "denied"
                 if step < 2:
@@ -93,7 +93,7 @@ async def exercise(binary, work):
                 if step == 1:
                     continue  # Verify that disabling removes a previously granted action.
                 assert child.returncode is None
-                await send(ws, action=dict(id=uuid.uuid4().hex, session=session,
+                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
                                            key=target.key, action=TERMINATE))
                 result = await receive(ws, "result")
                 assert result.status == ("ok" if enabled else "denied"), result.status
