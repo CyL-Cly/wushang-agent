@@ -360,7 +360,7 @@ test('顶栏检查更新按钮：已是最新、发现新版本与在线升级�
         has_update: hasUpdate,
         size: 12 * 1024 * 1024,
         sha256: 'a'.repeat(64),
-        release_url: `https://cnb.cool/runner_action/wushang-agent/-/releases/tag/v${hasUpdate ? '2.3.0' : currentVersion}`,
+        release_url: `https://github.com/CyL-Cly/wushang-agent/releases/tag/linux-v${hasUpdate ? '2.3.0' : currentVersion}`,
         can_upgrade: mode !== 'manual',
         upgrade_hint: mode === 'manual' ? '当前并非标准安装路径，请手动更新' : '',
         checked_at: 1700000100,

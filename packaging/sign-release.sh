@@ -119,6 +119,6 @@ for platform in "${list[@]}"; do
   echo "signed $platform ($size bytes, $hash; archive $archive_size bytes, $archive_hash)"
 done
 
-# 只写本次签名覆盖到的文件；与其它流水线合并由 packaging/cnb-release.py 负责。
+# 只写本次签名覆盖到的文件。
 printf '%b' "$checksums" | sed '/^$/d' > "$dir/SHA256SUMS"
 echo "wrote $dir/SHA256SUMS"

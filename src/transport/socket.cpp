@@ -252,6 +252,7 @@ struct Connection {
         logins = std::make_unique<ssh::Channel>(f.ssh_settings());
 #ifdef WUSHANG_ACCESS_IP
     } else if (f.has_access_settings()) {
+      update::setChinaNetwork(f.access_settings().china());
       access = accessip::connect(config, f.access_settings());
     } else if (f.has_access_ack()) {
       if (access)

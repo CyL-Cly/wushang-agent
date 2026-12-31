@@ -8,7 +8,7 @@
 | 将设备状态上报到[无伤监控面板](https://github.com/CyL-Cly/wushang-panel) | [配对并运行监控客户端](#接入无伤监控面板)（Linux 仅监控模式） |
 | 维护已有实例 | [面板维护与恢复](docs/linux-panel.md#维护与故障恢复) · [DNS 自动化](docs/dns-automation.md) · [Agent 更新](#agent-更新) |
 | 参与开发 | [构建、测试与协议](docs/development.md) · [安全说明](SECURITY.md) |
-| [编译发布包](docs/release.md) | Linux（含服务器管理面板）和 OpenWrt 用 CNB，Windows 用 本机 Windows。[Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。 |
+| [编译发布包](docs/release.md) | Linux（含服务器管理面板）和 OpenWrt 用 GitHub Actions，Windows 在本机编译。[Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。 |
 
 如果解压包中没有 `docs/` 目录，可在[源码仓库](https://github.com/CyL-Cly/wushang-agent)查看完整文档。
 
@@ -173,10 +173,10 @@
 **在线安装**（在只有管理员可写的目录执行）
 
 ```sh
-curl -fsSL https://cnb.cool/runner_action/agent/-/git/raw/main/packaging/install-panel.sh -o install-panel.sh && sh install-panel.sh
+curl -fsSL https://raw.githubusercontent.com/CyL-Cly/wushang-agent/main/packaging/install-panel.sh -o install-panel.sh && sh install-panel.sh
 ```
 
-[独立安装脚本](packaging/install-panel.sh) 会下载 CNB 最新正式版，校验安装包的 SHA-256 后安装面板。已有 Agent 或面板时脚本会退出，升级请参阅[面板维护与恢复](docs/linux-panel.md#维护与故障恢复)。
+[独立安装脚本](packaging/install-panel.sh) 会下载 GitHub 上的 Linux 最新正式版，验证 Ed25519 签名、安装包大小和 SHA-256 后安装面板。已有 Agent 或面板时脚本会退出，升级请参阅[面板维护与恢复](docs/linux-panel.md#维护与故障恢复)。
 
 **离线安装**（在 Linux 完整包解压目录执行）
 
@@ -322,7 +322,7 @@ Windows 通过 PDH 与 DXGI 按适配器 LUID 匹配 GPU 使用率和专用显�
 
 2.1.3 起，已配对面板的管理员也可以点击「检查更新」。所有面板共用每分钟一次的限制。检查独立于进程管理开关，发现更高版本时会请求本机更新服务执行升级。独立运行的程序仅提示可用版本。在 config.toml 顶层、任意表之前设置 `auto_update = false` 可同时关闭自动更新和面板发起的检查。运行 `wushang-agent version` 查看当前版本，`wushang-agent check-update` 只查询并验证最新版本。
 
-更新源固定为 CNB runner_action/wushang-agent 的最新正式发布，面板不能指定版本、下载地址或执行参数。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件。更新安装脚本或服务单元需重新运行升级命令。
+更新源固定为 GitHub Releases（CyL-Cly/wushang-agent）。国内优先使用 `https://gh-proxy.com/` 前缀，海外优先直连 GitHub。下载失败时切换到另一条路径。旧版更新地址已失效，首次迁移请用对应平台的新版完整包手动升级。面板不能指定版本、下载地址或执行参数。仅接受 Ed25519 签名有效、平台匹配、版本更高且大小和 SHA-256 一致的程序。替换前检查新程序能否启动并读取配置，重启服务失败时尝试恢复上一版。自动更新只替换可执行文件。更新安装脚本或服务单元需重新运行升级命令。
 
 Linux 面板的文件解压和远程自定义模块需要 `/usr/bin/python3` 及其标准库。解压仅创建普通文件和目录，不覆盖已有文件。官方应用商店已内置签名公钥。自建源的验签与风险确认详见[添加软件源](docs/linux-panel.md#添加软件源)。
 

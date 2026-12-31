@@ -15,9 +15,9 @@
 # toml++/toml.hpp、pkg-config libcurl>=7.85、OpenSSL、ubus/ubox/blobmsg_json/json-c。
 # OpenWrt 自带的 protobuf / libwebsockets 包只安装共享库，因此静态库在这里自行交叉编译。
 
-# 基础镜像按 digest 固定，避免上游 latest 漂移导致交叉编译环境不可复现。
-# 刷新方式：docker buildx imagetools inspect cnbcool/default-dev-env:latest
-FROM cnbcool/default-dev-env@sha256:b6ca7c88d9c399fb6edfb6bb65ae29650eabfad43a2618ea2c418fb7d825117e
+# Ubuntu 24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+ENV FORCE_UNSAFE_CONFIGURE=1
 
 SHELL ["/bin/bash", "-lc"]
 
@@ -34,7 +34,7 @@ RUN apt-get update -qq \
       openssl \
       zstd cpio file rsync unzip zip \
       wget curl git ca-certificates \
-      python3 swig \
+      python3 python3-setuptools swig perl diffutils bzip2 time gettext-base \
       gawk gettext libtool autoconf automake bison flex patch xz-utils \
       libncurses-dev libssl-dev zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
@@ -44,11 +44,12 @@ RUN apt-get update -qq \
 # ---------------------------------------------------------------------------
 ARG SDK_VERSION=25.12.6
 ARG SDK_NAME=openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64
-ARG SDK_URL=https://mirrors.cloud.tencent.com/openwrt/releases/25.12.6/targets/armsr/armv8/openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+ARG SDK_URL=https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
 ENV OPENWRT_SDK=/opt/openwrt-sdk
 
 RUN mkdir -p "$OPENWRT_SDK" \
  && wget -q -O /tmp/sdk.tar.zst "$SDK_URL" \
+ && echo "cbf3343bc3d6dc6180fc84077b966c13596a79904adaadbfe68409d563b0b596  /tmp/sdk.tar.zst" | sha256sum -c - \
  && tar --zstd --no-same-owner -xf /tmp/sdk.tar.zst -C "$OPENWRT_SDK" --strip-components=1 \
  && rm -f /tmp/sdk.tar.zst \
  && ls "$OPENWRT_SDK"

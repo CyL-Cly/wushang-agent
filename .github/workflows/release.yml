@@ -1,0 +1,113 @@
+name: Agent release
+on:
+  push:
+    tags: ['linux-v*', 'openwrt-v*']
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build and test only (no signing or publication)
+        required: true
+        type: choice
+        options: [linux-amd64, openwrt-25.12-arm64]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      platform: ${{ steps.target.outputs.platform }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: target
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            case "$GITHUB_REF_NAME" in
+              linux-v*) PLATFORM=linux-amd64 ;;
+              openwrt-v*) PLATFORM=openwrt-25.12-arm64 ;;
+              *) exit 1 ;;
+            esac
+            sh packaging/release-version.sh "$PLATFORM"
+          fi
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "PLATFORM=$PLATFORM" >> "$GITHUB_ENV"
+      - run: python3 tests/release_platforms.py
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: env.PLATFORM == 'linux-amd64'
+        with:
+          node-version: 22.24.0
+          cache: npm
+          cache-dependency-path: panel-web/package-lock.json
+      - name: Build Linux panel and agent
+        if: env.PLATFORM == 'linux-amd64'
+        run: |
+          sudo install -o "$(id -u)" -m 600 /dev/null /var/run/wushang-update.flock
+          sudo apt-get update && sudo apt-get install -y ninja-build pkg-config binutils zlib1g-dev libcap-dev libcurl4-openssl-dev libsystemd-dev libssl-dev libwebsockets-dev libprotobuf-dev protobuf-compiler libtomlplusplus-dev libgtest-dev libsqlite3-dev libargon2-dev
+          npm --prefix panel-web ci
+          npm --prefix panel-web audit --omit=dev --audit-level=high
+          npm --prefix panel-web run build
+          JOBS="$(nproc)" sh build.sh linux
+      - name: Restore OpenWrt toolchain
+        if: env.PLATFORM == 'openwrt-25.12-arm64'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/openwrt-sdk.tar.zst
+          key: openwrt-sdk-${{ hashFiles('.ide/Dockerfile.openwrt') }}
+      - name: Cross-compile OpenWrt ARM64
+        if: env.PLATFORM == 'openwrt-25.12-arm64'
+        run: |
+          if [ -f /tmp/openwrt-sdk.tar.zst ]; then
+            zstd -dc /tmp/openwrt-sdk.tar.zst | docker load
+          else
+            docker build -t wushang-sdk -f .ide/Dockerfile.openwrt .ide
+            docker save wushang-sdk | zstd -T0 -1 -o /tmp/openwrt-sdk.tar.zst
+          fi
+          docker run --rm -v "$PWD:/workspace" -e JOBS="$(nproc)" wushang-sdk sh build.sh openwrt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package
+          path: dist/wushang-agent-${{ steps.target.outputs.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: wushang-release
+      cancel-in-progress: false
+    env:
+      PLATFORM: ${{ needs.build.outputs.platform }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: dist
+      - name: Validate tag and sign package
+        env:
+          RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+        run: |
+          version=$(sh packaging/release-version.sh "$PLATFORM")
+          mkdir -p "dist/v$version"
+          cp "dist/wushang-agent-$PLATFORM.tar.gz" "dist/v$version/"
+          bash packaging/sign-release.sh --version "$version" --platforms "$PLATFORM"
+      - name: Publish and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sh packaging/release-version.sh "$PLATFORM")
+          python3 packaging/sbom.py --platform "$PLATFORM" --version "$version" --dir "dist/v$version" --tag "$GITHUB_REF_NAME"
+          python3 packaging/release.py --publish "$GITHUB_REF_NAME"
+          python3 packaging/release.py --verify "$GITHUB_REF_NAME"

@@ -2,13 +2,13 @@
 """Generate a CycloneDX SBOM and a build provenance record for a release package.
 
 Both files are written into the release asset directory and their digests are
-appended to that directory's SHA256SUMS, so `cnb-release.py` / `release.py`
+appended to that directory's SHA256SUMS, so `release.py`
 can refuse to publish a package that cannot prove what it was built from.
 
 Usage:
     python3 packaging/sbom.py --platform linux-amd64 --version 2.3.4 --dir dist/v2.3.4
 
-Only the standard library is used: this runs on the CNB build containers and on
+Only the standard library is used: this runs on GitHub Actions and on
 the Windows release runner without extra packages.
 """
 import argparse
@@ -136,20 +136,16 @@ def artifact_components(directory, platform):
 def builder_id():
     for env, template in (
         ("GITHUB_WORKFLOW_REF", "https://github.com/{0}"),
-        ("CNB_REPO_SLUG", "https://cnb.cool/{0}"),
+        ("GITHUB_REPOSITORY", "https://github.com/{0}"),
     ):
         value = os.environ.get(env)
         if value:
             return template.format(value)
-    return "https://cnb.cool/runner_action/wushang-agent"
+    return "https://github.com/CyL-Cly/wushang-agent"
 
 
 def build_invocation():
-    for env in ("GITHUB_RUN_ID", "CNB_BUILD_ID", "CNB_PIPELINE_ID"):
-        value = os.environ.get(env)
-        if value:
-            return value
-    return "unknown"
+    return os.environ.get("GITHUB_RUN_ID", "local")
 
 
 def git_commit():
@@ -238,7 +234,7 @@ def main():
             "builder": builder_id(),
             "invocation": build_invocation(),
             "image": args.image,
-            "host": os.environ.get("RUNNER_OS") or os.environ.get("CNB_OS") or "unknown",
+            "host": os.environ.get("RUNNER_OS") or sys.platform,
         },
     }
 

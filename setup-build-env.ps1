@@ -3,7 +3,7 @@
     在一台干净的 Windows 机器上自动准备 Wushang Agent 的编译环境，克隆仓库并完成构建。
 
 .DESCRIPTION
-    通过 Git 克隆 CNB 源码，并补齐 MSVC x64、Windows SDK、CMake 和 Ninja。
+    通过 Git 克隆 GitHub 源码，并补齐 MSVC x64、Windows SDK、CMake 和 Ninja。
     按 vcpkg.json 的 builtin-baseline 初始化独立的 vcpkg Git 仓库。
     调用项目的 build.cmd 完成 Release 构建、测试与打包。可在失败后重复执行。
     -GitHubMirror 仅用于固定提交、可验证签名或具有预期摘要的下载。
@@ -13,11 +13,11 @@
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-build-env.ps1 `
-        -RepoUrl https://cnb.cool/runner_action/wushang-agent -WorkDir C:\wushang-build
+        -RepoUrl https://github.com/CyL-Cly/wushang-agent -WorkDir C:\wushang-build
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoUrl = 'https://cnb.cool/runner_action/wushang-agent',
+    [string]$RepoUrl = 'https://github.com/CyL-Cly/wushang-agent',
     [string]$WorkDir = 'C:\ws-build',
     [string]$VcpkgRoot = (Join-Path $WorkDir 'vcpkg'),
     [string]$GitHubMirror = 'https://gh-proxy.com',

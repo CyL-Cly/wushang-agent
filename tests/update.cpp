@@ -39,9 +39,18 @@ TEST(Update, GlobalPolicyIsLocal) {
   EXPECT_TRUE(setup::autoUpdate(path));
   fs::remove(path);
 }
+TEST(Update, GitHubDownloadOrder) {
+  for (string path : {"latest/download/wushang-agent-linux-amd64.manifest",
+                      "download/openwrt-v2.2.15/wushang-agent-openwrt-25.12-arm64.bin"}) {
+    const auto direct = "https://github.com/CyL-Cly/wushang-agent/releases/" + path;
+    const auto proxy = "https://gh-proxy.com/" + direct;
+    EXPECT_EQ(downloadUrls(path, true), (std::array{proxy, direct}));
+    EXPECT_EQ(downloadUrls(path, false), (std::array{direct, proxy}));
+  }
+}
 TEST(Update, ReleaseUrlValidatesVersion) {
   EXPECT_EQ(releaseUrl("2.2.5"),
-            "https://cnb.cool/runner_action/wushang-agent/-/releases/tag/v2.2.5");
+            "https://github.com/CyL-Cly/wushang-agent/releases/tag/v2.2.5");
   EXPECT_TRUE(releaseUrl("2.2.6").ends_with("/tag/v2.2.6"));
 #if defined(_WIN32)
   EXPECT_TRUE(releaseUrl("2.2.7").ends_with("/tag/windows-v2.2.7"));

@@ -18,12 +18,9 @@ from platform_versions import (ALIASES, LAST_SHARED, PLATFORMS, SEMVER_RE, VERSI
                                parse_tag, release_tag, version_key, versions)
 
 
-CNB_API = os.environ.get("CNB_API", "https://api.cnb.cool")
-CNB_WEB = os.environ.get("CNB_WEB", "https://cnb.cool")
 GH_API = os.environ.get("GITHUB_API", "https://api.github.com")
+UPDATE_SLUG = "CyL-Cly/wushang-agent"
 ARCHIVE_EXT = {"windows-amd64": "zip"}
-DEFAULT_UPDATE_SLUG = "runner_action/wushang-agent"
-TERMINAL_CNB = {"success", "error", "cancel", "cancelled", "failed", "failure"}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -146,14 +143,6 @@ def git_credential(host):
     return ""
 
 
-def get_cnb_token():
-    return (
-        os.environ.get("CNB_API_TOKEN", "").strip()
-        or os.environ.get("CNB_TOKEN", "").strip()
-        or git_credential("cnb.cool")
-    )
-
-
 def get_gh_token():
     tok = os.environ.get("GH_TOKEN", "").strip() or os.environ.get("GITHUB_TOKEN", "").strip()
     if tok:
@@ -212,18 +201,6 @@ def extract_update_pubkey_pem():
     return pem
 
 
-def extract_update_base_slug():
-    path = REPO_ROOT / "src" / "app" / "update.cpp"
-    try:
-        text = path.read_text(encoding="utf-8")
-        m = re.search(r"https://cnb\.cool/([^/]+/[^/]+)/-/releases/", text)
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-    return DEFAULT_UPDATE_SLUG
-
-
 def http_request(method, url, headers=None, data=None, raw=None, timeout=30, retries=2):
     hdrs = dict(headers or {})
     body = None
@@ -249,20 +226,6 @@ def http_request(method, url, headers=None, data=None, raw=None, timeout=30, ret
                 continue
             raise
     return 0, b""
-
-
-def cnb_json(method, path, token, data=None, timeout=20):
-    headers = {"Accept": "application/vnd.cnb.api+json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    status, body = http_request(method, f"{CNB_API}{path}", headers=headers, data=data, timeout=timeout)
-    parsed = None
-    if body:
-        try:
-            parsed = json.loads(body.decode("utf-8", "replace"))
-        except ValueError:
-            parsed = body.decode("utf-8", "replace")
-    return status, parsed
 
 
 def gh_json(method, path, token, data=None, timeout=20):
@@ -348,76 +311,13 @@ def generate_notes(tag, ref="HEAD"):
     return header + "\n\n" + "\n".join(lines)
 
 
-def fmt_duration(ms):
-    if ms is None:
-        return "-"
-    sec = max(0, int(round(ms / 1000.0)))
-    if sec < 60:
-        return f"{sec}s"
-    return f"{sec // 60}m{sec % 60:02d}s"
-
-
-def active_cnb_stage(pipeline):
-    for st in pipeline.get("stages") or []:
-        if st.get("status") in {"start", "running", "pending"}:
-            return st.get("name") or st.get("id") or ""
-    return ""
-
-
-def fetch_cnb_build_state(cnb_slug, tag, token, target_sha=None):
-    status, data = cnb_json("GET", f"/{cnb_slug}/-/build/logs?pagesize=15", token)
-    if status != 200 or not isinstance(data, dict):
-        return None, f"CNB API HTTP {status}"
-    match = None
-    for item in data.get("data") or []:
-        if item.get("targetRef") != tag:
-            continue
-        if target_sha and item.get("sha") and item.get("sha") != target_sha:
-            continue
-        if item.get("event") == "tag_push" or match is None:
-            match = item
-            if item.get("event") == "tag_push":
-                break
-    if not match:
-        return None, "等待触发"
-    sn = match.get("sn")
-    detail = {}
-    st_code, st_data = cnb_json("GET", f"/{cnb_slug}/-/build/status/{sn}", token)
-    if st_code == 200 and isinstance(st_data, dict):
-        detail = st_data.get("pipelinesStatus") or {}
-    pipelines = []
-    if detail:
-        for pid, pinfo in sorted(detail.items()):
-            pipelines.append({
-                "name": pinfo.get("name") or pid,
-                "status": pinfo.get("status") or "pending",
-                "duration": pinfo.get("duration") or 0,
-                "stage": active_cnb_stage(pinfo),
-            })
-    else:
-        for pinfo in match.get("pipelines") or []:
-            pipelines.append({
-                "name": pinfo.get("id") or "pipeline",
-                "status": pinfo.get("status") or "pending",
-                "duration": pinfo.get("duration") or 0,
-                "stage": "",
-            })
-    return {
-        "sn": sn,
-        "status": match.get("status") or "pending",
-        "duration": match.get("duration") or 0,
-        "url": match.get("buildLogUrl") or f"{CNB_WEB}/{cnb_slug}/-/build/logs/{sn}",
-        "pipelines": pipelines,
-    }, ""
-
-
 def fetch_gh_run_state(gh_slug, tag, token, target_sha=None):
     status, data = gh_json("GET", f"/repos/{gh_slug}/actions/workflows/release.yml/runs?per_page=10", token)
     if status != 200 or not isinstance(data, dict):
         return None, f"GitHub API HTTP {status}"
     match = None
     for run in data.get("workflow_runs") or []:
-        if run.get("head_branch") == tag or (target_sha and run.get("head_sha") == target_sha):
+        if run.get("head_branch") == tag and (not target_sha or run.get("head_sha") == target_sha):
             match = run
             break
     if not match:
@@ -444,110 +344,193 @@ def fetch_gh_run_state(gh_slug, tag, token, target_sha=None):
     }, ""
 
 
-def watch_release(tag, cnb_slug, gh_slug, cnb_token, gh_token, target_sha=None,
-                  timeout_min=45, poll_sec=15, local_windows=False):
-    deadline = time.time() + timeout_min * 60
-    info(f"\n=== 监控 {tag} 发布进度（超时 {timeout_min} 分钟，间隔 {poll_sec} 秒）===")
-    selected, _ = parse_tag(tag)
-    need_cnb = selected != "windows-amd64"
-    need_gh = selected in (None, "windows-amd64") and not local_windows
-    last_snapshot = ""
+def watch_release(tag, slug, token, target_sha=None, timeout_min=90, poll_sec=15):
+    platform, _ = parse_tag(tag)
+    if platform in (None, "windows-amd64"):
+        return True
+    deadline = time.monotonic() + timeout_min * 60
     while True:
-        cnb_state, cnb_err = fetch_cnb_build_state(cnb_slug, tag, cnb_token, target_sha) if need_cnb else (None, "")
-        gh_state, gh_err = fetch_gh_run_state(gh_slug, tag, gh_token, target_sha) if need_gh else (None, "")
-        rel_code, rel_data = cnb_json("GET", f"/{cnb_slug}/-/releases/tags/{tag}", cnb_token)
-
-        lines = []
-        if cnb_state:
-            p_desc = ", ".join(
-                f"{p['name']}={p['status']}"
-                + (f"[{p['stage']}]" if p["status"] not in TERMINAL_CNB and p["stage"] else "")
-                + f"({fmt_duration(p['duration'])})"
-                for p in cnb_state["pipelines"]
-            )
-            lines.append(f"CNB {cnb_state['sn']}: {cnb_state['status']} ({fmt_duration(cnb_state['duration'])}) | {p_desc}")
-        elif need_cnb:
-            lines.append(f"CNB: {cnb_err}")
-
-        if gh_state:
-            g_status = gh_state["conclusion"] or gh_state["status"]
-            extra = f" [{gh_state['step']}]" if gh_state["step"] else ""
-            lines.append(f"GH  #{gh_state['run_number']}: {g_status}{extra}")
-        elif need_gh:
-            lines.append(f"GH : {gh_err}")
-
-        rel_published = False
-        if rel_code == 200 and isinstance(rel_data, dict):
-            assets = len(rel_data.get("assets") or [])
-            draft = bool(rel_data.get("draft"))
-            latest = bool(rel_data.get("is_latest"))
-            rel_published = not draft
-            lines.append(f"CNB Release: draft={draft}, is_latest={latest}, assets={assets}")
-        elif rel_code == 404:
-            lines.append("CNB Release: 尚未创建")
+        run, error = fetch_gh_run_state(slug, tag, token, target_sha)
+        if run:
+            info(f"{tag} {run['url']} {run['status']} {run['step']}")
+            if run["status"] == "completed":
+                return run["conclusion"] == "success"
         else:
-            lines.append(f"CNB Release: HTTP {rel_code}")
-
-        snapshot = " | ".join(lines)
-        if snapshot != last_snapshot:
-            ts = time.strftime("%H:%M:%S")
-            info(f"[{ts}] {snapshot}")
-            last_snapshot = snapshot
-
-        cnb_done = bool(cnb_state and cnb_state["status"] in TERMINAL_CNB)
-        cnb_ok = bool(cnb_state and cnb_state["status"] == "success")
-        gh_done = bool(gh_state and gh_state["status"] == "completed")
-        gh_ok = bool(gh_state and gh_state["conclusion"] == "success")
-
-        if cnb_done and not cnb_ok:
-            info(f"CNB 构建失败，日志页面: {cnb_state['url']}")
-            return False
-        if gh_done and not gh_ok:
-            info(f"GitHub Actions 失败，详情: {gh_state['url']}")
-            return False
-        if (not need_cnb or cnb_ok) and (not need_gh or gh_ok) and rel_published:
-            return True
-
-        if time.time() >= deadline:
-            info("[错误] 等待 CI 构建超时")
-            if cnb_state:
-                info(f"  CNB: {cnb_state['url']}")
-            if gh_state:
-                info(f"  GH : {gh_state['url']}")
-            return False
-
+            info(f"{tag}: {error}")
+        if time.monotonic() >= deadline:
+            die(f"等待 GitHub Actions 超时，可使用 -Watch {tag} 继续")
         time.sleep(poll_sec)
 
 
-def upload_github_release_assets(gh_slug, tag, notes, files, token):
-    if not token:
-        die("缺少 GitHub token，无法上传本地 Windows 产物到 GitHub Release")
-    st, rel = gh_json("GET", f"/repos/{gh_slug}/releases/tags/{tag}", token)
-    if st == 404:
-        st, rel = gh_json(
-            "POST",
-            f"/repos/{gh_slug}/releases",
-            token,
-            data={
-                "tag_name": tag,
-                "name": tag,
-                "body": notes,
-                "draft": False,
-                "prerelease": False,
-                "generate_release_notes": True,
-            },
-        )
-        if st not in (200, 201) or not isinstance(rel, dict):
-            die(f"创建 GitHub Release 失败 (HTTP {st}): {rel}")
-        info(f"已创建 GitHub Release {tag}")
-    elif st != 200 or not isinstance(rel, dict):
-        die(f"查询 GitHub Release 失败 (HTTP {st}): {rel}")
-    else:
-        info(f"复用 GitHub Release {tag} (id {rel.get('id')})")
+def files_for(platform):
+    stem = "wushang-agent-" + platform
+    return (stem + "." + ARCHIVE_EXT.get(platform, "tar.gz"), stem + ".bin", stem + ".manifest")
 
+
+def archive_manifest_for(platform):
+    """Signed manifest covering the install archive (verified by first-install bootstraps)."""
+    return "wushang-agent-" + platform + ".archive.manifest"
+
+
+def attestation_for(platform):
+    """SBOM and provenance generated by packaging/sbom.py."""
+    stem = "wushang-agent-" + platform
+    return (stem + ".sbom.json", stem + ".provenance.json")
+
+
+def verify_manifest_signature(path, openssl=None):
+    """A manifest is 64 raw signature bytes followed by the signed metadata."""
+    blob = path.read_bytes()
+    if not 64 < len(blob) <= 512:
+        raise SystemExit(f"{path.name} is too short to contain a signature")
+    openssl = openssl or find_openssl() or "openssl"
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        (directory / "sig").write_bytes(blob[:64])
+        (directory / "meta").write_bytes(blob[64:])
+        (directory / "pub.pem").write_text(extract_update_pubkey_pem(), encoding="ascii")
+        try:
+            result = subprocess.run(
+                [openssl, "pkeyutl", "-verify", "-rawin", "-pubin",
+                 "-inkey", str(directory / "pub.pem"),
+                 "-in", str(directory / "meta"),
+                 "-sigfile", str(directory / "sig")],
+                capture_output=True)
+        except OSError as error:
+            raise SystemExit(f"cannot run {openssl} to verify {path.name}: {error}")
+        if result.returncode != 0:
+            raise SystemExit(f"signature verification failed for {path.name}")
+
+
+def check_package(directory, platform, version, require_archive_manifest=True, require_attestation=False,
+                  verify_signatures=False):
+    archive, binary, manifest = files_for(platform)
+    archive_manifest = archive_manifest_for(platform)
+    hashes = {}
+    for line in (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        if line.strip():
+            digest, filename = line.split()
+            hashes[filename] = digest
+    for name in (archive, binary, manifest):
+        if hashes.get(name) != hashlib.sha256((directory / name).read_bytes()).hexdigest():
+            raise SystemExit(f"Invalid SHA256SUMS entry for {name}")
+    size = (directory / binary).stat().st_size
+    expected = f"wushang-v1 {platform} {version} {size} {hashes[binary]}\n"
+    if (directory / manifest).read_bytes()[64:] != expected.encode("ascii"):
+        raise SystemExit(f"Wrong platform, version or binary in {manifest}")
+    if verify_signatures:
+        verify_manifest_signature(directory / manifest)
+    if not require_archive_manifest:
+        return
+    # The archive manifest is what an installer checks before unpacking, so a
+    # release that cannot prove its archive must never be published.
+    if not (directory / archive_manifest).is_file():
+        raise SystemExit(f"Missing {archive_manifest}")
+    if hashes.get(archive_manifest) != hashlib.sha256((directory / archive_manifest).read_bytes()).hexdigest():
+        raise SystemExit(f"Invalid SHA256SUMS entry for {archive_manifest}")
+    archive_size = (directory / archive).stat().st_size
+    expected = f"wushang-archive-v1 {platform} {version} {archive_size} {hashes[archive]}\n"
+    if (directory / archive_manifest).read_bytes()[64:] != expected.encode("ascii"):
+        raise SystemExit(f"Wrong platform, version or archive in {archive_manifest}")
+    if verify_signatures:
+        verify_manifest_signature(directory / archive_manifest)
+    if not require_attestation:
+        return
+    # A formal release must ship an SBOM and a provenance record, both listed
+    # in SHA256SUMS so the published copies can be verified after download.
+    for name in attestation_for(platform):
+        if not (directory / name).is_file():
+            raise SystemExit(f"Missing {name} (run packaging/sbom.py before publishing)")
+        if hashes.get(name) != hashlib.sha256((directory / name).read_bytes()).hexdigest():
+            raise SystemExit(f"Invalid SHA256SUMS entry for {name}")
+
+
+def package_names(platform):
+    return (*files_for(platform), archive_manifest_for(platform), *attestation_for(platform), "SHA256SUMS")
+
+
+def get_release(slug, token, ref):
+    status, data = gh_json("GET", f"/repos/{slug}/releases/{ref}", token)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(data, dict):
+        die(f"GitHub Release {ref} 查询失败 (HTTP {status})")
+    return data
+
+
+def download_asset(slug, tag, name):
+    path = "latest/download" if tag == "latest" else f"download/{tag}"
+    url = f"https://github.com/{slug}/releases/{path}/{name}"
+    status, blob = http_request("GET", url, timeout=180)
+    if status != 200:
+        die(f"下载 {url} 失败 (HTTP {status})")
+    return blob
+
+
+def read_feed(slug, latest, directory):
+    """Only signed metadata is carried forward. All payloads stay at immutable version tags."""
+    feed = {}
+    if not latest:
+        return feed
+    names = {asset["name"] for asset in latest["assets"]}
+    for platform in PLATFORMS:
+        pair = (files_for(platform)[2], archive_manifest_for(platform))
+        if names.isdisjoint(pair):
+            continue
+        if not set(pair) <= names:
+            die(f"GitHub latest 缺少 {platform} 的配套签名清单")
+        for name, magic in zip(pair, ("wushang-v1", "wushang-archive-v1")):
+            path = directory / name
+            path.write_bytes(download_asset(slug, latest["tag_name"], name))
+            verify_manifest_signature(path)
+            fields = path.read_bytes()[64:].decode("ascii").split()
+            if len(fields) != 5 or fields[:2] != [magic, platform]:
+                die(f"GitHub latest 清单平台不匹配: {name}")
+            version_key(fields[2])
+            if feed.setdefault(platform, fields[2]) != fields[2]:
+                die(f"GitHub latest 清单版本不一致: {platform}")
+    return feed
+
+
+def publish(slug, token, tag, notes, directory):
+    platform, version = parse_tag(tag)
+    if not platform or versions()[platform] != version:
+        die(f"标签 {tag} 与源码版本不一致")
+    check_package(directory, platform, version, require_attestation=True, verify_signatures=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        feed_dir = Path(tmp)
+        latest = get_release(slug, token, "latest")
+        feed = read_feed(slug, latest, feed_dir)
+        if platform in feed and version_key(feed[platform]) > version_key(version):
+            die(f"{platform} 已发布更新版本，拒绝回退")
+        files = [directory / name for name in package_names(platform)]
+        files.extend(p for p in feed_dir.iterdir() if p.name not in package_names(platform))
+        upload_github_release_assets(slug, tag, notes, files, token, latest)
+
+
+def upload_github_release_assets(gh_slug, tag, notes, files, token, latest):
+    if not token:
+        die("缺少 GitHub token")
+    base = f"/repos/{gh_slug}/releases"
+    rel = get_release(gh_slug, token, f"tags/{tag}")
+    if rel is None:
+        # By-tag lookup may omit drafts. Resume interrupted uploads without
+        # changing any previously published release.
+        st, releases = gh_json("GET", base + "?per_page=100", token)
+        if st != 200:
+            die(f"查询 GitHub 草稿失败 (HTTP {st})")
+        rel = next((r for r in releases if r["tag_name"] == tag), None)
+    if rel is None:
+        st, rel = gh_json("POST", base, token, data={
+            "tag_name": tag, "name": tag, "body": notes, "draft": True, "prerelease": False,
+        })
+        if st != 201 or not isinstance(rel, dict):
+            die(f"创建 GitHub 草稿失败 (HTTP {st})")
+    if not rel["draft"]:
+        die(f"{tag} 已发布，禁止替换资产")
     existing_assets = {a.get("name"): a for a in (rel.get("assets") or [])}
     upload_base = (rel.get("upload_url") or "").split("{", 1)[0]
-    if not upload_base:
+    if not upload_base.startswith("https://uploads.github.com/"):
         die(f"GitHub Release 未返回 upload_url: {rel}")
 
     for path in files:
@@ -578,7 +561,17 @@ def upload_github_release_assets(gh_slug, tag, notes, files, token):
         info(f"已上传 GitHub 资产: {name} ({len(raw)} bytes)")
 
 
-def build_sign_upload_local_windows(tag, version, notes, platforms, cnb_slug, gh_slug, cnb_token, gh_token):
+    current = get_release(gh_slug, token, "latest")
+    if (current or {}).get("id") != (latest or {}).get("id"):
+        die("上传期间 GitHub latest 已改变，保留草稿，请重新发布")
+    st, _ = gh_json("PATCH", f"{base}/{rel['id']}", token, data={
+        "draft": False, "prerelease": False, "make_latest": "true",
+    })
+    if st != 200:
+        die(f"发布 GitHub Release 失败 (HTTP {st})")
+
+
+def build_sign_upload_local_windows(tag, version, notes, gh_slug, gh_token):
     openssl = find_openssl()
     if not openssl:
         die("未找到 openssl（本地签名需要 OpenSSL）")
@@ -616,8 +609,6 @@ def build_sign_upload_local_windows(tag, version, notes, platforms, cnb_slug, gh
         capture=False,
     )
 
-    # SBOM + provenance must exist before publishing: cnb-release.py refuses to
-    # publish a formal release without them.
     run_cmd(
         [
             sys.executable,
@@ -634,303 +625,40 @@ def build_sign_upload_local_windows(tag, version, notes, platforms, cnb_slug, gh
         capture=False,
     )
 
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
-        tf.write(notes)
-        notes_file = tf.name
-    try:
-        env = dict(os.environ)
-        env["CNB_API_TOKEN"] = cnb_token
-        env["CNB_REPO_SLUG"] = cnb_slug
-        run_cmd(
-            [
-                sys.executable,
-                str(REPO_ROOT / "packaging" / "cnb-release.py"),
-                "--tag",
-                tag,
-                "--dir",
-                str(dist_ver),
-                "--expect",
-                ",".join(platforms),
-                "--body-file",
-                notes_file,
-            ],
-            env=env,
-            capture=False,
-        )
-    finally:
-        try:
-            os.unlink(notes_file)
-        except OSError:
-            pass
-
-    win_files = [
-        dist_ver / "wushang-agent-windows-amd64.zip",
-        dist_ver / "wushang-agent-windows-amd64.bin",
-        dist_ver / "wushang-agent-windows-amd64.manifest",
-        dist_ver / "wushang-agent-windows-amd64.archive.manifest",
-        dist_ver / "wushang-agent-windows-amd64.sbom.json",
-        dist_ver / "wushang-agent-windows-amd64.provenance.json",
-        dist_ver / "SHA256SUMS",
-    ]
-    upload_github_release_assets(gh_slug, tag, notes, win_files, gh_token)
+    publish(gh_slug, gh_token, tag, notes, dist_ver)
 
 
-def valid_successor(blob, platform, version, openssl, pub_file, tmp, magic="wushang-v1", tag_name="latest"):
-    try:
-        fields = blob[64:].decode("ascii").split()
-        if len(fields) != 5 or fields[:2] != [magic, platform] or version_key(fields[2]) <= version_key(version):
-            return False
-    except ValueError:
-        return False
-    (tmp / f"{tag_name}.sig").write_bytes(blob[:64])
-    (tmp / f"{tag_name}.meta").write_bytes(blob[64:])
-    return run_cmd([openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_file),
-                    "-in", str(tmp / f"{tag_name}.meta"), "-sigfile", str(tmp / f"{tag_name}.sig")],
-                   check=False).returncode == 0
-
-
-def verify_release(tag_input, cnb_slug, gh_slug, cnb_token, gh_token):
-    tag, version = normalize_tag(tag_input)
-    selected, _ = parse_tag(tag)
-    platforms = [selected] if selected else PLATFORMS
-    openssl = find_openssl()
-    if not openssl:
-        die("未找到 openssl，无法验证 Ed25519 签名")
-    update_slug = extract_update_base_slug()
-    pubkey_pem = extract_update_pubkey_pem()
-
-    info(f"\n=== 端到端验证 {tag} ===")
-    errors = []
-    warnings = []
-
-    # 1. CNB Release
-    cnb_st, cnb_rel = cnb_json("GET", f"/{cnb_slug}/-/releases/tags/{tag}", cnb_token)
-    cnb_is_latest = False
-    if cnb_st != 200 or not isinstance(cnb_rel, dict):
-        errors.append(f"CNB Release {tag} 查询失败: HTTP {cnb_st}")
-        cnb_assets = set()
-    else:
-        draft = bool(cnb_rel.get("draft"))
-        cnb_is_latest = bool(cnb_rel.get("is_latest"))
-        cnb_assets = {a.get("name") for a in (cnb_rel.get("assets") or [])}
-        info(f"[OK] CNB Release: draft={draft}, is_latest={cnb_is_latest}, assets={len(cnb_assets)}")
-        if draft:
-            errors.append("CNB Release 仍为草稿 (draft=True)")
-        if not selected and not cnb_is_latest:
-            warnings.append(f"CNB Release {tag} 当前不是 latest（可能已有更新版本）")
-        expected_files = {"SHA256SUMS"}
-        for plat in platforms:
-            ext = ARCHIVE_EXT.get(plat, "tar.gz")
-            expected_files.update({
-                f"wushang-agent-{plat}.{ext}",
-                f"wushang-agent-{plat}.bin",
-                f"wushang-agent-{plat}.manifest",
-                f"wushang-agent-{plat}.archive.manifest",
-                f"wushang-agent-{plat}.sbom.json",
-                f"wushang-agent-{plat}.provenance.json",
-            })
-        missing = sorted(expected_files - cnb_assets)
-        if missing:
-            errors.append(f"CNB Release 缺少资产: {', '.join(missing)}")
-        else:
-            info(f"[OK] CNB Release 预期资产齐全 ({len(expected_files)} 项)")
-
-    if "windows-amd64" in platforms:
-        # 2. GitHub Release
-        gh_st, gh_rel = gh_json("GET", f"/repos/{gh_slug}/releases/tags/{tag}", gh_token)
-        if gh_st != 200 or not isinstance(gh_rel, dict):
-            errors.append(f"GitHub Release {tag} 查询失败: HTTP {gh_st}")
-        else:
-            gh_draft = bool(gh_rel.get("draft"))
-            gh_assets = {a.get("name") for a in (gh_rel.get("assets") or [])}
-            gh_expected = {
-                "wushang-agent-windows-amd64.zip",
-                "wushang-agent-windows-amd64.bin",
-                "wushang-agent-windows-amd64.manifest",
-                "wushang-agent-windows-amd64.archive.manifest",
-                "wushang-agent-windows-amd64.sbom.json",
-                "wushang-agent-windows-amd64.provenance.json",
-                "SHA256SUMS",
-            }
-            gh_missing = sorted(gh_expected - gh_assets)
-            if gh_draft:
-                errors.append("GitHub Release 仍为草稿 (draft=True)")
-            if gh_missing:
-                errors.append(f"GitHub Release 缺少资产: {', '.join(gh_missing)}")
-            else:
-                info(f"[OK] GitHub Release: draft={gh_draft}, Windows 资产齐全 ({len(gh_assets)} 项)")
-
-    # 3. SHA256SUMS
-    sums_url = f"{CNB_WEB}/{cnb_slug}/-/releases/download/{tag}/SHA256SUMS"
-    s_code, s_bytes = http_request("GET", sums_url, headers={"Accept": "*/*"}, timeout=60)
-    sums_map = {}
-    if s_code != 200:
-        errors.append(f"下载 CNB SHA256SUMS 失败: HTTP {s_code} ({sums_url})")
-    else:
-        for line in s_bytes.decode("utf-8", "replace").splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                sums_map[parts[1]] = parts[0]
-        expected_sum_entries = set()
-        for plat in platforms:
-            ext = ARCHIVE_EXT.get(plat, "tar.gz")
-            expected_sum_entries.update({
-                f"wushang-agent-{plat}.{ext}",
-                f"wushang-agent-{plat}.bin",
-                f"wushang-agent-{plat}.manifest",
-                f"wushang-agent-{plat}.archive.manifest",
-                f"wushang-agent-{plat}.sbom.json",
-                f"wushang-agent-{plat}.provenance.json",
-            })
-        missing_sums = sorted(expected_sum_entries - set(sums_map.keys()))
-        if missing_sums:
-            errors.append(f"SHA256SUMS 缺少条目: {', '.join(missing_sums)}")
-        else:
-            info(f"[OK] SHA256SUMS 包含全部 {len(expected_sum_entries)} 个校验条目")
-
-    # 4. Ed25519 manifest 验签 + latest/download 检查
-    with tempfile.TemporaryDirectory(prefix="wushang-verify-") as tmpdir:
-        tmp = Path(tmpdir)
-        pub_file = tmp / "pub.pem"
-        pub_file.write_text(pubkey_pem, encoding="ascii")
-
-        for plat in platforms:
-            m_name = f"wushang-agent-{plat}.manifest"
-            m_url = f"{CNB_WEB}/{cnb_slug}/-/releases/download/{tag}/{m_name}"
-            m_code, m_bytes = http_request("GET", m_url, headers={"Accept": "*/*"}, timeout=60)
-            if m_code != 200:
-                errors.append(f"下载 {m_name} 失败: HTTP {m_code}")
-                continue
-            if len(m_bytes) <= 64:
-                errors.append(f"{m_name} 长度异常 ({len(m_bytes)} bytes)")
-                continue
-            sig, meta = m_bytes[:64], m_bytes[64:]
-            try:
-                meta_text = meta.decode("ascii")
-            except UnicodeDecodeError:
-                errors.append(f"{m_name} metadata 非 ASCII")
-                continue
-
-            parts = meta_text.strip().split()
-            if len(parts) != 5 or parts[0] != "wushang-v1" or parts[1] != plat or parts[2] != version:
-                errors.append(f"{m_name} metadata 不匹配: {meta_text.strip()!r}")
-                continue
-            meta_size, meta_sha = parts[3], parts[4]
-            bin_name = f"wushang-agent-{plat}.bin"
-            if sums_map and sums_map.get(bin_name) != meta_sha:
-                errors.append(f"{m_name} 的 sha256 ({meta_sha}) 与 SHA256SUMS 中 {bin_name} ({sums_map.get(bin_name)}) 不一致")
-                continue
-
-            sig_file = tmp / f"{plat}.sig"
-            meta_file = tmp / f"{plat}.meta"
-            sig_file.write_bytes(sig)
-            meta_file.write_bytes(meta)
-            v_res = run_cmd(
-                [openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_file),
-                 "-in", str(meta_file), "-sigfile", str(sig_file)],
-                check=False,
-            )
-            if v_res.returncode != 0:
-                errors.append(f"{m_name} Ed25519 验签失败: {(v_res.stderr or v_res.stdout).strip()}")
-                continue
-
-            latest_note = ""
-            if cnb_is_latest or selected:
-                l_url = f"{CNB_WEB}/{update_slug}/-/releases/latest/download/{m_name}"
-                l_code, l_bytes = http_request("GET", l_url, headers={"Accept": "*/*"}, timeout=60)
-                if l_code != 200:
-                    errors.append(f"latest/download/{m_name} 返回 HTTP {l_code}")
-                    continue
-                if l_bytes != m_bytes:
-                    if not selected or not valid_successor(l_bytes, plat, version, openssl, pub_file, tmp):
-                        errors.append(f"latest/download/{m_name} 内容与 {tag} 不一致")
-                        continue
-                    latest_note = "，当前平台已有更高版本"
-                else:
-                    latest_note = "，latest/download 200 且字节一致"
-                if selected:
-                    compat_url = f"{CNB_WEB}/{update_slug}/-/releases/download/v{version}/{bin_name}"
-                    code, binary = http_request("GET", compat_url, headers={"Accept": "*/*"}, timeout=120)
-                    if code != 200 or str(len(binary)) != meta_size or hashlib.sha256(binary).hexdigest() != meta_sha:
-                        errors.append(f"旧客户端更新下载校验失败: {bin_name}")
-                        continue
-
-            info(f"[OK] {plat}: Ed25519 验签通过 (size={meta_size}, manifest={len(m_bytes)}B{latest_note})")
-
-        # 5. 安装包签名清单（首次安装脚本在解包前校验）
-        for plat in platforms:
-            ext = ARCHIVE_EXT.get(plat, "tar.gz")
-            archive_name = f"wushang-agent-{plat}.{ext}"
-            am_name = f"wushang-agent-{plat}.archive.manifest"
-            am_url = f"{CNB_WEB}/{cnb_slug}/-/releases/download/{tag}/{am_name}"
-            a_code, a_bytes = http_request("GET", am_url, headers={"Accept": "*/*"}, timeout=60)
-            if a_code != 200:
-                errors.append(f"下载 {am_name} 失败: HTTP {a_code}")
-                continue
-            if len(a_bytes) <= 64 or len(a_bytes) > 512:
-                errors.append(f"{am_name} 长度异常 ({len(a_bytes)} bytes)")
-                continue
-            a_sig, a_meta = a_bytes[:64], a_bytes[64:]
-            try:
-                a_text = a_meta.decode("ascii")
-            except UnicodeDecodeError:
-                errors.append(f"{am_name} metadata 非 ASCII")
-                continue
-            a_parts = a_text.strip().split()
-            if len(a_parts) != 5 or a_parts[0] != "wushang-archive-v1" or a_parts[1] != plat or a_parts[2] != version:
-                errors.append(f"{am_name} metadata 不匹配: {a_text.strip()!r}")
-                continue
-            a_size, a_sha = a_parts[3], a_parts[4]
-            if sums_map and sums_map.get(archive_name) != a_sha:
-                errors.append(f"{am_name} 的 sha256 ({a_sha}) 与 SHA256SUMS 中 {archive_name} "
-                             f"({sums_map.get(archive_name)}) 不一致")
-                continue
-            a_sig_file = tmp / f"{plat}.archive.sig"
-            a_meta_file = tmp / f"{plat}.archive.meta"
-            a_sig_file.write_bytes(a_sig)
-            a_meta_file.write_bytes(a_meta)
-            a_res = run_cmd(
-                [openssl, "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub_file),
-                 "-in", str(a_meta_file), "-sigfile", str(a_sig_file)],
-                check=False,
-            )
-            if a_res.returncode != 0:
-                errors.append(f"{am_name} Ed25519 验签失败: {(a_res.stderr or a_res.stdout).strip()}")
-                continue
-            a_note = ""
-            if cnb_is_latest or selected:
-                l_url = f"{CNB_WEB}/{update_slug}/-/releases/latest/download/{am_name}"
-                l_code, l_bytes = http_request("GET", l_url, headers={"Accept": "*/*"}, timeout=60)
-                if l_code != 200:
-                    errors.append(f"latest/download/{am_name} 返回 HTTP {l_code}")
-                    continue
-                if l_bytes != a_bytes:
-                    if not selected or not valid_successor(l_bytes, plat, version, openssl, pub_file, tmp,
-                                                          magic="wushang-archive-v1", tag_name="latest-archive"):
-                        errors.append(f"latest/download/{am_name} 内容与 {tag} 不一致")
-                        continue
-                    a_note = "，当前平台已有更高版本"
-                else:
-                    a_note = "，latest/download 200 且字节一致"
-            info(f"[OK] {plat}: {am_name} Ed25519 验签通过 (size={a_size}{a_note})")
-
-    info(f"\nCNB Release   : {CNB_WEB}/{cnb_slug}/-/releases/tag/{tag}")
-    if "windows-amd64" in platforms:
-        info(f"GitHub Release: https://github.com/{gh_slug}/releases/tag/{tag}")
-    for w in warnings:
-        info(f"[提示] {w}")
-    if errors:
-        info("\n验证未通过:")
-        for e in errors:
-            info(f"  - {e}")
-        return False
-    info(f"\n[完成] {tag} 全部验证通过！")
+def verify_release(tag, slug, token):
+    platform, version = parse_tag(tag)
+    rel = get_release(slug, token, f"tags/{tag}")
+    if not rel or rel["draft"] or rel["prerelease"]:
+        die(f"未找到 GitHub 正式版 {tag}")
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for target in ([platform] if platform else PLATFORMS):
+            names = package_names(target) if platform else (*files_for(target), "SHA256SUMS")
+            for name in names:
+                (directory / name).write_bytes(download_asset(slug, tag, name))
+            check_package(directory, target, version, require_archive_manifest=bool(platform),
+                          require_attestation=bool(platform), verify_signatures=True)
+        if platform:
+            latest = get_release(slug, token, "latest")
+            feed = read_feed(slug, latest, directory)
+            if platform not in feed or version_key(feed[platform]) < version_key(version):
+                die(f"GitHub latest 未包含 {tag} 或更高版本")
+            for name in (files_for(platform)[2], archive_manifest_for(platform)):
+                blob = (directory / name).read_bytes()
+                if blob != download_asset(slug, "latest", name):
+                    die(f"GitHub latest/download/{name} 与正式版清单不一致")
+                if feed[platform] == version and blob != download_asset(slug, tag, name):
+                    die(f"{tag} 与 latest 的签名清单不一致")
+    info(f"[OK] https://github.com/{slug}/releases/tag/{tag}")
     return True
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Wushang Agent 一键发布工具（CNB 构建 Linux+OpenWrt，本机构建 Windows）"
+        description="Wushang Agent 一键发布工具（GitHub Actions 构建 Linux+OpenWrt，本机构建 Windows）"
     )
     parser.add_argument("--platform", type=str.lower, choices=["all", *ALIASES, *PLATFORMS], default="all",
                         help="指定发布平台，默认各平台独立递增并发布")
@@ -945,9 +673,9 @@ def parse_args(argv):
     parser.add_argument("--notes-file", help="从文件读取自定义 Release 说明")
     parser.add_argument("--allow-dirty", action="store_true", help="允许存在未提交的已跟踪修改（仍只提交 packaging/versions.json）")
     parser.add_argument("--allow-branch", action="store_true", help="允许在非 main 分支执行发布")
-    parser.add_argument("--timeout", type=int, default=45, help="等待 CI 超时分钟数（默认 45）")
+    parser.add_argument("--timeout", type=int, default=90, help="等待 CI 超时分钟数（默认 90）")
     parser.add_argument("--poll", type=int, default=15, help="轮询间隔秒数（默认 15）")
-    parser.add_argument("--cnb-remote", default="cnb", help="CNB git remote 名称（默认 cnb）")
+    parser.add_argument("--publish", metavar="TAG", help="从 GitHub Actions 发布已签名的平台产物")
     parser.add_argument("--gh-remote", default="origin", help="GitHub git remote 名称（默认 origin）")
     return parser.parse_args(argv)
 
@@ -985,75 +713,39 @@ def main(argv=None):
     # recovery of an existing Windows tag. The old flag remains accepted.
     args.local_windows = windows_local_policy(platform, bool(args.watch or args.verify))
 
-    cnb_slug = get_remote_slug(args.cnb_remote)
     gh_slug = get_remote_slug(args.gh_remote)
-    cnb_token = get_cnb_token()
-    gh_token = get_gh_token() if platform in (None, "windows-amd64") else None
-
+    if gh_slug != UPDATE_SLUG:
+        die(f"GitHub 远端必须对应更新仓库 {UPDATE_SLUG}")
+    gh_token = get_gh_token()
     if args.verify:
-        if not cnb_token:
-            die("缺少 CNB token（请设置 CNB_API_TOKEN/CNB_TOKEN 或配置 git credential）")
-        ok = verify_release(tag, cnb_slug, gh_slug, cnb_token, gh_token)
-        return 0 if ok else 1
-
+        return 0 if verify_release(tag, gh_slug, gh_token) else 1
+    if not gh_token and not args.dry_run:
+        die("缺少 GitHub token")
+    if args.publish:
+        tag = args.publish
+        platform, version = parse_tag(tag)
+        if platform not in (ALIASES["linux"], ALIASES["openwrt"]) or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}":
+            die("仅允许从匹配的 Linux 或 OpenWrt 标签发布")
+        notes = run_git("tag", "-l", "--format=%(contents)", tag).stdout.strip()
+        publish(gh_slug, gh_token, tag, notes or tag, REPO_ROOT / "dist" / f"v{version}")
+        return 0
     if args.watch:
-        if not cnb_token:
-            die("缺少 CNB token（请设置 CNB_API_TOKEN/CNB_TOKEN 或配置 git credential）")
-        sha_res = run_git("rev-list", "-n", "1", tag, check=False)
-        target_sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
-        if args.local_windows and not platform:
-            die("旧版统一标签仅支持监控和验签")
+        sha = run_git("rev-list", "-n", "1", tag, check=False).stdout.strip()
         if args.local_windows:
-            head_sha = run_git("rev-parse", "HEAD").stdout.strip()
-            if not target_sha or head_sha != target_sha:
-                die(f"当前 HEAD ({head_sha[:7]}) 与 {tag} ({(target_sha or '缺失')[:7]}) 不一致，拒绝本地构建")
-            win_version = versions()["windows-amd64"]
-            if win_version != version:
-                die(f"当前 packaging/versions.json 版本 ({win_version}) 与 {tag} 不一致，拒绝本地构建")
-            if not gh_token:
-                die("--local-windows 需要 GitHub token 才能上传 Windows 产物到 GitHub Release")
-            win_required = {
-                "wushang-agent-windows-amd64.zip",
-                "wushang-agent-windows-amd64.bin",
-                "wushang-agent-windows-amd64.manifest",
-                "wushang-agent-windows-amd64.archive.manifest",
-            }
-            cnb_st, cnb_rel = cnb_json("GET", f"/{cnb_slug}/-/releases/tags/{tag}", cnb_token)
-            cnb_assets = {a.get("name") for a in (cnb_rel.get("assets") or [])} if (cnb_st == 200 and isinstance(cnb_rel, dict)) else set()
-            gh_st, gh_rel = gh_json("GET", f"/repos/{gh_slug}/releases/tags/{tag}", gh_token)
-            gh_assets = {a.get("name") for a in (gh_rel.get("assets") or [])} if (gh_st == 200 and isinstance(gh_rel, dict)) else set()
-            if not (win_required <= cnb_assets and (win_required | {"SHA256SUMS"}) <= gh_assets):
-                if args.notes_file:
-                    notes = Path(args.notes_file).read_text(encoding="utf-8").strip()
-                elif args.notes is not None:
-                    notes = args.notes.strip()
-                else:
-                    tag_body_res = run_git("tag", "-l", "--format=%(contents)", tag, check=False)
-                    tag_body = tag_body_res.stdout.strip() if tag_body_res.returncode == 0 else ""
-                    if tag_body and tag_body not in {tag, version, f"Wushang Agent {tag}"}:
-                        notes = tag_body
-                    else:
-                        notes = generate_notes(tag, ref=tag)
-                if not notes:
-                    notes = f"Wushang Agent {tag}"
-                info(f"Release 说明:\n" + "\n".join("  " + ln for ln in notes.splitlines()))
-                build_sign_upload_local_windows(
-                    tag, version, notes, ["windows-amd64"], cnb_slug, gh_slug, cnb_token, gh_token
-                )
-            else:
-                info(f"[OK] {tag} 的 windows-amd64 资产在 CNB 与 GitHub 上已齐全，跳过本地构建")
-        ok = watch_release(
-            tag, cnb_slug, gh_slug, cnb_token, gh_token,
-            target_sha=target_sha, timeout_min=args.timeout, poll_sec=args.poll,
-            local_windows=args.local_windows,
-        )
-        if not ok:
+            existing = get_release(gh_slug, gh_token, f"tags/{tag}")
+            if not existing or existing["draft"]:
+                if not sha or run_git("rev-parse", "HEAD").stdout.strip() != sha or versions()[platform] != version:
+                    die(f"本机源码与 {tag} 不一致，拒绝构建")
+                if parse_porcelain_status()[0]:
+                    die("恢复发布前请清理已跟踪文件的修改")
+                notes = run_git("tag", "-l", "--format=%(contents)", tag).stdout.strip()
+                build_sign_upload_local_windows(tag, version, notes or tag, gh_slug, gh_token)
+        if not watch_release(tag, gh_slug, gh_token, sha, args.timeout, args.poll):
             return 1
-        return 0 if verify_release(tag, cnb_slug, gh_slug, cnb_token, gh_token) else 1
+        return 0 if verify_release(tag, gh_slug, gh_token) else 1
 
     # --- 标准发布流程 ---
     info("=== 预检 ===")
-    info(f"CNB remote   : {args.cnb_remote} ({cnb_slug})")
     info(f"GitHub remote: {args.gh_remote} ({gh_slug})")
 
     branch = run_git("branch", "--show-current").stdout.strip()
@@ -1076,22 +768,14 @@ def main(argv=None):
 
     info("正在同步远端引用 (fetch)...")
     run_git("fetch", "--tags", args.gh_remote)
-    run_git("fetch", "--tags", args.cnb_remote)
-    run_git("fetch", args.gh_remote, branch)
-    run_git("fetch", args.cnb_remote, branch)
+    remote = args.gh_remote
+    run_git("fetch", remote, branch)
+    cnt = run_git("rev-list", "--left-right", "--count", f"HEAD...{remote}/{branch}")
+    ahead, behind = map(int, cnt.stdout.split())
+    if behind:
+        die(f"本地 HEAD 落后 {remote}/{branch} 共 {behind} 个提交，请先同步")
+    info(f"[OK] 与 {remote}/{branch} 关系: 领先 {ahead}, 落后 0")
 
-    for remote in (args.cnb_remote, args.gh_remote):
-        cnt = run_git("rev-list", "--left-right", "--count", f"HEAD...{remote}/{branch}", check=False)
-        if cnt.returncode == 0 and cnt.stdout.strip():
-            parts = cnt.stdout.strip().split()
-            if len(parts) == 2:
-                ahead, behind = int(parts[0]), int(parts[1])
-                if behind > 0:
-                    die(f"本地 HEAD 落后 {remote}/{branch} 共 {behind} 个提交，请先 pull/rebase")
-                info(f"[OK] 与 {remote}/{branch} 关系: 领先 {ahead}, 落后 0")
-
-    if not cnb_token:
-        die("缺少 CNB token")
     if args.local_windows:
         if not gh_token or not find_openssl() or not (REPO_ROOT / ".signature" / "update-ed25519.pem").is_file():
             die("--local-windows 需要 GitHub token、OpenSSL 和签名私钥")
@@ -1113,10 +797,10 @@ def main(argv=None):
     info("\n=== 发布计划 ===")
     for plat, version in plan.items():
         tag = release_tag(plat, version)
-        if tag_exists_local(tag) or any(tag_exists_remote(r, tag) for r in (args.cnb_remote, args.gh_remote)):
+        if tag_exists_local(tag) or tag_exists_remote(remote, tag):
             die(f"标签已存在: {tag}")
         releases[tag] = (notes if notes is not None else generate_notes(tag)).strip() or f"Wushang Agent {tag}"
-        builder = "CNB" if plat != "windows-amd64" else "本地 Windows"
+        builder = "GitHub Actions" if plat != "windows-amd64" else "本地 Windows"
         info(f"{plat}  {current[plat]} -> {version}  {tag}  [{builder}]")
         info(releases[tag])
     if args.dry_run:
@@ -1135,32 +819,22 @@ def main(argv=None):
             message += "\n\nWushang-Builder: local-windows"
         run_cmd(["git", "tag", "-a", tag, "--cleanup=verbatim", "-F", "-"], input_text=message + "\n")
     target_sha = run_git("rev-parse", "HEAD").stdout.strip()
-    for remote in (args.cnb_remote, args.gh_remote):
-        run_git("push", remote, branch, capture=False)
-    for tag in releases:
-        for remote in (args.cnb_remote, args.gh_remote):
-            run_git("push", remote, f"refs/tags/{tag}", capture=False)
-        info(f"已推送 {tag}，可用 .\\release.ps1 -Watch {tag} 查看进度")
-    if args.local_windows:
-        version = plan["windows-amd64"]
-        tag = release_tag("windows-amd64", version)
-        build_sign_upload_local_windows(tag, version, releases[tag], ["windows-amd64"],
-                                        cnb_slug, gh_slug, cnb_token, gh_token)
+    run_git("push", remote, branch, capture=False)
+    # Publish local Windows first. Only then start the two parallel Actions builds.
+    for tag, notes in releases.items():
+        run_git("push", remote, f"refs/tags/{tag}", capture=False)
+        if parse_tag(tag)[0] == ALIASES["windows"]:
+            build_sign_upload_local_windows(tag, plan["windows-amd64"], notes, gh_slug, gh_token)
     if args.no_wait:
         return 0
     success = True
     for tag in releases:
-        local = args.local_windows and parse_tag(tag)[0] == "windows-amd64"
-        ok = watch_release(tag, cnb_slug, gh_slug, cnb_token, gh_token,
-                           target_sha=target_sha, timeout_min=args.timeout, poll_sec=args.poll, local_windows=local)
-        if not ok or not verify_release(tag, cnb_slug, gh_slug, cnb_token, gh_token):
+        if not watch_release(tag, gh_slug, gh_token, target_sha, args.timeout, args.poll):
             success = False
+        else:
+            verify_release(tag, gh_slug, gh_token)
     return 0 if success else 1
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        print("\n已中断。", file=sys.stderr)
-        sys.exit(130)
+    sys.exit(main())

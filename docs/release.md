@@ -4,15 +4,15 @@
 
 ## 构建分工与发布机制
 
-为缩短编译时间，先区分两个项目。**[Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译**，包括 Linux 和 Windows 包。Linux 服务器管理面板随本仓库的 Linux Agent 一起在 CNB 编译。
+三个平台统一通过 [GitHub Releases](https://github.com/CyL-Cly/wushang-agent/releases) 提供安装包和自动更新。独立的 [Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。
 
-Agent 按下表选择编译平台。三个平台的成品都会上传到 CNB Release，不能根据下载地址判断编译平台。
+| 平台 | 编译环境 | 入口 |
+| --- | --- | --- |
+| `linux-amd64` | GitHub Actions，Ubuntu 24.04 | 构建 panel-web，然后执行 `sh build.sh linux` |
+| `openwrt-25.12-arm64` | GitHub Actions，[OpenWrt SDK](../.ide/Dockerfile.openwrt) | 容器内执行 `sh build.sh openwrt` |
+| `windows-amd64` | 本机 Windows | `build.cmd` |
 
-| 平台 | 构建方 | 配置文件 / 作业 | 产物 | 发布去向 |
-| --- | --- | --- | --- | --- |
-| `linux-amd64` | CNB | [`.cnb.yml`](../.cnb.yml)（`.release-linux`，镜像 `dev-env:latest`，16C） | `.tar.gz` + `.bin` + `.manifest` | CNB Release |
-| `openwrt-25.12-arm64` | CNB | [`.cnb.yml`](../.cnb.yml)（`.release-openwrt`，镜像 `openwrt-sdk:latest`，含 OpenWrt 25.12.6 SDK） | `.tar.gz` + `.bin` + `.manifest` | CNB Release |
-| `windows-amd64` | 本机 Windows | `build.cmd` + `release.ps1` | `.zip` + `.bin` + `.manifest` | GitHub Release + CNB Release |
+[Agent release 工作流](../.github/workflows/release.yml) 可以手动选择 Linux 或 OpenWrt 试构建。手动运行仅保留三天构建产物，不签名、不发布。推送平台版本标签时才会签名和发布。
 
 ## 单平台发布
 
@@ -36,51 +36,16 @@ Agent 按下表选择编译平台。三个平台的成品都会上传到 CNB Rel
 # 接管已经推送的发布任务，或单独验收
 .\release.ps1 -Watch linux-v2.3.0
 .\release.ps1 -Verify linux-v2.3.0
-.\release.ps1 -Verify v2.2.6
+.\release.ps1 -Verify windows-v2.2.13
 ```
 
-[发布脚本](../packaging/release.py) 检查工作区、远端和标签，只提交所选平台的版本变更，从该平台上次发布生成更新说明，再把主线和平台标签推送到两个远端。只有匹配平台的正式发布任务会启动。推送主线仍按常规触发测试和 Linux 预发布。`-NoWait` 可在推送后返回，`-NotesFile` 可指定 UTF-8 更新说明。
+[发布脚本](../packaging/release.py) 只操作 GitHub 的 `origin`。需要 Python 3、OpenSSL 3、Git 和已登录的 GitHub CLI 或 `GH_TOKEN`。使用 `-NotesFile` 指定 UTF-8 更新说明，使用 `-NoWait` 跳过等待远程任务。Windows 使用本机 `.signature/update-ed25519.pem`，Linux 和 OpenWrt 的签名步骤使用仓库密钥 `RELEASE_ED25519_KEY`（PEM 的 Base64）。签名公钥必须与 Agent 内置公钥一致。
 
-Windows 始终由本机编译、测试、签名及上传（默认，无需指定 `-LocalWindows`）。GitHub Actions 不再编译任何 Windows 产物。已发布版本禁止替换资产，应发布新的补丁版本。
+全平台发布先在本机完成 Windows 构建、测试和上传，再推送 Linux 和 OpenWrt 标签。两个工作流并行编译，按顺序发布。避免另行启动并发发布。若构建失败，可在 GitHub 重新运行失败任务，再用 `-Watch` 检查结果。已发布的资产禁止替换。
 
-## 自动更新和兼容性
+## 自动更新
 
-- 每个平台的正式 Release 包含该平台安装包、程序、签名清单和 `SHA256SUMS`。单平台发布无需等待其他平台。
-- CNB 将 `stable` 设为最新正式版。首次发布时从 v2.2.6 补齐未更新的平台，此后只替换目标平台文件并汇总校验值。各客户端通过 `latest/download` 获取本平台清单。
-- 新版客户端下载对应平台标签下的程序。2.2.6 及更早版本仍使用 `download/vX.Y.Z/`，发布脚本会在该兼容地址提供相应的程序。两个平台可以在不同时间使用同一个数字版本。请保留兼容标签。
-- 发布后校验目标平台的签名、更新清单、兼容下载。Windows 还会检查 GitHub Release。`prerelease` 预发布包不参与自动更新。
-
-### 手动签名
-
-将目标平台压缩包放入 `dist/v<版本>/`，签名时指定平台。
-
-```powershell
-.\packaging\sign-release.ps1 -Version 2.2.7 -Platforms windows-amd64
-```
-
-Linux / OpenWrt 侧也可使用 [`packaging/sign-release.sh`](../packaging/sign-release.sh)。发布签名私钥仅保存在本地受保护的 `.signature/` 目录，切勿提交到仓库。
-
-## 密钥与镜像维护
-
-- **本机 Windows**：受保护的 `.signature/update-ed25519.pem` 与本机已登录的 GitHub/CNB 凭据用于签名和上传。
-- **CNB 密钥仓库**：`runner_action/key` 仓库 `main` 分支的 `wushang-agent.yml`（包含同名 `RELEASE_ED25519_KEY`）。
-- **重建 OpenWrt 交叉编译镜像**：仅在 SDK 或依赖变化时推送分支触发 `.openwrt-image`：
-
-```sh
-git push cnb main:refs/heads/ci/openwrt-image
-```
-
-- **查看 OpenWrt 流水线日志**：OpenWrt 构建与镜像流水线的 `endStages` 会将日志强制推送到 `ci/logs` 分支，可通过以下命令拉取查看：
-
-```sh
-git fetch cnb ci/logs --force
-git show FETCH_HEAD:openwrt-build.log
-```
-
-## 关键维护约束
-
-- CNB buildkit 环境中 `tar` 解压必须加 `--no-same-owner`。
-- OpenWrt 交叉链接必须在 `CMakeLists.txt` 中通过 `target_link_options` 显式传入 `-L` 和 `-Wl,-rpath-link`（`target_link_directories` 与 toolchain 文件中的 `link_directories` 会失效）。
-- OpenWrt 产物动态依赖 `libubus`、`libubox`、`libblobmsg_json` 的日期版本 SONAME，部署前需确保与目标固件 ABI 匹配。
-- 创建 CNB 草稿 Release 时必须设置 `make_latest=false`，避免抢占当前正式 `latest`。
-- 调用 CNB `verify_url` 确认上传时必须携带 `Content-Type: application/json` 与 `{}` 请求体。
+- 每次先校验安装包、可执行文件、两份 Ed25519 签名清单、SBOM、构建记录及 SHA-256，再上传草稿。草稿同时携带上次正式版中其他平台的签名清单，发布成功后设为最新正式版。
+- Agent 和安装脚本从 `releases/latest/download/` 获取对应平台的签名清单，验证签名后从 `releases/download/<平台>-v<版本>/` 获取程序或安装包。每个平台都需要在 GitHub 首次发布后才能下载。更新源失效的旧客户端需手动升级一次。
+- 国内下载使用 `https://gh-proxy.com/https://github.com/CyL-Cly/wushang-agent/releases/…`，海外优先直连。连接失败时尝试另一条路径。Dashboard 按请求 IP 的离线归属地选择安装路径，独立安装和更新可按系统时区判断。可设置环境变量 `WUSHANG_UPDATE_REGION=cn` 或 `direct` 指定首选路径。上传及 API 令牌始终只发往 GitHub。
+- OpenWrt 使用 25.12.6 armsr/armv8 SDK。更新 SDK 或依赖后重新检查目标固件的 libubus、libubox、libblobmsg_json ABI。缓存键由 Dockerfile 内容决定。

@@ -2,7 +2,7 @@
 
 [安装与使用](../README.md) · [CI 与发布](release.md) · [Linux 验证记录](linux-validation.md) · [OpenWrt 验证记录](openwrt-validation.md)
 
-**编译发布包请先看[发布指南](release.md)**。Linux（含内嵌的 `panel-web`）和 OpenWrt 用 CNB，Windows 用 GitHub Actions。独立的 [Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。
+**编译发布包请先看[发布指南](release.md)**。Linux（含内嵌的 `panel-web`）和 OpenWrt 用 GitHub Actions，Windows 在本机编译。独立的 [Go Dashboard](https://github.com/CyL-Cly/wushang-panel#从源码构建) 在本机编译。
 
 ## 从源码构建
 
@@ -18,7 +18,7 @@ Windows 和 Linux 首次构建会下载并校验 TinyXML2 11.0.0。Windows 静�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-build-env.ps1
 ```
 
-脚本检查并补装 Git、Visual Studio Build Tools、Windows SDK、CMake 和 Ninja，从 `https://cnb.cool/runner_action/wushang-agent` 克隆源码，按 `vcpkg.json` 锁定的提交准备 vcpkg，再执行 `build.cmd`。默认工作目录是 `C:\ws-build`，构建日志为 `build.log`，压缩包为 `wushang-agent\dist\wushang-agent-windows-amd64.zip`。
+脚本检查并补装 Git、Visual Studio Build Tools、Windows SDK、CMake 和 Ninja，从 `https://github.com/CyL-Cly/wushang-agent` 克隆源码，按 `vcpkg.json` 锁定的提交准备 vcpkg，再执行 `build.cmd`。默认工作目录是 `C:\ws-build`，构建日志为 `build.log`，压缩包为 `wushang-agent\dist\wushang-agent-windows-amd64.zip`。
 
 可用 `-WorkDir D:\ws-build` 指定短路径，用 `-NoMirror` 禁用默认的 GitHub 下载镜像 `gh-proxy.com`。重复执行时脚本检查源码目录和远端地址，仅做快进更新。若 vcpkg 基线变更，请用 `-VcpkgRoot` 指定新的空目录。
 

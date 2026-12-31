@@ -7,7 +7,20 @@ fail() {
   exit 1
 }
 
-base=https://cnb.cool/runner_action/wushang-agent/-/releases/latest/download
+github=https://github.com/CyL-Cly/wushang-agent/releases
+region=${WUSHANG_UPDATE_REGION:-auto}
+if [ "$region" = auto ]; then
+  zone=${TZ:-$(cat /etc/timezone 2>/dev/null || readlink /etc/localtime 2>/dev/null || true)}
+  case "$zone" in
+    *Asia/Shanghai|*Asia/Chongqing|*Asia/Harbin|*Asia/Urumqi|*PRC|CST-8) region=cn ;;
+  esac
+fi
+primary=$github
+fallback=https://gh-proxy.com/$github
+if [ "$region" = cn ]; then
+  primary=$fallback
+  fallback=$github
+fi
 platform=linux-amd64
 archive=wushang-agent-$platform.tar.gz
 manifest=wushang-agent-$platform.archive.manifest
@@ -17,9 +30,13 @@ release_pubkey='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAq5BQEbUjGyZ+h2XFjAE969nTQhdW7aWZ/HoE9CnTZJg=
 -----END PUBLIC KEY-----'
 
-download() {
+fetch_url() {
   curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 2 \
-    --connect-timeout 15 --max-time 600 "$base/$1" -o "$1"
+    --connect-timeout 15 --max-time 600 "$1" -o "$2"
+}
+
+fetch_release() {
+  fetch_url "$primary/$1/$2" "$2" || fetch_url "$fallback/$1/$2" "$2"
 }
 
 # Authenticate the archive with the pinned release key *before* anything is
@@ -41,6 +58,7 @@ verify_release() {
   case "$4" in ''|*[!0-9]*) fail '安装包大小格式错误。' ;; esac
   case "$5" in ''|*[!0-9a-f]*) fail '安装包校验值格式错误。' ;; esac
   [ "${#5}" -eq 64 ] || fail '安装包校验值格式错误。'
+  fetch_release "download/linux-v$3" "$archive"
   [ "$4" = "$(wc -c < "$archive" | tr -d ' ')" ] || fail '安装包大小与签名清单不一致。'
   [ "$5" = "$(sha256sum "$archive" | cut -d' ' -f1)" ] || fail '安装包校验值与签名清单不一致。'
 }
@@ -91,8 +109,7 @@ main() {
   trap 'exit 1' HUP INT TERM
   cd "$work"
   echo '正在下载无伤 Linux 服务器管理面板最新正式版…'
-  download "$manifest"
-  download "$archive"
+  fetch_release latest/download "$manifest"
   verify_release
   inspect_archive
 

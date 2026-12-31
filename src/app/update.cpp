@@ -1,6 +1,9 @@
 #include "update.hpp"
 #include "setup.hpp"
-#include <array>
+#include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <charconv>
 #include <curl/curl.h>
 #include <fstream>
@@ -15,7 +18,7 @@ namespace {
 constexpr char publicKey[] = "-----BEGIN PUBLIC KEY-----\n"
                              "MCowBQYDK2VwAyEAq5BQEbUjGyZ+h2XFjAE969nTQhdW7aWZ/HoE9CnTZJg=\n"
                              "-----END PUBLIC KEY-----\n";
-constexpr char base[] = "https://cnb.cool/runner_action/wushang-agent/-/releases/";
+constexpr char base[] = "https://github.com/CyL-Cly/wushang-agent/releases/";
 #if defined(_WIN32) && defined(_M_X64)
 constexpr char platform[] = "windows-amd64";
 #elif defined(OPENWRT) && defined(__aarch64__)
@@ -38,6 +41,42 @@ std::array<unsigned, 3> parse(const string &s) {
   }
   return parts;
 }
+std::atomic_bool chinaNetwork{false};
+bool useProxy() {
+  if (const char *region = std::getenv("WUSHANG_UPDATE_REGION"); region && *region)
+    return std::string_view(region) == "cn";
+  if (chinaNetwork.load())
+    return true;
+#ifdef _WIN32
+  DYNAMIC_TIME_ZONE_INFORMATION zone{};
+  return GetDynamicTimeZoneInformation(&zone) != TIME_ZONE_ID_INVALID &&
+         std::wstring_view(zone.TimeZoneKeyName) == L"China Standard Time";
+#else
+  const auto domestic = [](std::string_view zone) {
+    return zone == "Asia/Shanghai" || zone == "Asia/Chongqing" || zone == "Asia/Harbin" ||
+           zone == "Asia/Urumqi" || zone == "PRC" || zone == "CST-8";
+  };
+  if (const char *tz = std::getenv("TZ"); tz && *tz)
+    return domestic(tz);
+  string zone;
+  if (std::ifstream("/etc/timezone") >> zone && domestic(zone))
+    return true;
+  std::error_code ec;
+  const auto target = fs::read_symlink("/etc/localtime", ec).string();
+  const auto pos = target.find("zoneinfo/");
+  return pos != string::npos && domestic(target.substr(pos + 9));
+#endif
+}
+
+template <typename Fetch>
+auto fetchRelease(const string &path, Fetch fetch) {
+  const auto urls = downloadUrls(path, useProxy());
+  try {
+    return fetch(urls[0]);
+  } catch (const std::runtime_error &) {
+    return fetch(urls[1]);
+  }
+}
 struct Buffer {
   string bytes;
   size_t limit;
@@ -53,13 +92,12 @@ size_t receive(char *data, size_t a, size_t b, void *ctx) noexcept {
     return 0;
   }
 }
-string get(const string &path, size_t limit, long timeout = 120) {
+string get(const string &url, size_t limit, long timeout) {
   Buffer buffer{{}, limit};
   std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
   auto c = handle.get();
   if (!c)
     throw std::runtime_error("curl init failed");
-  const auto url = base + path;
   curl_easy_setopt(c, CURLOPT_URL, url.c_str());
   curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
   curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
@@ -74,11 +112,17 @@ string get(const string &path, size_t limit, long timeout = 120) {
   long status = 0;
   const auto rc = curl_easy_perform(c);
   if (rc != CURLE_OK || curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200)
-    throw std::runtime_error("CNB download failed: " + string(curl_easy_strerror(rc)) + " HTTP " +
+    throw std::runtime_error("GitHub download failed: " + string(curl_easy_strerror(rc)) + " HTTP " +
                              std::to_string(status));
   return std::move(buffer.bytes);
 }
 } // namespace
+void setChinaNetwork(bool china) { chinaNetwork = china; }
+std::array<string, 2> downloadUrls(const string &path, bool china) {
+  const auto direct = base + path;
+  const auto proxy = "https://gh-proxy.com/" + direct;
+  return china ? std::array{proxy, direct} : std::array{direct, proxy};
+}
 bool newer(const string &candidate, const string &current) { return parse(candidate) > parse(current); }
 Release verify(const string &envelope, const string &expected) {
   if (envelope.size() <= 64 || envelope.size() > 512)
@@ -90,7 +134,7 @@ Release verify(const string &envelope, const string &expected) {
   auto bytes = reinterpret_cast<const unsigned char *>(envelope.data());
   if (!ctx || !key || EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
       EVP_DigestVerify(ctx.get(), bytes, 64, bytes + 64, envelope.size() - 64) != 1)
-    throw std::runtime_error("invalid CNB release signature");
+    throw std::runtime_error("invalid GitHub release signature");
   std::istringstream in(envelope.substr(64));
   string magic, target, extra;
   Release r;
@@ -118,7 +162,7 @@ Release latest(long timeout) {
   if (!*platform)
     throw std::runtime_error("unsupported update platform");
   const auto path = string("latest/download/wushang-agent-") + platform + ".manifest";
-  return verify(get(path, 512, timeout), platform);
+  return fetchRelease(path, [&](const string &url) { return verify(get(url, 512, timeout), platform); });
 }
 static string releaseTag(const string &version) {
   if (!newer(version, "2.2.6"))
@@ -126,18 +170,20 @@ static string releaseTag(const string &version) {
   const string name = platform;
   return name.substr(0, name.find('-')) + "-v" + version;
 }
-string download(const Release &release, long timeout) {
+static string binaryPath(const Release &release) {
   if (!*platform)
     throw std::runtime_error("unsupported update platform");
-  const auto stem = string("wushang-agent-") + platform;
-  const auto data = get("download/" + releaseTag(release.version) + "/" + stem + ".bin", release.size, timeout);
-  if (!matches(release, data))
-    throw std::runtime_error("update checksum mismatch");
-  return data;
+  return "download/" + releaseTag(release.version) + "/wushang-agent-" + platform + ".bin";
 }
-void downloadToFile(const Release &release, const fs::path &dest, long timeout) {
-  if (!*platform)
-    throw std::runtime_error("unsupported update platform");
+string download(const Release &release, long timeout) {
+  return fetchRelease(binaryPath(release), [&](const string &url) {
+    auto data = get(url, release.size, timeout);
+    if (!matches(release, data))
+      throw std::runtime_error("update checksum mismatch");
+    return data;
+  });
+}
+static void downloadFile(const string &url, const Release &release, const fs::path &dest, long timeout) {
   struct FileSink {
     std::ofstream out;
     EVP_MD_CTX *md = nullptr;
@@ -178,8 +224,6 @@ void downloadToFile(const Release &release, const fs::path &dest, long timeout) 
       return 0;
     }
   };
-  const auto stem = string("wushang-agent-") + platform;
-  const auto url = string(base) + "download/" + releaseTag(release.version) + "/" + stem + ".bin";
   std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
   auto cleanupFail = [&](const string &msg) {
     EVP_MD_CTX_free(sink.md);
@@ -204,7 +248,7 @@ void downloadToFile(const Release &release, const fs::path &dest, long timeout) 
   long status = 0;
   const auto rc = curl_easy_perform(c);
   if (rc != CURLE_OK || curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200 || sink.failed)
-    cleanupFail("CNB download failed: " + string(curl_easy_strerror(rc)) + " HTTP " + std::to_string(status));
+    cleanupFail("GitHub download failed: " + string(curl_easy_strerror(rc)) + " HTTP " + std::to_string(status));
   sink.out.close();
   if (!sink.out || sink.received != release.size)
     cleanupFail("update size mismatch");
@@ -224,6 +268,9 @@ void downloadToFile(const Release &release, const fs::path &dest, long timeout) 
     fs::remove(dest, ec);
     throw std::runtime_error("update checksum mismatch");
   }
+}
+void downloadToFile(const Release &release, const fs::path &dest, long timeout) {
+  fetchRelease(binaryPath(release), [&](const string &url) { downloadFile(url, release, dest, timeout); });
 }
 string releaseUrl(const string &version) {
   return string(base) + "tag/" + releaseTag(version);
