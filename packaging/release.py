@@ -20,6 +20,8 @@ from platform_versions import (ALIASES, LAST_SHARED, PLATFORMS, SEMVER_RE, VERSI
 
 GH_API = os.environ.get("GITHUB_API", "https://api.github.com")
 UPDATE_SLUG = "CyL-Cly/wushang-agent"
+# Allow the full 120-minute build plus signing and verification.
+DEFAULT_TIMEOUT_MIN = 135
 ARCHIVE_EXT = {"windows-amd64": "zip"}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -344,7 +346,7 @@ def fetch_gh_run_state(gh_slug, tag, token, target_sha=None):
     }, ""
 
 
-def watch_release(tag, slug, token, target_sha=None, timeout_min=90, poll_sec=15):
+def watch_release(tag, slug, token, target_sha=None, timeout_min=DEFAULT_TIMEOUT_MIN, poll_sec=15):
     platform, _ = parse_tag(tag)
     if platform in (None, "windows-amd64"):
         return True
@@ -673,7 +675,7 @@ def parse_args(argv):
     parser.add_argument("--notes-file", help="从文件读取自定义 Release 说明")
     parser.add_argument("--allow-dirty", action="store_true", help="允许存在未提交的已跟踪修改（仍只提交 packaging/versions.json）")
     parser.add_argument("--allow-branch", action="store_true", help="允许在非 main 分支执行发布")
-    parser.add_argument("--timeout", type=int, default=90, help="等待 CI 超时分钟数（默认 90）")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_MIN, help="等待 CI 超时分钟数（默认 %(default)s）")
     parser.add_argument("--poll", type=int, default=15, help="轮询间隔秒数（默认 15）")
     parser.add_argument("--publish", metavar="TAG", help="从 GitHub Actions 发布已签名的平台产物")
     parser.add_argument("--gh-remote", default="origin", help="GitHub git remote 名称（默认 origin）")

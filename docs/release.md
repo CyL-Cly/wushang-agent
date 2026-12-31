@@ -39,7 +39,7 @@
 .\release.ps1 -Verify windows-v2.2.13
 ```
 
-[发布脚本](../packaging/release.py) 只操作 GitHub 的 `origin`。需要 Python 3、OpenSSL 3、Git 和已登录的 GitHub CLI 或 `GH_TOKEN`。使用 `-NotesFile` 指定 UTF-8 更新说明，使用 `-NoWait` 跳过等待远程任务。Windows 使用本机 `.signature/update-ed25519.pem`，Linux 和 OpenWrt 的签名步骤使用仓库密钥 `RELEASE_ED25519_KEY`（PEM 的 Base64）。签名公钥必须与 Agent 内置公钥一致。
+[发布脚本](../packaging/release.py) 只操作 GitHub 的 `origin`。需要 Python 3、OpenSSL 3、Git 和已登录的 GitHub CLI 或 `GH_TOKEN`。使用 `-NotesFile` 指定 UTF-8 更新说明，使用 `-NoWait` 跳过等待远程任务。默认等待 135 分钟，可用 `-Timeout` 调整。OpenWrt 在首次构建或缓存失效时会重建 SDK。Windows 使用本机 `.signature/update-ed25519.pem`，Linux 和 OpenWrt 的签名步骤使用仓库密钥 `RELEASE_ED25519_KEY`（PEM 的 Base64）。签名公钥必须与 Agent 内置公钥一致。
 
 全平台发布先在本机完成 Windows 构建、测试和上传，再推送 Linux 和 OpenWrt 标签。两个工作流并行编译，按顺序发布。避免另行启动并发发布。若构建失败，可在 GitHub 重新运行失败任务，再用 `-Watch` 检查结果。已发布的资产禁止替换。
 
