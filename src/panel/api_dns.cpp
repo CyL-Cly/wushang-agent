@@ -1100,6 +1100,7 @@ Response dnsCertsIssue(Request &req) {
       tasks.push(skip);
       continue;
     }
+    opt.renewal = covered && !base.force;
     auto task = startCertTask("申请泛域名证书 " + domain, opt, req);
     tasks.push(taskToJson(*task));
   }
@@ -1137,6 +1138,7 @@ Response dnsCertsRenew(Request &req) {
     std::string prevCa = ssl::normalizeCa(rows[0].get("acme_ca", "letsencrypt"));
     ssl::IssueOptions opt;
     opt.domain = rows[0].get("domain");
+    opt.renewal = true;
     opt.accountId = rows[0].get("account_id");
     check(!opt.accountId.empty() && opt.accountId != "0", "证书 " + opt.domain + " 没有关联的 DNS 账号");
     opt.ca = hasCaOverride ? caOverride : prevCa;
@@ -1599,10 +1601,11 @@ void resetInterruptedCerts() {
       }
     }
     if (active) continue;
-    db().insert("UPDATE dns_certs SET status='failed',message='签发任务被中断，可重新发起' WHERE domain=?", {domain});
-    db().insert("UPDATE acme_orders SET status='interrupted',last_error='任务被中断',updated=? WHERE domain=? AND "
-                "status IN ('pending','issuing')",
-                {std::to_string(util::nowSec()), domain});
+    db().transaction([&] {
+      db().insert("UPDATE dns_certs SET status='failed',message='签发任务被中断，可重新发起' WHERE domain=? AND status='issuing'",
+                  {domain});
+      if (db().changes() > 0) ssl::orders::update(0, domain, "interrupted", "任务被中断", util::nowSec());
+    });
   }
 }
 

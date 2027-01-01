@@ -3,6 +3,7 @@
 // sites and renewal scheduling.
 #include "cert.hpp"
 #include "tasks/tasks.hpp"
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct IssueOptions {
   bool staging = false;
   bool force = false;     // explicit re-issuance; never set by the automatic paths
   bool applySites = true; // deploy to matching sites after a successful issuance
+  bool renewal = false;
 
   std::string contactEmail() const { return email.empty() ? "admin@" + domain : email; }
 };
@@ -60,6 +62,12 @@ std::string issueOptionsError(const IssueOptions &opt);
 bool isAcmeRateLimit(const std::string &line);
 Json issuePayload(const IssueOptions &opt);
 IssueOptions issueFromPayload(const Json &payload);
+
+// One order per task run. Only recovery may lack the original order id.
+namespace orders {
+int64_t create(const IssueOptions &opt, int64_t now);
+void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now);
+} // namespace orders
 
 // acme.sh locations. Staging and production use separate homes so a test
 // certificate can never end up in the production store.

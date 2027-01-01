@@ -20,6 +20,32 @@ namespace fs = std::filesystem;
 
 namespace panel::ssl {
 
+namespace orders {
+
+int64_t create(const IssueOptions &opt, int64_t now) {
+  const auto stamp = std::to_string(now);
+  return db().insert("INSERT INTO acme_orders(domain,account_id,kind,status,staging,attempts,last_error,next_retry,"
+                     "created,updated) VALUES(?,?,?,'pending',?,0,'',0,?,?)",
+                     {opt.domain, opt.accountId, opt.renewal ? "renew" : "issue", opt.staging ? "1" : "0", stamp, stamp});
+}
+
+void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now) {
+  // A task retry creates a new order. A CA retry within this run starts another attempt on the same order.
+  const auto increment = status == "issuing" ? "1" : "0";
+  if (orderId == 0) {
+    // Select and update atomically. Never fall back from a stale, nonzero id.
+    db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=? WHERE id=("
+                "SELECT id FROM acme_orders WHERE domain=? AND status IN ('pending','issuing') ORDER BY id DESC LIMIT 1)",
+                {status, error, increment, std::to_string(now), domain});
+    return;
+  }
+  db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=? "
+              "WHERE id=? AND domain=? AND status IN ('pending','issuing')",
+              {status, error, increment, std::to_string(now), std::to_string(orderId), domain});
+}
+
+} // namespace orders
+
 namespace {
 
 constexpr int kMaxParallel = 2;
@@ -70,18 +96,17 @@ std::vector<std::string> siteHosts(const std::string &domainsJson) {
   return out;
 }
 
-void upsertCertRow(const IssueOptions &opt, const std::string &status, const std::string &message) {
-  std::string ca = normalizeCa(opt.ca);
-  db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
-              "auto_renew,created,staging,acme_ca) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
-              "account_id=excluded.account_id,status=excluded.status,message=excluded.message,"
-              "cert_path=excluded.cert_path,key_path=excluded.key_path",
-              {opt.domain, opt.accountId, "", status, message, currentCertPath(opt.domain), currentKeyPath(opt.domain),
-               "0", "0", "1", std::to_string(util::nowSec()), opt.staging ? "1" : "0", ca});
-  db().insert("INSERT INTO acme_orders(domain,account_id,kind,status,staging,attempts,last_error,next_retry,created,"
-              "updated) VALUES(?,?,?,?,?,1,?,0,?,?)",
-              {opt.domain, opt.accountId, status == "issuing" ? "issue" : "renew", status,
-               opt.staging ? "1" : "0", message, std::to_string(util::nowSec()), std::to_string(util::nowSec())});
+int64_t upsertCertRow(const IssueOptions &opt) {
+  return db().transaction([&] {
+    const auto now = util::nowSec();
+    db().insert("INSERT INTO dns_certs(domain,account_id,provider,status,message,cert_path,key_path,issued,expires,"
+                "auto_renew,created,staging,acme_ca) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
+                "account_id=excluded.account_id,status=excluded.status,message=excluded.message,"
+                "cert_path=excluded.cert_path,key_path=excluded.key_path",
+                {opt.domain, opt.accountId, "", "issuing", "", currentCertPath(opt.domain), currentKeyPath(opt.domain),
+                 "0", "0", "1", std::to_string(now), opt.staging ? "1" : "0", opt.ca});
+    return orders::create(opt, now);
+  });
 }
 
 int64_t certIdOf(const std::string &domain) {
@@ -94,13 +119,14 @@ void recordRenewal(const std::string &domain, const std::string &result, const s
               {std::to_string(certIdOf(domain)), std::to_string(util::nowSec()), result, message});
 }
 
-void failCertRow(const std::string &domain, const std::string &message) {
-  int64_t now = util::nowSec();
-  db().insert("UPDATE dns_certs SET status='failed',message=?,last_renew=?,last_renew_result='failed' WHERE domain=?",
-              {message, std::to_string(now), domain});
-  db().insert("UPDATE acme_orders SET status='failed',last_error=?,updated=? WHERE domain=?",
-              {message, std::to_string(now), domain});
-  recordRenewal(domain, "failed", message);
+void failCertRow(int64_t orderId, const std::string &domain, const std::string &message) {
+  db().transaction([&] {
+    const auto now = util::nowSec();
+    db().insert("UPDATE dns_certs SET status='failed',message=?,last_renew=?,last_renew_result='failed' WHERE domain=?",
+                {message, std::to_string(now), domain});
+    orders::update(orderId, domain, "failed", message, now);
+    recordRenewal(domain, "failed", message);
+  });
 }
 
 std::string versionNumber(const std::string &version) {
@@ -117,7 +143,7 @@ void appendAlert(const std::string &line) {
   if (out.good()) out << line << "\n";
 }
 
-void finishCertRow(const IssueOptions &opt, const CertInfo &info, const std::string &version) {
+void finishCertRow(int64_t orderId, const IssueOptions &opt, const CertInfo &info, const std::string &version) {
   const auto &domain = opt.domain;
   int64_t now = util::nowSec();
   int64_t lifetime = info.notAfter - info.notBefore;
@@ -127,20 +153,22 @@ void finishCertRow(const IssueOptions &opt, const CertInfo &info, const std::str
     if (!san.empty()) san += ", ";
     san += s;
   }
-  db().insert("UPDATE dns_certs SET status='issued',message='',acme_ca=?,staging=?,issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
-              "algorithm=?,next_renew=?,last_renew=?,last_renew_result='success',last_alert=0 WHERE domain=?",
-              {opt.ca, opt.staging ? "1" : "0", std::to_string(now), std::to_string(info.notAfter), san, info.issuer, info.fingerprint, info.algorithm,
-               std::to_string(nextRenew), std::to_string(now), domain});
   // The numeric version column is unique per certificate; the directory name is
   // kept next to it.
   std::string digits = versionNumber(version);
-  db().insert("INSERT OR REPLACE INTO certificate_versions(cert_id,version,cert_path,key_path,issued,expires,san,"
-              "issuer,fingerprint,created,domain,version_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-              {std::to_string(certIdOf(domain)), digits, currentCertPath(domain), currentKeyPath(domain),
-               std::to_string(info.notBefore), std::to_string(info.notAfter), san, info.issuer, info.fingerprint,
-               std::to_string(now), domain, version});
-  db().insert("UPDATE acme_orders SET status='success',updated=?,last_error='' WHERE domain=?", {std::to_string(now), domain});
-  recordRenewal(domain, "success", "版本 " + version);
+  db().transaction([&] {
+    db().insert("UPDATE dns_certs SET status='issued',message='',acme_ca=?,staging=?,issued=?,expires=?,san=?,issuer=?,fingerprint=?,"
+                "algorithm=?,next_renew=?,last_renew=?,last_renew_result='success',last_alert=0 WHERE domain=?",
+                {opt.ca, opt.staging ? "1" : "0", std::to_string(now), std::to_string(info.notAfter), san, info.issuer,
+                 info.fingerprint, info.algorithm, std::to_string(nextRenew), std::to_string(now), domain});
+    db().insert("INSERT OR REPLACE INTO certificate_versions(cert_id,version,cert_path,key_path,issued,expires,san,"
+                "issuer,fingerprint,created,domain,version_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                {std::to_string(certIdOf(domain)), digits, currentCertPath(domain), currentKeyPath(domain),
+                 std::to_string(info.notBefore), std::to_string(info.notAfter), san, info.issuer, info.fingerprint,
+                 std::to_string(now), domain, version});
+    orders::update(orderId, domain, "success", "", now);
+    recordRenewal(domain, "success", "版本 " + version);
+  });
   pruneVersions(domain, 5);
 }
 
@@ -499,6 +527,7 @@ Json issuePayload(const IssueOptions &opt) {
   p["staging"] = opt.staging;
   p["force"] = opt.force;
   p["apply_sites"] = opt.applySites;
+  if (opt.renewal) p["renewal"] = true;
   return p;
 }
 
@@ -512,6 +541,7 @@ IssueOptions issueFromPayload(const Json &p) {
   opt.staging = p.at("staging").asBool();
   opt.force = p.at("force").asBool();
   opt.applySites = p.at("apply_sites").asBool(true);
+  opt.renewal = p.at("renewal").asBool();
   return opt;
 }
 
@@ -537,12 +567,12 @@ int issueDomain(Task &task, const IssueOptions &requested) {
     task.append("DNS 插件配置无效");
     return 1;
   }
-  upsertCertRow(opt, "issuing", "");
+  const int64_t orderId = upsertCertRow(opt);
   task.append("==== 申请证书：" + opt.domain + " 与 *." + opt.domain + "（" + p->name + "）====");
   Slot slot; // at most two certificate tasks run at the same time
   if (task.cancel.load()) {
     task.append("任务已取消");
-    failCertRow(opt.domain, "任务已取消");
+    failCertRow(orderId, opt.domain, "任务已取消");
     return 1;
   }
   std::string outDir = dataDir() + "/acme-out/" + opt.domain + "-" + std::to_string(util::nowSec());
@@ -550,24 +580,30 @@ int issueDomain(Task &task, const IssueOptions &requested) {
   std::string err;
   if (opt.ca == "google" && !registerGoogleAccount({}, opt.contactEmail(), err)) {
     task.append(err);
-    failCertRow(opt.domain, err);
+    failCertRow(orderId, opt.domain, err);
     return 1;
   }
   util::mkdirp(outDir);
   bool limited = false;
+  std::string attemptError;
   auto attempt = [&]() {
     task.append("[面板] ACME 签发服务：" + opt.ca + (opt.staging ? "（测试）" : ""));
     if (!util::writeFileAtomic(scriptPath, buildIssueScript(*p, cred, opt, outDir), 0700, &err)) {
-      task.append("无法写入签发脚本：" + err);
+      attemptError = "无法写入签发脚本：" + err;
+      task.append(attemptError);
       return 1;
     }
+    struct Cleanup {
+      const std::string &path;
+      ~Cleanup() { ::unlink(path.c_str()); }
+    } cleanup{scriptPath};
+    orders::update(orderId, opt.domain, "issuing", "", util::nowSec());
     // Only inspect this attempt's output, never a previous task retry's log.
     int rc = util::runStream("bash " + util::shellEscapeArg(scriptPath), [&](const std::string &line) {
       if (isAcmeRateLimit(line)) limited = true;
       task.append(line);
     }, [&](pid_t pid) { task.pid->store(int(pid)); }, 1800, &task.cancel);
     task.pid->store(0);
-    ::unlink(scriptPath.c_str());
     return rc;
   };
   int rc = attempt();
@@ -579,7 +615,9 @@ int issueDomain(Task &task, const IssueOptions &requested) {
   std::error_code ec;
   bool issued = rc == 0 && util::exists(outDir + "/fullchain.pem") && util::exists(outDir + "/privkey.pem");
   if (!issued) {
-    failCertRow(opt.domain, "签发失败（退出码 " + std::to_string(rc) + "），详见任务日志");
+    if (task.cancel.load()) attemptError = "任务已取消";
+    if (attemptError.empty()) attemptError = "签发失败（退出码 " + std::to_string(rc) + "），详见任务日志";
+    failCertRow(orderId, opt.domain, attemptError);
     task.append("[面板] " + opt.domain + " 签发失败");
     fs::remove_all(outDir, ec);
     return 1;
@@ -587,32 +625,32 @@ int issueDomain(Task &task, const IssueOptions &requested) {
   // Verify chain, key match and coverage before the certificate becomes active.
   CertInfo info = readCertInfo(outDir + "/fullchain.pem");
   if (!info.valid) {
-    failCertRow(opt.domain, "证书解析失败");
+    failCertRow(orderId, opt.domain, "证书解析失败");
     task.append("[面板] 证书解析失败");
     fs::remove_all(outDir, ec);
     return 1;
   }
   if (!keyMatchesCert(outDir + "/fullchain.pem", outDir + "/privkey.pem")) {
-    failCertRow(opt.domain, "证书与私钥不匹配");
+    failCertRow(orderId, opt.domain, "证书与私钥不匹配");
     task.append("[面板] 证书与私钥不匹配");
     fs::remove_all(outDir, ec);
     return 1;
   }
   if (!certCoversHost(info, opt.domain) || !certHasWildcard(info, opt.domain)) {
-    failCertRow(opt.domain, "证书未同时覆盖主域名与泛域名");
+    failCertRow(orderId, opt.domain, "证书未同时覆盖主域名与泛域名");
     task.append("[面板] 证书未同时覆盖主域名与泛域名");
     fs::remove_all(outDir, ec);
     return 1;
   }
   std::string version;
   if (!installVersion(opt.domain, outDir + "/fullchain.pem", outDir + "/privkey.pem", version, err)) {
-    failCertRow(opt.domain, err);
+    failCertRow(orderId, opt.domain, err);
     task.append("[面板] 写入证书版本失败：" + err);
     fs::remove_all(outDir, ec);
     return 1;
   }
   fs::remove_all(outDir, ec);
-  finishCertRow(opt, info, version);
+  finishCertRow(orderId, opt, info, version);
   task.append("[面板] 证书已签发并切换到版本 " + version + "，到期时间 " + util::formatLocal(info.notAfter) +
               "，指纹 " + info.fingerprint);
   if (opt.applySites) {
@@ -850,6 +888,7 @@ int planAutoIssue(const std::string &accountId, const std::string &user, std::ve
     std::string rowCa = util::trim(r.get("acme_ca"));
     opt.ca = rowCa.empty() ? fallbackCa : normalizeCa(rowCa);
     opt.staging = r.getInt("staging") == 1;
+    opt.renewal = renew;
     TaskOptions topt;
     topt.lockKey = "cert:" + domain; // one issuance per domain at a time
     topt.payload = issuePayload(opt).dump();
@@ -935,6 +974,7 @@ void runRenewalPass(int64_t &lastScan) {
         opt.email = getSetting("dns_acme_email", "");
         opt.ca = normalizeCa(row.get("acme_ca", "letsencrypt"));
         opt.staging = row.getInt("staging") == 1;
+        opt.renewal = true;
         TaskOptions topt;
         topt.lockKey = "cert:" + domain;
         topt.payload = issuePayload(opt).dump();

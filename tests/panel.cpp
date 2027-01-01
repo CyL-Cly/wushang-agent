@@ -923,6 +923,15 @@ std::string sslTestRoot() {
   return root;
 }
 
+void expectAcmeOrder(int64_t id, const std::string &status, const std::string &error, int attempts, int64_t updated) {
+  auto rows = db().query("SELECT status,last_error,attempts,updated FROM acme_orders WHERE id=?", {std::to_string(id)});
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows[0].get("status"), status);
+  EXPECT_EQ(rows[0].get("last_error"), error);
+  EXPECT_EQ(rows[0].getInt("attempts"), attempts);
+  EXPECT_EQ(rows[0].getInt("updated"), updated);
+}
+
 } // namespace
 
 TEST(PanelSsl, ZeroSslContactAndTaskRecovery) {
@@ -936,12 +945,84 @@ TEST(PanelSsl, ZeroSslContactAndTaskRecovery) {
   EXPECT_EQ(restored.email, "admin@second.example.org");
   EXPECT_EQ(restored.ca, "zerossl");
   EXPECT_FALSE(restored.force);
+  EXPECT_FALSE(restored.renewal);
+  opt.renewal = true;
+  EXPECT_TRUE(ssl::issueFromPayload(ssl::issuePayload(opt)).renewal);
   EXPECT_TRUE(ssl::issueOptionsError(restored).empty());
   restored.staging = true;
   EXPECT_FALSE(ssl::issueOptionsError(restored).empty());
   opt.email = "ops@example.org";
   EXPECT_EQ(ssl::issuePayload(opt).at("email").str(), opt.email);
   EXPECT_EQ(ssl::issueFromPayload(Json::object()).ca, "letsencrypt");
+}
+
+TEST(PanelSsl, AcmeOrdersPreserveErrorsAttemptsAndTimestampsAcrossRuns) {
+  ensureDb();
+  ssl::IssueOptions opt;
+  opt.domain = "history.example.test";
+  opt.accountId = "42";
+  opt.renewal = true;
+  const auto first = ssl::orders::create(opt, 100);
+  ASSERT_GT(first, 0);
+  ssl::orders::update(first, opt.domain, "issuing", "", 101);
+  ssl::orders::update(first, opt.domain, "failed", "DNS timeout", 102);
+
+  const auto second = ssl::orders::create(opt, 200);
+  ASSERT_GT(second, first);
+  ssl::orders::update(second, opt.domain, "issuing", "", 201);
+  ssl::orders::update(second, opt.domain, "failed", "authorization expired", 202);
+
+  const auto third = ssl::orders::create(opt, 300);
+  ASSERT_GT(third, second);
+  expectAcmeOrder(third, "pending", "", 0, 300);
+  ssl::orders::update(third, opt.domain, "issuing", "", 301);
+  // A rate limit switches CA within this run, without creating a fourth order.
+  ssl::orders::update(third, opt.domain, "issuing", "", 302);
+  expectAcmeOrder(third, "issuing", "", 2, 302);
+  ssl::orders::update(third, opt.domain, "success", "", 303);
+
+  expectAcmeOrder(first, "failed", "DNS timeout", 1, 102);
+  expectAcmeOrder(second, "failed", "authorization expired", 1, 202);
+  expectAcmeOrder(third, "success", "", 2, 303);
+  auto rows = db().query("SELECT kind,created FROM acme_orders WHERE domain=? AND id>=? ORDER BY id",
+                         {opt.domain, std::to_string(first)});
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].get("kind"), "renew");
+  EXPECT_EQ(rows[2].getInt("created"), 300);
+}
+
+TEST(PanelSsl, AcmeOrderFallbackOnlyClosesLatestActiveOrder) {
+  ensureDb();
+  ssl::IssueOptions opt;
+  opt.domain = "fallback.example.test";
+  opt.accountId = "42";
+  const auto older = ssl::orders::create(opt, 100);
+  const auto latest = ssl::orders::create(opt, 200);
+  ssl::orders::update(latest, opt.domain, "issuing", "", 201);
+  // An explicit id wins even when another order was created more recently.
+  ssl::orders::update(older, opt.domain, "issuing", "", 202);
+  const auto done = ssl::orders::create(opt, 300);
+  ssl::orders::update(done, opt.domain, "issuing", "", 301);
+  ssl::orders::update(done, opt.domain, "success", "", 302);
+  ssl::IssueOptions other = opt;
+  other.domain = "other.example.test";
+  const auto foreign = ssl::orders::create(other, 400);
+
+  // Stale and mismatched ids must never be redirected to an active order.
+  ssl::orders::update(done, opt.domain, "failed", "late failure", 500);
+  ssl::orders::update(foreign, opt.domain, "failed", "wrong domain", 501);
+  ssl::orders::update(0, opt.domain, "failed", "timeout", 502);
+  expectAcmeOrder(older, "issuing", "", 1, 202);
+  expectAcmeOrder(latest, "failed", "timeout", 1, 502);
+
+  ssl::orders::update(0, opt.domain, "interrupted", "restart", 503);
+  ssl::orders::update(0, opt.domain, "success", "", 504);
+  expectAcmeOrder(older, "interrupted", "restart", 1, 503);
+  expectAcmeOrder(latest, "failed", "timeout", 1, 502);
+  expectAcmeOrder(done, "success", "", 1, 302);
+  expectAcmeOrder(foreign, "pending", "", 0, 400);
+  ssl::orders::update(0, other.domain, "failed", "cancelled before start", 505);
+  expectAcmeOrder(foreign, "failed", "cancelled before start", 0, 505);
 }
 
 TEST(PanelSsl, DetectsAcmeLimitsWithoutMatchingDnsErrors) {
