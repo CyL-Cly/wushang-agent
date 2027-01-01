@@ -90,8 +90,10 @@ bool Db::open(const std::string &path, std::string &err) {
     std::string mode;
     for (const auto &row : query("PRAGMA journal_mode=WAL;")) mode = util::lower(row.get("journal_mode"));
     if (mode == "wal") exec("PRAGMA synchronous=NORMAL;");
+    // Keep room for 200 typical 4 KiB pages. Reclaim larger WALs on reuse
+    // after readers release their snapshots, without a blocking checkpoint.
     exec("PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint=200; "
-         "PRAGMA journal_size_limit=67108864; PRAGMA mmap_size=0;");
+         "PRAGMA journal_size_limit=1048576; PRAGMA mmap_size=0;");
   } catch (const std::exception &e) {
     err = e.what();
     if (db_) {
@@ -130,8 +132,8 @@ void Db::close() {
 }
 
 bool Db::checkpointWal() {
-  std::lock_guard lock(mu_);
-  if (!db_ || sqlite3_get_autocommit(db_) == 0) return false;
+  std::unique_lock lock(mu_, std::try_to_lock);
+  if (!lock || !db_ || sqlite3_get_autocommit(db_) == 0) return false;
   int logFrames = -1, checkpointed = -1;
   return sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointed) ==
          SQLITE_OK;

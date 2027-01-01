@@ -344,6 +344,7 @@ CREATE INDEX IF NOT EXISTS idx_dns_certs_status ON dns_certs(status);
     {15, "certificate-acme-ca", ""},
     {16, "login-account-index", "CREATE INDEX IF NOT EXISTS idx_login_events_user ON login_events(user,ok,t)"},
     {17, "dns-records-enhancements", ""},
+    {18, "monitor-time-index", "CREATE INDEX IF NOT EXISTS idx_monitor_t ON monitor(t)"},
 };
 
 std::string quoted(const std::string &s) { return "'" + util::replaceAll(s, "'", "''") + "'"; }

@@ -70,6 +70,7 @@ constexpr size_t kMaxTabs = 32;
 constexpr int kActiveIntervalSec = 1;
 constexpr int kIdleIntervalSec = 15;
 constexpr size_t kFlushBatchSize = 4;
+constexpr int64_t kWalCheckpointIntervalSec = 60;
 
 std::mutex g_mu;
 Snap g_last;
@@ -417,6 +418,17 @@ double cpuUsage() {
   return usage;
 }
 
+void maybeCheckpointMonitorWal() {
+  const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+  int64_t now = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+  int64_t prev = g_lastMonitorWalCheckpoint.load(std::memory_order_relaxed);
+  if (prev && now - prev < kWalCheckpointIntervalSec) return;
+  if (!g_lastMonitorWalCheckpoint.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+  // A busy handle can skip this pass. Let the next flush retry.
+  if (!db().checkpointWal())
+    g_lastMonitorWalCheckpoint.compare_exchange_strong(now, prev, std::memory_order_relaxed);
+}
+
 void flushMonitorBufferLocked(std::vector<MonitorRecord> &batch) {
   if (batch.empty()) return;
   bool committed = false;
@@ -433,16 +445,7 @@ void flushMonitorBufferLocked(std::vector<MonitorRecord> &batch) {
   } catch (...) {
   }
   batch.clear();
-  if (committed) {
-    const int64_t monoSec = std::chrono::duration_cast<std::chrono::seconds>(
-                                std::chrono::steady_clock::now().time_since_epoch())
-                                .count();
-    int64_t prev = g_lastMonitorWalCheckpoint.load(std::memory_order_relaxed);
-    if (monoSec - prev >= 60 &&
-        g_lastMonitorWalCheckpoint.compare_exchange_strong(prev, monoSec, std::memory_order_relaxed)) {
-      db().checkpointWal();
-    }
-  }
+  if (committed) maybeCheckpointMonitorWal();
 }
 
 void sampleOnce() {
@@ -958,14 +961,21 @@ int64_t pruneMonitorHistory(int64_t nowSec, int batchSize, int maxBatches) {
   const std::string limit = std::to_string(batchSize);
   int64_t removed = 0;
   for (int i = 0; i < maxBatches; ++i) {
-    int n = 0;
-    db().transaction([&] {
-      db().insert("DELETE FROM monitor WHERE t IN (SELECT t FROM monitor WHERE t < ? LIMIT ?)", {cutoff, limit});
-      n = db().changes();
+    const int n = db().transaction([&] {
+      // Find the first row to keep under the same write lock as the delete.
+      // The rowid breaks ties if a legacy table has repeated timestamps.
+      const auto next = db().query("SELECT t,rowid AS id FROM monitor WHERE t < ? ORDER BY t,rowid LIMIT 1 OFFSET ?",
+                                   {cutoff, limit});
+      if (next.empty()) {
+        db().insert("DELETE FROM monitor WHERE t < ?", {cutoff});
+      } else {
+        db().insert("DELETE FROM monitor WHERE (t,rowid) < (?,?)", {next.front().get("t"), next.front().get("id")});
+      }
+      return db().changes();
     });
     if (n <= 0) break;
     removed += n;
-    if (n < batchSize) break;
+    if (n < batchSize || i + 1 == maxBatches) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   return removed;
@@ -1022,7 +1032,7 @@ void startMonitorThread() {
         try {
           flushMonitorBuffer();
           pruneMonitorHistory(nowSec);
-          db().checkpointWal();
+          maybeCheckpointMonitorWal();
         } catch (...) {
         }
       }
@@ -1158,11 +1168,10 @@ Json historyJson(int minutes, int maxPoints) {
   Json arr = Json::array();
   if (maxPoints > 0 && minutes > 90) {
     int64_t bucket = std::max<int64_t>(15, (int64_t(minutes) * 60) / maxPoints);
-    std::string bStr = std::to_string(bucket);
     db().queryEach(
-        "SELECT (t/?)*? AS bt, AVG(cpu), AVG(mem), AVG(net_in), AVG(net_out), AVG(load), AVG(io_read), AVG(io_write) "
-        "FROM monitor WHERE t>=? AND t<=? GROUP BY t/? ORDER BY bt",
-        {bStr, bStr, std::to_string(since), std::to_string(nowSec), bStr}, [&](sqlite3_stmt *stmt) {
+        "SELECT (t/?1)*?1 AS bt, AVG(cpu), AVG(mem), AVG(net_in), AVG(net_out), AVG(load), AVG(io_read), AVG(io_write) "
+        "FROM monitor WHERE t>=?2 AND t<=?3 GROUP BY bt ORDER BY bt",
+        {std::to_string(bucket), std::to_string(since), std::to_string(nowSec)}, [&](sqlite3_stmt *stmt) {
           Json o = Json::object();
           o["t"] = sqlite3_column_int64(stmt, 0);
           o["cpu"] = sqlite3_column_double(stmt, 1);

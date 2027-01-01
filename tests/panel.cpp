@@ -215,7 +215,7 @@ TEST(PanelStore, SensitiveSettingsAreNeverReturned) {
 
 TEST(PanelStore, MigrationsReachLatestVersion) {
   ensureDb();
-  EXPECT_GE(schemaVersion(), 7);
+  EXPECT_EQ(schemaVersion(), migrations().back().version);
   EXPECT_TRUE(tableExists("auth_sessions"));
   EXPECT_TRUE(tableExists("audit_logs"));
   EXPECT_TRUE(tableExists("dns_zones"));
@@ -3977,6 +3977,44 @@ std::string pragmaTextValue(Db &d, const std::string &name) {
 
 } // namespace
 
+TEST(PanelStore, MonitorTimeIndexMigrationIsIdempotent) {
+  ensureDb();
+  ASSERT_GE(schemaVersion(), 18);
+  const auto columns = db().query("PRAGMA index_info(idx_monitor_t)");
+  ASSERT_EQ(columns.size(), 1u);
+  EXPECT_EQ(columns.front().get("name"), "t");
+
+  runMigrations();
+  const auto indexes = db().query("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='monitor' "
+                                  "AND name='idx_monitor_t'");
+  EXPECT_EQ(indexes.size(), 1u);
+}
+
+TEST(PanelMonitor, IndexUpgradeAndPruneWithDuplicateTimestamps) {
+  ensureDb();
+  const char *migration = nullptr;
+  for (const auto &step : migrations())
+    if (step.version == 18) migration = step.sql;
+  ASSERT_NE(migration, nullptr);
+
+  // Shadow the main table on this connection without changing its schema.
+  db().exec("CREATE TEMP TABLE monitor(t INTEGER)");
+  struct DropTempMonitor {
+    ~DropTempMonitor() { EXPECT_NO_THROW(db().exec("DROP TABLE temp.monitor")); }
+  } cleanup;
+  db().exec("INSERT INTO temp.monitor VALUES(11),(9),(10),(9),(9),(8)");
+  db().exec(migration);
+  db().exec(migration);
+  EXPECT_EQ(db().query("PRAGMA temp.index_info(idx_monitor_t)").size(), 1u);
+  EXPECT_EQ(pruneMonitorHistory(kMonitorRetentionSec + 10, 2, 1), 2);
+  const auto remaining = db().query("SELECT t FROM temp.monitor ORDER BY t");
+  ASSERT_EQ(remaining.size(), 4u);
+  EXPECT_EQ(remaining[0].getInt("t"), 9);
+  EXPECT_EQ(remaining[1].getInt("t"), 9);
+  EXPECT_EQ(remaining[2].getInt("t"), 10);
+  EXPECT_EQ(remaining[3].getInt("t"), 11);
+}
+
 TEST(PanelDb, WalPragmasAndPassiveCheckpoint) {
   static int seq = 0;
   const std::string path =
@@ -3999,7 +4037,7 @@ TEST(PanelDb, WalPragmasAndPassiveCheckpoint) {
   EXPECT_EQ(pragmaTextValue(localDb, "journal_mode"), "wal");
   EXPECT_EQ(pragmaIntValue(localDb, "synchronous"), 1);
   EXPECT_GE(pragmaIntValue(localDb, "busy_timeout"), 10000);
-  EXPECT_EQ(pragmaIntValue(localDb, "journal_size_limit"), 67108864);
+  EXPECT_EQ(pragmaIntValue(localDb, "journal_size_limit"), 1048576);
   EXPECT_EQ(pragmaIntValue(localDb, "cache_size"), -4096);
   EXPECT_EQ(pragmaIntValue(localDb, "wal_autocheckpoint"), 200);
 
@@ -4019,7 +4057,7 @@ TEST(PanelDb, WalPragmasAndPassiveCheckpoint) {
   EXPECT_EQ(pragmaTextValue(secondDb, "journal_mode"), "wal");
   EXPECT_EQ(pragmaIntValue(secondDb, "synchronous"), 1);
   EXPECT_GE(pragmaIntValue(secondDb, "busy_timeout"), 10000);
-  EXPECT_EQ(pragmaIntValue(secondDb, "journal_size_limit"), 67108864);
+  EXPECT_EQ(pragmaIntValue(secondDb, "journal_size_limit"), 1048576);
 
   secondDb.insert("INSERT INTO monitor(t,cpu,mem,net_in,net_out,load,io_read,io_write) VALUES(999999,1,1,1,1,1,1,1)");
   EXPECT_EQ(localDb.query("SELECT count(*) AS c FROM monitor WHERE t<=100499 OR t=999999")[0].getInt("c"), 501);
@@ -4060,32 +4098,32 @@ TEST(PanelMonitor, RetentionBoundedBatchesAndHistoryBounds) {
   EXPECT_EQ(pruneMonitorHistory(now, 128, 0), 0);
   EXPECT_EQ(monitorCount(), 4862);
 
-  const std::string pruneSql = "DELETE FROM monitor WHERE t IN (SELECT t FROM monitor WHERE t < ? LIMIT ?)";
-  std::string prunePlan;
-  for (const auto &row : db().query("EXPLAIN QUERY PLAN " + pruneSql, {cutoffStr, "128"}))
-    prunePlan += row.get("detail") + "\n";
-  EXPECT_NE(prunePlan.find("INTEGER PRIMARY KEY"), std::string::npos) << prunePlan;
-  EXPECT_EQ(prunePlan.find("SCAN monitor"), std::string::npos) << prunePlan;
-  EXPECT_EQ(prunePlan.find("TEMP B-TREE"), std::string::npos) << prunePlan;
+  auto expectRangeSearch = [](const std::string &sql, const std::vector<std::string> &params) {
+    std::string plan;
+    for (const auto &row : db().query("EXPLAIN QUERY PLAN " + sql, params))
+      plan += row.get("detail") + "\n";
+    EXPECT_NE(plan.find("SEARCH monitor"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("SCAN monitor"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("TEMP B-TREE"), std::string::npos) << plan;
+  };
+  expectRangeSearch("SELECT t,rowid AS id FROM monitor WHERE t < ? ORDER BY t,rowid LIMIT 1 OFFSET ?", {cutoffStr, "128"});
+  expectRangeSearch("DELETE FROM monitor WHERE (t,rowid) < (?,?)", {cutoffStr, cutoffStr});
+  expectRangeSearch("DELETE FROM monitor WHERE t < ?", {cutoffStr});
 
-  std::string rangePlan;
-  for (const auto &row : db().query(
-           "EXPLAIN QUERY PLAN SELECT t,cpu,mem,net_in,net_out,load,io_read,io_write FROM monitor WHERE t>=? AND t<=? ORDER BY t",
-           {std::to_string(now - 1800), std::to_string(now)}))
-    rangePlan += row.get("detail") + "\n";
-  EXPECT_NE(rangePlan.find("INTEGER PRIMARY KEY"), std::string::npos) << rangePlan;
-  EXPECT_EQ(rangePlan.find("SCAN monitor"), std::string::npos) << rangePlan;
-  EXPECT_EQ(rangePlan.find("TEMP B-TREE"), std::string::npos) << rangePlan;
-  EXPECT_TRUE(db().query("PRAGMA index_list(monitor)").empty()) << "t is INTEGER PRIMARY KEY (rowid alias); no extra index";
+  expectRangeSearch("SELECT t,cpu,mem,net_in,net_out,load,io_read,io_write FROM monitor WHERE t>=? AND t<=? ORDER BY t",
+                    {std::to_string(now - 1800), std::to_string(now)});
 
   EXPECT_EQ(pruneMonitorHistory(now, 512, 3), 1536);
   EXPECT_EQ(monitorCount("t < " + cutoffStr), 4500 - 1536);
   EXPECT_EQ(monitorCount(), 4862 - 1536);
   EXPECT_EQ(monitorCount("t = " + cutoffStr), 1) << "exact retention boundary must be kept";
+  EXPECT_EQ(monitorCount("t > " + cutoffStr), 361);
 
   EXPECT_EQ(pruneMonitorHistory(now, 512, 64), 2964);
   EXPECT_EQ(monitorCount("t < " + cutoffStr), 0);
   EXPECT_EQ(monitorCount(), 362);
+  EXPECT_EQ(monitorCount("t = " + cutoffStr), 1);
+  EXPECT_EQ(monitorCount("t > " + cutoffStr), 361);
   EXPECT_EQ(pruneMonitorHistory(now), 0);
 
   const int64_t beforeRaw = util::nowSec();
