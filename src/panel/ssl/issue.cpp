@@ -10,9 +10,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -29,19 +31,27 @@ int64_t create(const IssueOptions &opt, int64_t now) {
                      {opt.domain, opt.accountId, opt.renewal ? "renew" : "issue", opt.staging ? "1" : "0", stamp, stamp});
 }
 
-void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now) {
+void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now,
+            int64_t nextRetry) {
   // A task retry creates a new order. A CA retry within this run starts another attempt on the same order.
   const auto increment = status == "issuing" ? "1" : "0";
   if (orderId == 0) {
     // Select and update atomically. Never fall back from a stale, nonzero id.
-    db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=? WHERE id=("
+    db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=?,next_retry=? WHERE id=("
                 "SELECT id FROM acme_orders WHERE domain=? AND status IN ('pending','issuing') ORDER BY id DESC LIMIT 1)",
-                {status, error, increment, std::to_string(now), domain});
+                {status, error, increment, std::to_string(now), std::to_string(nextRetry), domain});
     return;
   }
-  db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=? "
+  db().insert("UPDATE acme_orders SET status=?,last_error=?,attempts=attempts+?,updated=?,next_retry=? "
               "WHERE id=? AND domain=? AND status IN ('pending','issuing')",
-              {status, error, increment, std::to_string(now), std::to_string(orderId), domain});
+              {status, error, increment, std::to_string(now), std::to_string(nextRetry), std::to_string(orderId), domain});
+}
+
+int64_t nextRetry(const std::string &domain, bool staging, int64_t now) {
+  auto rows = db().query("SELECT MAX(next_retry) AS until_at FROM acme_orders "
+                         "WHERE domain=? AND staging=? AND status='failed' AND next_retry>?",
+                         {domain, staging ? "1" : "0", std::to_string(now)});
+  return rows.empty() ? 0 : rows[0].getInt("until_at");
 }
 
 } // namespace orders
@@ -119,12 +129,12 @@ void recordRenewal(const std::string &domain, const std::string &result, const s
               {std::to_string(certIdOf(domain)), std::to_string(util::nowSec()), result, message});
 }
 
-void failCertRow(int64_t orderId, const std::string &domain, const std::string &message) {
+void failCertRow(int64_t orderId, const std::string &domain, const std::string &message, int64_t nextRetry = 0) {
   db().transaction([&] {
     const auto now = util::nowSec();
     db().insert("UPDATE dns_certs SET status='failed',message=?,last_renew=?,last_renew_result='failed' WHERE domain=?",
                 {message, std::to_string(now), domain});
-    orders::update(orderId, domain, "failed", message, now);
+    orders::update(orderId, domain, "failed", message, now, nextRetry);
     recordRenewal(domain, "failed", message);
   });
 }
@@ -510,11 +520,122 @@ std::string issueOptionsError(const IssueOptions &opt) {
   return {};
 }
 
+namespace {
+
+constexpr std::string_view kAcmeError = "urn:ietf:params:acme:error:";
+constexpr std::string_view kRetryAfter = "retry after ";
+
+bool certificateLimit(std::string_view s) {
+  return s.find("too many certificates already issued") != s.npos || s.find("too many certificates (") != s.npos;
+}
+
+// The CA uses either a space and an explicit UTC suffix or RFC3339 with Z.
+// Validate before converting: sys_days alone would normalize e.g. February 30.
+int64_t retryAfterUtc(std::string_view s) {
+  using namespace std::chrono;
+  auto pos = s.find(kRetryAfter);
+  if (pos != s.npos) s.remove_prefix(pos + kRetryAfter.size());
+  else if (s.size() != 20 && s.size() != 23) return 0;
+  if (s.size() < 20 || s[4] != '-' || s[7] != '-' || s[13] != ':' || s[16] != ':') return 0;
+  const bool iso = s[10] == 't' && s[19] == 'z';
+  if (!iso && (s[10] != ' ' || s.substr(19, 4) != " utc")) return 0;
+  const size_t end = iso ? 20 : 23;
+  if (s.size() > end && std::string_view(" \t\r\n:;,\"')]}").find(s[end]) == s.npos) return 0;
+  auto number = [&](size_t start, size_t count) {
+    int value = 0;
+    for (char c : s.substr(start, count)) {
+      if (c < '0' || c > '9') return -1;
+      value = value * 10 + (c - '0');
+    }
+    return value;
+  };
+  int y = number(0, 4), m = number(5, 2), d = number(8, 2);
+  int h = number(11, 2), min = number(14, 2), sec = number(17, 2);
+  year_month_day date{year{y}, month{unsigned(m)}, day{unsigned(d)}};
+  if (y < 1970 || !date.ok() || h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) return 0;
+  return duration_cast<seconds>(sys_days{date}.time_since_epoch()).count() + h * 3600 + min * 60 + sec;
+}
+
+std::string rateLimitMessage(int64_t until) {
+  using namespace std::chrono;
+  if (!until) return "ACME 限流，请稍后重试";
+  const sys_seconds time{seconds{until}};
+  const auto date = floor<days>(time);
+  const year_month_day ymd{date};
+  const hh_mm_ss clock{time - date};
+  char stamp[32];
+  std::snprintf(stamp, sizeof(stamp), "%04d-%02u-%02u %02d:%02d:%02d UTC", int(ymd.year()), unsigned(ymd.month()),
+                unsigned(ymd.day()), int(clock.hours().count()), int(clock.minutes().count()), int(clock.seconds().count()));
+  return std::string("ACME 限流，请在 ") + stamp + " 后重试";
+}
+
+// Keep only known diagnostics and validated timestamps. Never copy arbitrary
+// provider output (credentials, challenge values, URLs) into certificate history.
+struct AcmeFailure {
+  bool limited = false, certificates = false;
+  int64_t retryAfter = 0;
+  std::string problem;
+  const char *step = nullptr, *cause = nullptr;
+
+  void observe(const std::string &line) {
+    const auto s = lowerStr(line);
+    auto has = [&](std::string_view text) { return s.find(text) != s.npos; };
+    if (has(kRetryAfter)) retryAfter = std::max(retryAfter, retryAfterUtc(s));
+    if (certificateLimit(s)) certificates = limited = true;
+    const auto pos = s.find(kAcmeError);
+    if (pos != s.npos) {
+      auto type = std::string_view(s).substr(pos + kAcmeError.size());
+      type = type.substr(0, type.find_first_not_of("abcdefghijklmnopqrstuvwxyz"));
+      if (type == "ratelimited") limited = true;
+      if (problem.empty()) problem = "ACME 请求失败";
+      for (auto name : {"unauthorized", "dns", "caa", "connection", "malformed", "badNonce", "badCSR",
+                        "badPublicKey", "invalidContact", "incorrectResponse", "orderNotReady", "rejectedIdentifier",
+                        "unsupportedIdentifier", "serverInternal", "accountDoesNotExist", "externalAccountRequired"}) {
+        if (type == lowerStr(name)) {
+          problem = std::string(kAcmeError) + name;
+          break;
+        }
+      }
+    }
+    if (has("error creating domain key")) step = "Error creating domain key.";
+    else if (has("error creating new order")) step = "Error creating new order.";
+    else if (has("error adding txt") || has("error add txt")) step = "Error adding DNS TXT record.";
+    if (has("nxdomain")) cause = "DNS NXDOMAIN";
+    else if (has("servfail")) cause = "DNS SERVFAIL";
+    else if (has("timeout") || has("timed out")) cause = has("dns") ? "DNS timeout" : "Timeout";
+    else if (has("caa") && (has("forbid") || has("error") || has("problem"))) cause = "CAA validation failed";
+    else if (has("no such authorization")) cause = "No such authorization";
+    else if (has("authorization expired")) cause = "Authorization expired";
+    else if (has("unauthorized") || has("authorization failed")) cause = "Unauthorized";
+    else if (has("dns problem") || has("dns error") || has("dns validation failed")) cause = "DNS validation failed";
+  }
+
+  std::string summary(int exitCode) const {
+    if (limited) return rateLimitMessage(retryAfter) + (certificates ? "（too many certificates）" : "");
+    std::string message = step ? step : "";
+    if (!problem.empty()) message += (message.empty() ? "" : " ") + problem;
+    if (cause) {
+      if (!message.empty()) message += " - ";
+      message += cause;
+    }
+    if (message.empty()) return "签发失败（退出码 " + std::to_string(exitCode) + "），详见任务日志";
+    return message.substr(0, 240);
+  }
+};
+
+} // namespace
+
 bool isAcmeRateLimit(const std::string &line) {
   auto s = lowerStr(line);
-  return s.find("urn:ietf:params:acme:error:ratelimited") != std::string::npos ||
-         s.find("too many certificates already issued") != std::string::npos ||
-         s.find("too many certificates (") != std::string::npos;
+  return s.find("urn:ietf:params:acme:error:ratelimited") != s.npos || certificateLimit(s);
+}
+
+int64_t parseAcmeRetryAfter(const std::string &line) { return retryAfterUtc(lowerStr(line)); }
+
+std::string summarizeAcmeFailure(const std::vector<std::string> &lines, int exitCode) {
+  AcmeFailure failure;
+  for (const auto &line : lines) failure.observe(line);
+  return failure.summary(exitCode);
 }
 
 Json issuePayload(const IssueOptions &opt) {
@@ -552,6 +673,12 @@ int issueDomain(Task &task, const IssueOptions &requested) {
     task.append(error);
     return 1;
   }
+  // Recheck queued, recovered and manually retried tasks before opening a new order.
+  if (auto until = orders::nextRetry(opt.domain, opt.staging, util::nowSec())) {
+    task.skipAutoRetry = true;
+    task.append("[面板] " + opt.domain + " " + rateLimitMessage(until));
+    return 1;
+  }
   auto rows = db().query("SELECT * FROM dns_accounts WHERE id=?", {opt.accountId});
   if (rows.empty()) {
     task.append("DNS 账号不存在");
@@ -584,67 +711,78 @@ int issueDomain(Task &task, const IssueOptions &requested) {
     return 1;
   }
   util::mkdirp(outDir);
-  bool limited = false;
+  int64_t nextRetry = 0;
   std::string attemptError;
   auto attempt = [&]() {
     task.append("[面板] ACME 签发服务：" + opt.ca + (opt.staging ? "（测试）" : ""));
     if (!util::writeFileAtomic(scriptPath, buildIssueScript(*p, cred, opt, outDir), 0700, &err)) {
       attemptError = "无法写入签发脚本：" + err;
       task.append(attemptError);
-      return 1;
+      return false;
     }
     struct Cleanup {
       const std::string &path;
       ~Cleanup() { ::unlink(path.c_str()); }
     } cleanup{scriptPath};
     orders::update(orderId, opt.domain, "issuing", "", util::nowSec());
-    // Only inspect this attempt's output, never a previous task retry's log.
+    // Each CA gets a fresh collector, even when two attempts share an order.
+    AcmeFailure failure;
     int rc = util::runStream("bash " + util::shellEscapeArg(scriptPath), [&](const std::string &line) {
-      if (isAcmeRateLimit(line)) limited = true;
+      failure.observe(line);
       task.append(line);
     }, [&](pid_t pid) { task.pid->store(int(pid)); }, 1800, &task.cancel);
     task.pid->store(0);
-    return rc;
+    if (rc == 0 && util::exists(outDir + "/fullchain.pem") && util::exists(outDir + "/privkey.pem")) return true;
+    if (failure.limited) {
+      const auto now = util::nowSec();
+      if (failure.retryAfter <= now) failure.retryAfter = now + 3600;
+      // A failed fallback would restart the next task at the original CA.
+      nextRetry = std::max(nextRetry, failure.retryAfter);
+    }
+    attemptError = failure.summary(rc);
+    return false;
   };
-  int rc = attempt();
-  if (rc != 0 && limited && !opt.staging && opt.ca == "letsencrypt" && !task.cancel && !task.pauseRequested) {
-    task.append("[面板] Let's Encrypt 已限流，改用 ZeroSSL");
+  bool issued = attempt();
+  if (!issued && nextRetry && !opt.staging && opt.ca == "letsencrypt" && !task.cancel && !task.pauseRequested) {
+    task.append("[面板] Let's Encrypt " + attemptError + "，改用 ZeroSSL");
     opt.ca = "zerossl";
-    rc = attempt();
+    issued = attempt();
   }
+  auto failOrder = [&](const std::string &message) {
+    if (nextRetry > util::nowSec()) task.skipAutoRetry = true;
+    failCertRow(orderId, opt.domain, message, nextRetry);
+  };
   std::error_code ec;
-  bool issued = rc == 0 && util::exists(outDir + "/fullchain.pem") && util::exists(outDir + "/privkey.pem");
   if (!issued) {
     if (task.cancel.load()) attemptError = "任务已取消";
-    if (attemptError.empty()) attemptError = "签发失败（退出码 " + std::to_string(rc) + "），详见任务日志";
-    failCertRow(orderId, opt.domain, attemptError);
-    task.append("[面板] " + opt.domain + " 签发失败");
+    failOrder(attemptError);
+    task.append("[面板] " + opt.domain + " 签发失败：" + attemptError);
     fs::remove_all(outDir, ec);
     return 1;
   }
   // Verify chain, key match and coverage before the certificate becomes active.
   CertInfo info = readCertInfo(outDir + "/fullchain.pem");
   if (!info.valid) {
-    failCertRow(orderId, opt.domain, "证书解析失败");
+    failOrder("证书解析失败");
     task.append("[面板] 证书解析失败");
     fs::remove_all(outDir, ec);
     return 1;
   }
   if (!keyMatchesCert(outDir + "/fullchain.pem", outDir + "/privkey.pem")) {
-    failCertRow(orderId, opt.domain, "证书与私钥不匹配");
+    failOrder("证书与私钥不匹配");
     task.append("[面板] 证书与私钥不匹配");
     fs::remove_all(outDir, ec);
     return 1;
   }
   if (!certCoversHost(info, opt.domain) || !certHasWildcard(info, opt.domain)) {
-    failCertRow(orderId, opt.domain, "证书未同时覆盖主域名与泛域名");
+    failOrder("证书未同时覆盖主域名与泛域名");
     task.append("[面板] 证书未同时覆盖主域名与泛域名");
     fs::remove_all(outDir, ec);
     return 1;
   }
   std::string version;
   if (!installVersion(opt.domain, outDir + "/fullchain.pem", outDir + "/privkey.pem", version, err)) {
-    failCertRow(orderId, opt.domain, err);
+    failOrder(err);
     task.append("[面板] 写入证书版本失败：" + err);
     fs::remove_all(outDir, ec);
     return 1;
@@ -877,6 +1015,8 @@ int planAutoIssue(const std::string &accountId, const std::string &user, std::ve
                          {accountId});
   for (auto &r : rows) {
     std::string domain = r.get("domain");
+    const bool staging = r.getInt("staging") == 1;
+    if (orders::nextRetry(domain, staging, util::nowSec())) continue;
     CertInfo info = readCertInfo(currentCertPath(domain));
     bool haveFull = info.valid && certCoversHost(info, domain) && certHasWildcard(info, domain);
     bool renew = haveFull && dueForRenewal(domain, info, util::nowSec());
@@ -887,7 +1027,7 @@ int planAutoIssue(const std::string &accountId, const std::string &user, std::ve
     opt.email = defaultEmail;
     std::string rowCa = util::trim(r.get("acme_ca"));
     opt.ca = rowCa.empty() ? fallbackCa : normalizeCa(rowCa);
-    opt.staging = r.getInt("staging") == 1;
+    opt.staging = staging;
     opt.renewal = renew;
     TaskOptions topt;
     topt.lockKey = "cert:" + domain; // one issuance per domain at a time
@@ -965,6 +1105,7 @@ void runRenewalPass(int64_t &lastScan) {
           }
         }
         if (row.getInt("auto_renew") != 1) continue;
+        if (orders::nextRetry(domain, row.getInt("staging") == 1, now)) continue;
         if (!info.valid || !dueForRenewal(domain, info, now)) continue;
         std::string accountId = row.get("account_id");
         if (accountId.empty() || accountId == "0") continue;

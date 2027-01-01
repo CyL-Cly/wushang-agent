@@ -232,6 +232,7 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
         task->started = util::nowSec();
         task->finished = 0;
         task->attempts += 1;
+        task->skipAutoRetry = false;
         break;
       }
     }
@@ -274,7 +275,7 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
     finalState = TaskState::Cancelled;
   } else if (rc == 0) {
     finalState = TaskState::Success;
-  } else if (task->maxAttempts > 0 && task->attempts < task->maxAttempts) {
+  } else if (!task->skipAutoRetry && task->maxAttempts > 0 && task->attempts < task->maxAttempts) {
     finalState = TaskState::RetryWait;
   } else {
     finalState = TaskState::Failed;

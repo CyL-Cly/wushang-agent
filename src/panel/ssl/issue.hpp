@@ -60,13 +60,18 @@ std::string buildIssueScriptForTest(const dns::Provider &p, const Json &cred, co
 
 std::string issueOptionsError(const IssueOptions &opt);
 bool isAcmeRateLimit(const std::string &line);
+int64_t parseAcmeRetryAfter(const std::string &line);
+std::string summarizeAcmeFailure(const std::vector<std::string> &lines, int exitCode);
 Json issuePayload(const IssueOptions &opt);
 IssueOptions issueFromPayload(const Json &payload);
 
 // One order per task run. Only recovery may lack the original order id.
 namespace orders {
 int64_t create(const IssueOptions &opt, int64_t now);
-void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now);
+void update(int64_t orderId, const std::string &domain, const std::string &status, const std::string &error, int64_t now,
+            int64_t nextRetry = 0);
+// The exact set of identifiers is shared across DNS accounts, but staging has separate limits.
+int64_t nextRetry(const std::string &domain, bool staging, int64_t now);
 } // namespace orders
 
 // acme.sh locations. Staging and production use separate homes so a test

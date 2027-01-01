@@ -923,13 +923,16 @@ std::string sslTestRoot() {
   return root;
 }
 
-void expectAcmeOrder(int64_t id, const std::string &status, const std::string &error, int attempts, int64_t updated) {
-  auto rows = db().query("SELECT status,last_error,attempts,updated FROM acme_orders WHERE id=?", {std::to_string(id)});
+void expectAcmeOrder(int64_t id, const std::string &status, const std::string &error, int attempts, int64_t updated,
+                     int64_t nextRetry = 0) {
+  auto rows = db().query("SELECT status,last_error,attempts,updated,next_retry FROM acme_orders WHERE id=?",
+                         {std::to_string(id)});
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].get("status"), status);
   EXPECT_EQ(rows[0].get("last_error"), error);
   EXPECT_EQ(rows[0].getInt("attempts"), attempts);
   EXPECT_EQ(rows[0].getInt("updated"), updated);
+  EXPECT_EQ(rows[0].getInt("next_retry"), nextRetry);
 }
 
 } // namespace
@@ -1030,6 +1033,91 @@ TEST(PanelSsl, DetectsAcmeLimitsWithoutMatchingDnsErrors) {
   EXPECT_TRUE(ssl::isAcmeRateLimit("too many certificates (5) already issued for this exact set of identifiers"));
   EXPECT_FALSE(ssl::isAcmeRateLimit("DNS provider returned HTTP 429"));
   EXPECT_FALSE(ssl::isAcmeRateLimit("urn:ietf:params:acme:error:unauthorized"));
+}
+
+TEST(PanelSsl, AcmeRetryAfterRequiresValidUtc) {
+  EXPECT_EQ(ssl::parseAcmeRetryAfter("retry after 2026-12-21 16:00:12 UTC: see https://example.test/"), 1797868812);
+  EXPECT_EQ(ssl::parseAcmeRetryAfter("Retry after 2026-12-21T16:00:12Z"), 1797868812);
+  EXPECT_EQ(ssl::parseAcmeRetryAfter("2024-02-29T23:59:59Z"), 1709251199);
+  EXPECT_EQ(ssl::parseAcmeRetryAfter("retry after 2100-03-01 00:00:00 UTC"), 4107542400LL);
+  for (auto stamp : {"", "2026-12-21", "2026-12-21 16:00:12", "2026-12-21 16:00:12 PST",
+                     "2026-12-21T16:00:12+01:00", "2026-12-21T16:00:12Zextra", "2026-12-21 16:00:12 UTC+8",
+                     "2026-00-01T00:00:00Z", "2026-13-01T00:00:00Z", "2026-02-29T00:00:00Z",
+                     "2100-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-12-21T24:00:00Z",
+                     "2026-12-21T23:60:00Z", "2026-12-21T23:59:60Z", "2026-12-21T23:59:0xZ"}) {
+    EXPECT_EQ(ssl::parseAcmeRetryAfter(std::string("retry after ") + stamp), 0) << stamp;
+  }
+  EXPECT_EQ(ssl::parseAcmeRetryAfter("[2026-12-21T16:00:12Z] another event"), 0);
+}
+
+TEST(PanelSsl, AcmeSummaryKeepsTheCauseWithoutCopyingProviderOutput) {
+  const std::string detail = R"("detail": "too many certificates (5) already issued for this exact set of identifiers )"
+                             R"(in the last 168h0m0s, retry after 2026-12-21 16:00:12 UTC: see https://example.test/")";
+  auto summary = ssl::summarizeAcmeFailure(
+      {R"("type": "urn:ietf:params:acme:error:rateLimited")", detail, "Error creating new order."}, 1);
+  EXPECT_NE(summary.find("限流"), std::string::npos);
+  EXPECT_NE(summary.find("2026-12-21 16:00:12 UTC"), std::string::npos);
+  EXPECT_NE(summary.find("too many certificates"), std::string::npos);
+  EXPECT_EQ(summary.find("https://"), std::string::npos);
+  EXPECT_NE(ssl::summarizeAcmeFailure({"retry after 2026-12-21T16:00:12Z", "urn:ietf:params:acme:error:rateLimited"}, 1)
+                .find("2026-12-21 16:00:12 UTC"), std::string::npos);
+  EXPECT_NE(ssl::summarizeAcmeFailure({"urn:ietf:params:acme:error:rateLimited"}, 1).find("限流"), std::string::npos);
+  EXPECT_EQ(ssl::summarizeAcmeFailure({"[acme.sh] Error creating domain key."}, 1), "Error creating domain key.");
+  EXPECT_EQ(ssl::summarizeAcmeFailure({"Error creating new order."}, 1), "Error creating new order.");
+  EXPECT_EQ(ssl::summarizeAcmeFailure({"DNS timeout", "retry after 2026-12-21T16:00:12Z"}, 1), "DNS timeout");
+  EXPECT_EQ(ssl::summarizeAcmeFailure({}, 7), "签发失败（退出码 7），详见任务日志");
+  std::vector<std::string> lines = {"urn:ietf:params:acme:error:unauthorized", "DNS problem: NXDOMAIN looking up TXT "
+                                    "provider-noise-marker-12345 " + std::string(5000, 'x')};
+  lines.resize(1000, "normal progress");
+  summary = ssl::summarizeAcmeFailure(lines, 1);
+  EXPECT_NE(summary.find("unauthorized"), std::string::npos);
+  EXPECT_NE(summary.find("NXDOMAIN"), std::string::npos);
+  EXPECT_EQ(summary.find("provider-noise-marker"), std::string::npos);
+  EXPECT_LE(summary.size(), 240u);
+}
+
+TEST(PanelSsl, AcmeCooldownIsPerDomainAndEnvironmentAndSurvivesLaterOrders) {
+  ensureDb();
+  ssl::IssueOptions opt;
+  opt.domain = "cooldown.example.test";
+  opt.accountId = "42";
+  const auto first = ssl::orders::create(opt, 100);
+  ssl::orders::update(first, opt.domain, "issuing", "", 101);
+  ssl::orders::update(first, opt.domain, "failed", "limited", 102, 900);
+  const auto second = ssl::orders::create(opt, 200);
+  ssl::orders::update(0, opt.domain, "failed", "later", 201, 500);
+  ssl::orders::update(first, opt.domain, "success", "", 202);
+  expectAcmeOrder(first, "failed", "limited", 1, 102, 900);
+  expectAcmeOrder(second, "failed", "later", 0, 201, 500);
+  EXPECT_EQ(ssl::orders::nextRetry(opt.domain, false, 300), 900);
+  EXPECT_EQ(ssl::orders::nextRetry(opt.domain, false, 899), 900);
+  EXPECT_EQ(ssl::orders::nextRetry(opt.domain, false, 900), 0);
+  EXPECT_EQ(ssl::orders::nextRetry(opt.domain, true, 300), 0);
+  EXPECT_EQ(ssl::orders::nextRetry("different.example.test", false, 300), 0);
+}
+
+TEST(PanelSsl, CoolingOrderStopsQueuedTaskBeforeIssuanceAndBackoff) {
+  ensureDb();
+  ssl::IssueOptions opt;
+  opt.domain = "retry-skip.example.test";
+  opt.accountId = "43";
+  opt.renewal = true;
+  const auto now = util::nowSec();
+  const auto id = ssl::orders::create(opt, now);
+  ssl::orders::update(id, opt.domain, "failed", "limited", now, now + 3600);
+  TaskOptions options;
+  options.maxAttempts = 4;
+  auto task = startTask("cooldown", "ssl-issue", [opt](Task &t) { return ssl::issueDomain(t, opt); }, options);
+  ASSERT_NE(task, nullptr);
+  ASSERT_TRUE(waitTerminal(task, 2));
+  auto result = taskToJson(*task);
+  EXPECT_EQ(result.at("state").str(), "failed");
+  EXPECT_EQ(result.at("attempts").asInt(), 1);
+  EXPECT_EQ(result.at("max_attempts").asInt(), 4);
+  EXPECT_EQ(result.at("retry_at").asInt(), 0);
+  EXPECT_NE(taskDetailJson(task->id).at("log").str().find("限流"), std::string::npos);
+  expectAcmeOrder(id, "failed", "limited", 0, now, now + 3600);
+  EXPECT_TRUE(db().query("SELECT id FROM acme_orders WHERE domain=? AND id>?", {opt.domain, std::to_string(id)}).empty());
 }
 
 TEST(PanelSsl, AcmeKeyChangeBacksUpOnlyUnissuedState) {

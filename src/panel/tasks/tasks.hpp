@@ -37,6 +37,7 @@ struct Task {
   int progress = 0; // 0..100
   std::string parent, lockKey, payload, result, user;
   int attempts = 0, maxAttempts = 0;
+  bool skipAutoRetry = false; // runner-owned, applies only to the current attempt
   int64_t retryAt = 0, started = 0;
   bool resumable = false;
   int64_t runId = 0;
