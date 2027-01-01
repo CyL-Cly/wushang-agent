@@ -233,8 +233,37 @@ Response settingsSet(Request &req) {
 }
 
 Response overviewHandler(Request &req) {
-  (void)req;
-  return Response::ok(overviewJson());
+  Json overview = overviewJson();
+  if (req.queryParam("diagnostics") == "1" && auth::isAdmin(req)) {
+    // Keep file probes and counts off the regular overview polling path.
+    Json diagnostics = Json::object();
+    const auto file = dataDir() + "/panel.db";
+    std::error_code ec;
+    const auto bytes = fs::file_size(file, ec);
+    if (!ec) diagnostics["db_bytes"] = static_cast<int64_t>(bytes);
+    const auto wal = fs::file_size(file + "-wal", ec);
+    if (!ec) diagnostics["wal_bytes"] = static_cast<int64_t>(wal);
+    else if (ec == std::errc::no_such_file_or_directory) diagnostics["wal_bytes"] = 0;
+
+    std::ifstream statm("/proc/self/statm");
+    int64_t pages, resident;
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize > 0 && (statm >> pages >> resident) && resident >= 0)
+      diagnostics["rss_bytes"] = resident * pageSize;
+
+    // Match ssl::nextRetry by domain and environment. Count each certificate once.
+    const auto counts = db().query(
+        "SELECT (SELECT COUNT(*) FROM monitor) AS monitor_rows, COUNT(*) AS cert_cooldown_count "
+        "FROM dns_certs c WHERE EXISTS (SELECT 1 FROM acme_orders o WHERE o.domain=c.domain "
+        "AND o.staging=c.staging AND o.status='failed' AND o.next_retry>?)",
+        {std::to_string(util::nowSec())});
+    if (!counts.empty()) {
+      diagnostics["monitor_rows"] = counts[0].getInt("monitor_rows");
+      diagnostics["cert_cooldown_count"] = counts[0].getInt("cert_cooldown_count");
+    }
+    overview["diagnostics"] = diagnostics;
+  }
+  return Response::ok(overview);
 }
 
 Response historyHandler(Request &req) {

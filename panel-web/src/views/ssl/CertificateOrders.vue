@@ -4,13 +4,15 @@ import { NButton, NDrawer, NDrawerContent, NEmpty, NTag, NTimeline, NTimelineIte
 import { History } from 'lucide-vue-next'
 import type { AcmeOrder, Certificate } from '../../api/modules'
 import { formatTime } from '../../api/client'
-import { formatCooldown, latestRenewal, orderTimeline } from '../../utils/certRenewal'
+import { formatCooldown, latestRenewal, orderStatus, orderTimeline } from '../../utils/certRenewal'
 
 const props = defineProps<{ cert: Certificate; fallbackOrders?: AcmeOrder[] }>()
 const show = ref(false)
 const orders = computed(() => orderTimeline(props.cert.acme_orders ?? props.fallbackOrders))
 const latest = computed(() => orders.value[0])
 const summary = computed(() => latestRenewal(props.cert, latest.value))
+// The current certificate list supplies a last result, not an order history.
+const lastResult = computed(() => orderStatus(props.cert.last_renew_result))
 const statuses = {
   issued: { type: 'success', label: '已签发' },
   issuing: { type: 'info', label: '签发中' },
@@ -50,11 +52,14 @@ function retryTitle(time: number) {
       <n-tag v-if="latest?.state.type === 'error' && cert.status !== 'failed' && !cooldown" size="small" :bordered="false" type="error">
         {{ latest.kindLabel }}失败
       </n-tag>
-      <n-button text size="tiny" type="primary" :aria-label="`查看 ${cert.domain} 的订单记录`" @click="show = true">
+      <n-button v-if="orders.length" text size="tiny" type="primary" :aria-label="`查看 ${cert.domain} 的订单记录`" @click="show = true">
         <template #icon><History :size="13" /></template>
-        订单记录{{ orders.length ? ' · ' + orders.length : '' }}
+        订单记录 · {{ orders.length }}
       </n-button>
     </div>
+    <span v-if="!latest && (cert.last_renew_result || cert.last_renew)" :class="lastResult.type === 'error' ? 'reason' : 'ws-muted'">
+      最近签发或续期{{ lastResult.label }}{{ cert.last_renew ? ' · ' + formatTime(cert.last_renew) : '' }}
+    </span>
     <span v-if="cooldown" class="cooldown" :title="retryTitle(summary.retryAt)">{{ cooldown }}</span>
     <div v-if="summary.reason" class="reason brief" :title="summary.reason">{{ summary.reason }}</div>
   </div>

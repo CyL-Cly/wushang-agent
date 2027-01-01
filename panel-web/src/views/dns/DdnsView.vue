@@ -25,6 +25,7 @@ import { RefreshCw, Plus, Play, History, Trash2, Pencil } from 'lucide-vue-next'
 import { dnsApi, type DdnsRule, type DnsZone } from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
+import { ddnsRemediation } from '../../utils/ddnsRemediation'
 
 const message = useMessage()
 
@@ -152,14 +153,16 @@ async function remove(row: DdnsRule) {
 async function openHistory(row: DdnsRule) {
   history.show = true
   history.rule = row
+  history.rows = []
   history.loading = true
   try {
     const r = await dnsApi.ddnsHistory(row.id, 100)
-    history.rows = r.history
+    if (history.rule?.id !== row.id) return
+    history.rows = r.history.map((item) => ({ ...item, tip: ddnsRemediation(item.ok, item.message) }))
   } catch (e) {
-    message.error('获取历史失败：' + errorMessage(e))
+    if (history.rule?.id === row.id) message.error('获取历史失败：' + errorMessage(e))
   } finally {
-    history.loading = false
+    if (history.rule?.id === row.id) history.loading = false
   }
 }
 
@@ -188,11 +191,14 @@ const columns = computed<DataTableColumns<DdnsRule>>(() => [
     title: '最近执行',
     key: 'last_run',
     minWidth: 190,
-    render: (row) =>
-      h('div', null, [
+    render: (row) => {
+      const tip = ddnsRemediation(row.last_ok, row.last_result)
+      return h('div', null, [
         h('div', null, row.last_run ? formatTime(row.last_run) : '未执行'),
         row.last_result ? h('div', { class: 'ws-muted rule-sub' }, row.last_result) : null,
-      ]),
+        tip ? h('div', { class: 'ddns-tip' }, tip) : null,
+      ])
+    },
   },
   {
     title: '启用',
@@ -304,13 +310,14 @@ onMounted(async () => {
     <n-drawer v-model:show="history.show" placement="right" :width="520">
       <n-drawer-content :title="`执行历史 · ${history.rule?.name || ''}`" :native-scrollbar="false">
         <n-alert v-if="!history.rows.length && !history.loading" type="info" :show-icon="true">暂无历史记录</n-alert>
-        <div v-for="h in history.rows" :key="h.id" class="hist-item">
+        <div v-for="(h, index) in history.rows" :key="h.id" class="hist-item">
           <div class="hist-head">
             <n-tag size="small" :bordered="false" :type="h.ok ? 'success' : 'error'">{{ h.ok ? '成功' : '失败' }}</n-tag>
             <span class="ws-mono">{{ h.ip || '-' }}</span>
             <span class="ws-muted">{{ formatTime(h.t) }}</span>
           </div>
           <div class="ws-muted hist-msg">{{ h.message || '' }}</div>
+          <div v-if="h.tip && h.tip !== history.rows[index - 1]?.tip" class="ddns-tip">{{ h.tip }}</div>
         </div>
       </n-drawer-content>
     </n-drawer>
@@ -327,6 +334,13 @@ onMounted(async () => {
 }
 .rule-sub {
   font-size: 12px;
+}
+:deep(.ddns-tip) {
+  margin-top: 3px;
+  padding-left: 6px;
+  border-left: 2px solid var(--ws-warn);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .hist-item {
   padding: 10px 0;

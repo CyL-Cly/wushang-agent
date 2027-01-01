@@ -43,8 +43,17 @@ export interface OverviewDisk {
   percent: number
 }
 
+export interface OverviewDiagnostics {
+  db_bytes?: number
+  wal_bytes?: number
+  rss_bytes?: number
+  monitor_rows?: number
+  cert_cooldown_count?: number
+}
+
 export interface OverviewData {
   time: number
+  diagnostics?: OverviewDiagnostics
   host: OverviewHost
   cpu: { usage: number; cores: number; model: string; load: number[]; processes?: number }
   mem: {
@@ -135,7 +144,7 @@ export const api = {
     post<Record<string, unknown>>('/api/auth/password', { old: oldPwd, new: newPwd }),
   checkUpdate: () => get<PanelUpdateInfo>('/api/panel/update'),
   applyUpdate: () => post<PanelUpdateApplyResult>('/api/panel/update/apply', {}),
-  overview: () => get<OverviewData>('/api/overview'),
+  overview: (diagnostics = false) => get<OverviewData>('/api/overview', diagnostics ? { diagnostics: 1 } : undefined),
   settings: () => get<PanelSettings>('/api/settings'),
   tasks: () => get<{ tasks?: TaskItem[] } | TaskItem[]>('/api/tasks'),
   task: (id: string) => get<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),

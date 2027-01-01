@@ -32,10 +32,12 @@ import {
   StickyNote,
 } from 'lucide-vue-next'
 import { api, type OverviewData } from '../api'
-import { certApi, cronApi, dockerApi, securityApi, softwareApi } from '../api/modules'
+import { backupApi, certApi, cronApi, dockerApi, securityApi, softwareApi } from '../api/modules'
 import { apiUrl, errorMessage, formatBytes, formatDuration, formatRate, formatTime } from '../api/client'
 import { useThemeStore } from '../stores/theme'
 import { useTaskStore } from '../stores/tasks'
+import { panelDiagnostics, summarizePanelHealth } from '../utils/panelHealth'
+import { countTasks } from '../utils/taskCenter'
 import CircleGauge from '../components/CircleGauge.vue'
 import TrendChart, { type TrendSeries } from '../components/TrendChart.vue'
 
@@ -53,6 +55,10 @@ const data = ref<OverviewData | null>(null)
 const loading = ref(false)
 const error = ref('')
 const updatedAt = ref(0)
+const diagnostics = ref(panelDiagnostics())
+let diagnosticsAt = 0
+const health = ref(summarizePanelHealth(null, null))
+const taskCounts = computed(() => tasks.loadedAt && !tasks.error ? countTasks(tasks.items) : null)
 const refreshInterval = ref<number>(readRefreshInterval())
 const chartTab = ref<'net' | 'io' | 'sys'>('net')
 const selectedIface = ref<string>('__all__')
@@ -60,9 +66,6 @@ const selectedIface = ref<string>('__all__')
 // 异步摘要（仅首次进入和手动刷新时静默获取，不参与 3s 轮询）
 const summary = reactive({
   software: null as Record<string, any> | null,
-  certsIssued: 0,
-  certsExpiring: 0,
-  certsLoaded: false,
   cronEnabled: 0,
   cronTotal: 0,
   cronLoaded: false,
@@ -162,7 +165,12 @@ async function refresh(manual = false) {
   busy = true
   if (manual) loading.value = true
   try {
-    const r = await api.overview()
+    const sample = auth.isAdmin && (manual || Date.now() - diagnosticsAt >= 60_000)
+    const r = await api.overview(sample)
+    if (sample) {
+      diagnostics.value = panelDiagnostics(r.diagnostics)
+      diagnosticsAt = Date.now()
+    }
     data.value = r
     error.value = ''
     updatedAt.value = Date.now()
@@ -178,26 +186,21 @@ watch(() => tasks.newSuccesses, () => void refreshSummaries())
 
 async function refreshSummaries() {
   if (!auth.isAdmin) return
-  const [swRes, certRes, cronRes, dockerRes, secRes] = await Promise.allSettled([
+  const [swRes, certRes, cronRes, dockerRes, secRes, backupRes] = await Promise.allSettled([
     softwareApi.list(),
     certApi.list(),
     cronApi.list(),
     dockerApi.overview(),
     securityApi.overview(),
+    backupApi.list(),
   ])
   if (swRes.status === 'fulfilled' && swRes.value) {
     summary.software = swRes.value
   }
-  if (certRes.status === 'fulfilled' && Array.isArray(certRes.value)) {
-    const now = Date.now() / 1000
-    summary.certsLoaded = true
-    summary.certsIssued = certRes.value.filter((c) => c.status === 'issued').length
-    summary.certsExpiring = certRes.value.filter((c) => {
-      if (c.status !== 'issued') return false
-      if (typeof c.days_left === 'number') return c.days_left <= 30
-      return c.expires ? (Number(c.expires) - now) / 86400 <= 30 : false
-    }).length
-  }
+  health.value = summarizePanelHealth(
+    backupRes.status === 'fulfilled' ? backupRes.value : null,
+    certRes.status === 'fulfilled' ? certRes.value : null,
+  )
   if (cronRes.status === 'fulfilled' && Array.isArray(cronRes.value)) {
     summary.cronLoaded = true
     summary.cronTotal = cronRes.value.length
@@ -609,9 +612,12 @@ const quickActions = [
         <div class="ov-icon" style="color: #0891b2; background: rgba(8, 145, 178, 0.12)"><n-icon :component="ShieldCheck" :size="18" /></div>
         <div class="ov-body">
           <div class="ov-label ws-muted">SSL 证书</div>
-          <div class="ov-val ws-num">{{ summary.certsLoaded ? summary.certsIssued : '-' }}</div>
-          <div class="ov-sub" :class="summary.certsExpiring > 0 ? 'ov-warn' : 'ws-muted'">
-            {{ summary.certsLoaded ? (summary.certsExpiring > 0 ? `${summary.certsExpiring} 个即将过期` : '状态正常') : '点击管理' }}
+          <div class="ov-val ws-num">{{ health.certs?.issued ?? '-' }}</div>
+          <div class="ov-sub">
+            <span v-if="health.certs?.expired" class="ov-err">{{ health.certs.expired }} 个已过期</span>
+            <span v-else-if="health.certs?.failed" class="ov-err">{{ health.certs.failed }} 个签发或续期失败</span>
+            <span v-else-if="health.certs?.expiring" class="ov-warn">{{ health.certs.expiring }} 个即将过期</span>
+            <span v-else class="ws-muted">{{ health.certs?.issued ? '已签发' : '点击管理' }}</span>
           </div>
         </div>
       </button>
@@ -654,6 +660,39 @@ const quickActions = [
           <div class="ov-sub ws-muted">共 {{ tasks.items.length }} 条记录</div>
         </div>
       </button>
+    </section>
+
+    <section v-if="auth.isAdmin" class="ws-card dash-section" aria-labelledby="health-title">
+      <div class="section-head health-head">
+        <div id="health-title" class="section-title">运行健康与备份建议</div>
+        <div class="health-line">
+          <span>面板备份 <strong class="ws-num">{{ health.backupCount ?? '—' }}</strong> 份</span>
+          <span v-if="health.backupCount === 0" class="ws-muted">建议备份数据库与配置，并下载留存。</span>
+          <n-button size="small" :type="health.backupCount === 0 ? 'primary' : 'default'" @click="router.push('/backup')">
+            {{ health.backupCount === 0 ? '立即创建备份' : '管理备份' }}
+          </n-button>
+        </div>
+      </div>
+      <div class="health-line health-groups ws-num">
+        <div class="health-line">
+          <router-link class="ws-link" to="/ssl/certificates">证书</router-link>
+          <span v-if="health.certs?.expired" class="ov-err">过期 {{ health.certs.expired }}</span>
+          <span :class="{ 'ov-warn': health.certs?.expiring }" title="剩余有效期不足 30 天">临期 {{ health.certs?.expiring ?? '—' }}</span>
+          <span :class="{ 'ov-err': health.certs?.failed }">签发或续期失败 {{ health.certs?.failed ?? '—' }}</span>
+          <span :class="{ 'ov-warn': diagnostics.cooldown }">冷却中 {{ diagnostics.cooldown ?? '—' }}</span>
+        </div>
+        <div class="health-line">
+          <n-button text type="primary" size="small" @click="tasks.openTaskCenter()">后台任务</n-button>
+          <span>活跃 {{ taskCounts?.active ?? '—' }}</span>
+          <span :class="{ 'ov-err': taskCounts?.failed }" title="与任务中心一致，包含已中断的任务">失败 {{ taskCounts?.failed ?? '—' }}</span>
+        </div>
+      </div>
+      <div class="health-line health-metrics ws-muted ws-num">
+        <span v-if="diagnostics.db !== null">数据库 {{ formatBytes(diagnostics.db, 1) }}</span>
+        <span v-if="diagnostics.wal !== null">WAL {{ formatBytes(diagnostics.wal, 1) }}</span>
+        <span v-if="diagnostics.rows !== null">监控记录 {{ diagnostics.rows.toLocaleString() }} 条</span>
+        <span v-if="diagnostics.rss !== null" title="面板进程当前占用的常驻内存">面板 RSS {{ formatBytes(diagnostics.rss, 1) }}</span>
+      </div>
     </section>
 
     <!-- 4. 双栏主体区 -->
@@ -1078,6 +1117,23 @@ const quickActions = [
   font-weight: 700;
 }
 .section-sub {
+  font-size: 12px;
+}
+.health-head {
+  flex-wrap: wrap;
+}
+.health-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 13px;
+}
+.health-groups {
+  column-gap: 28px;
+}
+.health-metrics:not(:empty) {
+  margin-top: 6px;
   font-size: 12px;
 }
 

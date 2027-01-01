@@ -13,7 +13,7 @@ export function groupCertOrders(orders?: AcmeOrder[]) {
   return groups
 }
 
-function orderStatus(status: string) {
+export function orderStatus(status: string) {
   switch (status) {
     case 'success':
     case 'succeeded':
