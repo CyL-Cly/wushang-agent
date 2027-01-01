@@ -69,7 +69,7 @@ using TaskFn = std::function<int(Task &)>;
 // Runner used for recovery and manual retry; receives the stored payload.
 using TaskRunner = std::function<int(Task &, const std::string &payload)>;
 
-// Returns nullptr when the lock key is already held by another active task.
+// Returns nullptr during shutdown or when another task holds the lock key.
 std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind, TaskFn fn,
                                 const TaskOptions &opt = TaskOptions());
 // Kinds registered here can be recovered after a restart and retried by hand.
@@ -80,6 +80,8 @@ void setKindConcurrencyLimit(const std::string &kind, int limit);
 // Call once after the database is open: re-queues resumable work and marks the
 // rest as interrupted.
 void recoverTasks();
+// Called by the panel owner after setting agent::stopping, before closing storage.
+void stopTaskThreads();
 void pruneFinishedTasks(int64_t now = 0);
 
 std::shared_ptr<Task> findTask(const std::string &id);

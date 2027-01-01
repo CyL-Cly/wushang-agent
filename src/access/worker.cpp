@@ -202,11 +202,11 @@ void run(std::stop_token stop) {
     if (!db && clients.empty() && (preferences.empty() || generation == seenGeneration)) {
       auto idleGeneration = generation.load();
       changed.wait(lock, stop, [&] { return generation != idleGeneration || stopping; });
-      if (stop.stop_requested() || stopping)
-        break;
     } else {
       changed.wait_for(lock, 250ms);
     }
+    if (stop.stop_requested() || stopping)
+      break;
     std::erase_if(clients, [](auto &p) { return p.expired(); });
     auto list = clients;
     auto gen = generation.load();
@@ -371,7 +371,7 @@ void run(std::stop_token stop) {
         warning = "统计写入失败，请检查数据目录权限、空间或日志轮转";
         status("处理失败");
         std::unique_lock wait(registry);
-        changed.wait_for(wait, 1s);
+        changed.wait_for(wait, stop, 1s, [&] { return stopping || generation != gen; });
       }
     }
   }

@@ -168,16 +168,18 @@ void startDnsSchedulers() {
     int64_t nextSync = startNow + 60;
     int64_t nextMaint = startNow + 600;
     int64_t nextAuto = startNow + 15;
-    while (true) {
+    while (!agent::stopping.load()) {
       int64_t now = util::nowSec();
       if (now >= nextSslCheck) {
         ssl::runRenewalPass(lastSslScan);
         nextSslCheck = util::nowSec() + 300;
       }
+      if (agent::stopping.load()) break;
       if (now >= nextSync) {
         dns::runSyncPass();
         nextSync = util::nowSec() + 6 * 3600;
       }
+      if (agent::stopping.load()) break;
       if (nextAuto >= 0 && now >= nextAuto) {
         try {
           dns::runDueDdns(now);

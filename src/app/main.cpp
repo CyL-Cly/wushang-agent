@@ -4,6 +4,7 @@
 #include "panel.hpp"
 #endif
 #include <iostream>
+#include <atomic>
 #include <filesystem>
 #include <csignal>
 #include <curl/curl.h>
@@ -15,6 +16,11 @@
 using namespace agent;
 namespace fs = std::filesystem;
 namespace {
+static_assert(std::atomic_bool::is_always_lock_free);
+void requestStop(int) noexcept {
+  stopping.store(true, std::memory_order_relaxed);
+}
+
 constexpr const char *kUsage =
     "Usage:\n"
 #if defined(WUSHANG_PANEL)
@@ -96,18 +102,8 @@ int main(int argc, char **argv) {
   umask(0077);
   signal(SIGPIPE, SIG_IGN);
 #endif
-  std::signal(SIGINT, [](int) {
-    stopping = true;
-#if defined(WUSHANG_PANEL)
-    ::panel::notifyStopFromSignal();
-#endif
-  });
-  std::signal(SIGTERM, [](int) {
-    stopping = true;
-#if defined(WUSHANG_PANEL)
-    ::panel::notifyStopFromSignal();
-#endif
-  });
+  std::signal(SIGINT, requestStop);
+  std::signal(SIGTERM, requestStop);
   string mode = argc > 1 ? argv[1] : "";
   if (mode == "version" || mode == "--version" || mode == "-v" || mode == "-V") {
     std::cout << WUSHANG_VERSION << "\n";

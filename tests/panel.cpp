@@ -373,6 +373,62 @@ TEST(PanelTasks, RecoveryRequeuesRegisteredResumableKind) {
   EXPECT_EQ(taskToJson(*t).at("state").str(), "success");
 }
 
+TEST(PanelTasks, ShutdownJoinsRunningPausedAndRetryingTasks) {
+  ensureDb();
+  std::atomic_bool running{false}, exited{false}, ranQueued{false};
+  struct StopGuard {
+    ~StopGuard() {
+      agent::stopping.store(true);
+      stopTaskThreads();
+      agent::stopping.store(false);
+      setKindConcurrencyLimit("unit-shutdown", 0);
+    }
+  } guard;
+  setKindConcurrencyLimit("unit-shutdown", 1);
+  auto active = startTask("active", "unit-shutdown", [&](Task &t) {
+    running = true;
+    for (int i = 0; i < 5000 && !t.cancel.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    exited = true;
+    return 1;
+  });
+  ASSERT_TRUE(active);
+  for (int i = 0; i < 1000 && !running; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_TRUE(running);
+  auto queued = startTask("queued", "unit-shutdown", [&](Task &) { ranQueued = true; return 0; });
+  ASSERT_TRUE(queued);
+  pauseTask(queued->id);
+  TaskOptions opt;
+  opt.maxAttempts = 2;
+  auto retry = startTask("retry", "unit-shutdown-retry", [](Task &) { return 1; }, opt);
+  ASSERT_TRUE(retry);
+  auto state = [](const auto &task) {
+    std::lock_guard lock(task->mu);
+    return task->state;
+  };
+  for (int i = 0; i < 1000 && state(retry) != TaskState::RetryWait; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(state(retry), TaskState::RetryWait);
+  agent::stopping.store(true);
+  stopTaskThreads();
+  stopTaskThreads();
+  EXPECT_TRUE(exited);
+  EXPECT_FALSE(ranQueued);
+  EXPECT_EQ(state(queued), TaskState::Paused);
+  EXPECT_EQ(state(retry), TaskState::RetryWait);
+  EXPECT_FALSE(startTask("late", "unit-shutdown", [](Task &) { return 0; }));
+  for (auto &task : {active, queued, retry}) {
+    auto rows = db().query("SELECT state FROM tasks WHERE id=?", {task->id});
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.front().get("state"), taskStateName(state(task)));
+    db().insert("DELETE FROM task_logs WHERE task_id=?", {task->id});
+    db().insert("DELETE FROM task_runs WHERE task_id=?", {task->id});
+    db().insert("DELETE FROM tasks WHERE id=?", {task->id});
+    task->setState(TaskState::Interrupted);
+  }
+}
+
 TEST(PanelTasks, RetryRejectsUnregisteredKind) {
   ensureDb();
   db().insert("INSERT OR REPLACE INTO tasks(id,name,kind,status,state,log,created,finished) "

@@ -187,6 +187,19 @@ TEST(Manager, RemoteControlGrantsServiceActionsByState) {
   EXPECT_TRUE(actions("pending").empty());
   config.management = false;
 }
+#ifndef OPENWRT
+TEST(Transport, StopDuringStartupCanRepeatWithoutServers) {
+  // A signal can arrive before the first service loop. An empty server list
+  // and a pending stop keep this path offline and bypass configuration reload.
+  const bool previous = stopping.exchange(true);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_NO_THROW(agent::run({}));
+    EXPECT_TRUE(stopping.load());
+  }
+  stopping.store(previous);
+}
+#endif
+
 TEST(Transport, DetachedProbeDestructionDoesNotWait) {
   auto budget = std::make_shared<ProbeBudget>();
   std::atomic_bool release = false, finished = false;

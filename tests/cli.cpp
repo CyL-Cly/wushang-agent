@@ -438,9 +438,38 @@ TEST(PanelTeardown, HttpServerBindFailureLeavesServerReusableAndStoppable) {
   holder.fd = -1;
 
   err.clear();
-  ASSERT_TRUE(server.start("127.0.0.1", 0, "", "", err)) << err;
-  server.stop();
-  server.stop();
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(server.start("127.0.0.1", 0, "", "", err)) << err;
+    server.requestStop();
+    server.requestStop();
+    server.stop();
+    server.stop();
+  }
+}
+
+TEST(PanelTeardown, StopInterruptsIdleConnectionsBeforeRebind) {
+  SocketFd holder;
+  uint16_t port = 0;
+  ASSERT_EQ(occupyLoopbackPort(holder, port), 0);
+  ::close(holder.fd);
+  holder.fd = -1;
+  panel::HttpServer server;
+  std::string err;
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(server.start("127.0.0.1", port, "", "", err)) << err;
+    SocketFd client;
+    client.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(client.fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    ASSERT_EQ(::connect(client.fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto before = std::chrono::steady_clock::now();
+    server.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(3));
+  }
 }
 
 TEST(PanelTeardown, BindFailureChildExitsOneWithoutSignalAcrossRepeatedRuns) {

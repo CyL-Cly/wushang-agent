@@ -321,10 +321,13 @@ struct PanelRuntimeGuard {
     if (stopped) return;
     stopped = true;
     agent::stopping.store(true);
+    server.requestStop();
     legacy.stop();
     stopDnsSchedulers();
+    stopTaskThreads();
     stopMonitorThread();
     server.stop();
+    db().close();
     setMainWakeFn({});
     g_mainWakeFd.store(-1, std::memory_order_relaxed);
     if (wakeFd >= 0) {
@@ -368,10 +371,6 @@ Options parseOptions(int argc, char **argv) {
 }
 
 } // namespace
-
-void notifyStopFromSignal() noexcept {
-  wakeMainFd();
-}
 
 int runPanel(int argc, char **argv) {
 #ifdef __GLIBC__
@@ -434,15 +433,14 @@ int runPanel(int argc, char **argv) {
   }
 
   int wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  HttpServer server;
+  LegacyMonitor legacyMonitor;
+  PanelRuntimeGuard guard{server, legacyMonitor, wakeFd};
   g_mainWakeFd.store(wakeFd, std::memory_order_relaxed);
   setMainWakeFn([] { wakeMainFd(); });
-
-  HttpServer server;
   server.setHandler(dispatchHttp);
   server.setWsHandler(handleWs);
   server.setStreamCheck(checkUploadStream);
-  LegacyMonitor legacyMonitor;
-  PanelRuntimeGuard guard{server, legacyMonitor, wakeFd};
 
   // Website directories and generated assets must be readable by the web worker.
   umask(0022);
@@ -510,6 +508,7 @@ int runPanel(int argc, char **argv) {
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
+    if (agent::stopping.load()) break;
     // Once update.sh exits (success or rollback) it releases the update lock;
     // clean the snapshot promptly without touching an active rollback.
     cleanupStaleUpgradeArchives();

@@ -14,6 +14,18 @@
 using namespace agent::accessip;
 using namespace agent;
 
+TEST(AccessWorker, IdleStopAndImmediateRestart) {
+  accessip::configure({});
+  for (int i = 0; i < 16; ++i) {
+    std::jthread worker(accessip::run);
+    if (i % 2) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    EXPECT_TRUE(worker.request_stop());
+    EXPECT_FALSE(worker.request_stop());
+    worker.join();
+    EXPECT_FALSE(worker.joinable());
+  }
+}
+
 class Access : public testing::Test {
 protected:
   fs::path dir = fs::temp_directory_path() / ("wushang-ip-" + std::to_string(std::random_device{}()));

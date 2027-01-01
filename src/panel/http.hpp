@@ -4,9 +4,12 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <openssl/ssl.h>
+#include <pthread.h>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +55,8 @@ struct Response {
   static Response file(const std::string &path, const std::string &downloadName = "");
 };
 
+class HttpServer;
+
 class Conn {
 public:
   int fd = -1;
@@ -62,6 +67,7 @@ public:
   int requests = 0;
   bool tlsReady = false;
   int64_t idleDeadlineMs = 0;
+  bool serverStopping() const noexcept;
   ~Conn();
   // >0 bytes, 0 EOF/error, -2 timeout (retry).
   int readRaw(char *buf, size_t len);
@@ -71,6 +77,10 @@ public:
   void shutdownConn();
   void compactBuf();
   size_t bufferedBytes() const { return bufOff < buf.size() ? buf.size() - bufOff : 0; }
+
+private:
+  friend class HttpServer;
+  HttpServer *owner_ = nullptr;
 };
 
 class HttpServer {
@@ -84,6 +94,7 @@ public:
   ~HttpServer() { stop(); }
   bool start(const std::string &bindAddr, int port, const std::string &certFile, const std::string &keyFile,
              std::string &err);
+  void requestStop();
   void stop();
   void setHandler(Handler h) { handler_ = std::move(h); }
   void setWsHandler(WsHandler h) { wsHandler_ = std::move(h); }
@@ -91,6 +102,7 @@ public:
   bool tls() const { return sslCtx_ != nullptr; }
 
 private:
+  friend class Conn;
   void acceptLoop();
   void wakeLoop();
   void enqueueConn(Conn *conn);
@@ -98,6 +110,7 @@ private:
   void workerLoop();
   void handleConn(Conn *conn);
   void releaseConn();
+  bool spawnWorker(std::function<void()> fn);
 
   int listenFd_ = -1;
   int wakeFd_ = -1;
@@ -123,7 +136,14 @@ private:
   size_t activeWorkers_ = 0;
   size_t idleWorkers_ = 0;
   size_t openConns_ = 0;
-  std::atomic_size_t wsCount_{0};
+  struct Worker {
+    pthread_t id{};
+    std::function<void()> fn;
+    std::atomic_bool done{false};
+  };
+  std::mutex workerMu_;
+  std::list<Worker> workers_;
+  std::set<int> clientFds_;
 };
 
 bool wsHandshake(Conn &c, const std::string &key);

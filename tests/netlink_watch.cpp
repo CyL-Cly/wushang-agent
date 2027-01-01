@@ -1,4 +1,5 @@
 #include "netlink_watch.hpp"
+#include "lws_log.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstring>
@@ -568,4 +569,29 @@ TEST(NetworkEventWatcher, NonLinuxStubOrLifecycleSafe) {
   watcher.stop();
   uint64_t last = 0;
   EXPECT_FALSE(watcher.changesSince(last).any());
+}
+
+TEST(NetworkEventWatcher, RapidStartStopAndRestart) {
+  NetworkEventWatcher watcher;
+  watcher.stop();
+  for (int i = 0; i < 16; ++i) {
+    // A restricted Linux host and the non-Linux stub may both decline start.
+    if (!watcher.start()) EXPECT_FALSE(watcher.running());
+    watcher.stop();
+    watcher.stop();
+    EXPECT_FALSE(watcher.running());
+  }
+}
+
+TEST(LwsLog, SuppressesOnlyOptionalNetlinkBindWarning) {
+  constexpr auto message = "rops_pt_init_destroy_netlink: netlink bind failed";
+  EXPECT_TRUE(ignoreLwsWarning(LLL_WARN, message));
+  EXPECT_TRUE(ignoreLwsWarning(LLL_WARN, "[W] rops_pt_init_destroy_netlink: netlink bind failed\r\n"));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_ERR, message));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_ERR | LLL_WARN, message));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_WARN, "HTTP 502"));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_WARN, "WebSocket disconnected"));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_WARN, "netlink bind failed"));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_WARN, "rops_pt_init_destroy_netlink: netlink bind failed again"));
+  EXPECT_FALSE(ignoreLwsWarning(LLL_WARN, "HTTP 502: rops_pt_init_destroy_netlink: netlink bind failed"));
 }

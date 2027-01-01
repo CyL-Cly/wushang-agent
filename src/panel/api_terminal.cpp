@@ -115,7 +115,7 @@ void handleTerminalWs(Conn &conn, const Request &req) {
   int64_t lastRevalidateMs = util::nowMs() - revalidateEveryMs;
 
   bool alive = true;
-  while (alive) {
+  while (alive && !conn.serverStopping()) {
     struct pollfd fds[4];
     nfds_t nfds = 0;
     fds[nfds].fd = master;
@@ -182,7 +182,8 @@ void handleTerminalWs(Conn &conn, const Request &req) {
         if (t == "i") {
           std::string d = msg.at("d").str();
           size_t off = 0;
-          while (off < d.size()) {
+          // A full PTY may remain unwritable even after the socket shuts down.
+          while (off < d.size() && !conn.serverStopping()) {
             ssize_t n = ::write(master, d.data() + off, d.size() - off);
             if (n > 0) off += size_t(n);
             else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
@@ -208,7 +209,8 @@ void handleTerminalWs(Conn &conn, const Request &req) {
       if (w == pid) {
         char buf[8192];
         ssize_t n;
-        while ((n = ::read(master, buf, sizeof buf)) > 0) sendOutput(buf, size_t(n));
+        while (!conn.serverStopping() && (n = ::read(master, buf, sizeof buf)) > 0)
+          sendOutput(buf, size_t(n));
         break;
       }
     }

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <list>
 #include <map>
 #include <set>
 #include <sys/types.h>
@@ -139,10 +140,16 @@ int64_t backoffSeconds(int attempts) {
 // state until a slot is free, so a queued task is never reported as running.
 std::mutex g_limitMu;
 std::condition_variable g_limitCv;
+struct TaskThread {
+  std::shared_ptr<Task> task;
+  std::atomic_bool done{false};
+  std::jthread thread;
+};
+std::list<TaskThread> g_taskThreads; // guarded by g_limitMu
 std::map<std::string, int> g_kindLimits;
 std::map<std::string, int> g_kindRunning;
 
-// Returns false when the task was cancelled while waiting for a slot.
+// Returns false on cancellation or service shutdown.
 // A paused task does not take a slot: it stays queued until it is resumed, so
 // pausing a queued task can never starve the other tasks of its kind. Kinds
 // without a limit go through the same wait, so a pause landing in the window
@@ -152,7 +159,7 @@ bool acquireKindSlot(const std::shared_ptr<Task> &task) {
   std::unique_lock lk(g_limitMu);
   bool limited = false;
   g_limitCv.wait(lk, [&] {
-    if (task->cancel.load()) return true;
+    if (agent::stopping.load() || task->cancel.load()) return true;
     if (task->pauseRequested.load()) return false;
     // The limit is read inside the predicate so a change made by
     // setKindConcurrencyLimit() is picked up by the waiters.
@@ -160,7 +167,7 @@ bool acquireKindSlot(const std::shared_ptr<Task> &task) {
     limited = it != g_kindLimits.end();
     return !limited || g_kindRunning[task->kind] < it->second;
   });
-  if (task->cancel.load()) return false;
+  if (agent::stopping.load() || task->cancel.load()) return false;
   if (limited) ++g_kindRunning[task->kind];
   return true;
 }
@@ -197,8 +204,12 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn);
 
 // Body of one task thread: waits for a concurrency slot, runs fn and records
 // the outcome.
-void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
+void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn, std::stop_token shutdown) {
   if (!acquireKindSlot(task)) {
+    if (agent::stopping.load()) {
+      releaseTaskLock(task); // leave pending/paused rows for recoverTasks()
+      return;
+    }
     int64_t now = util::nowSec();
     {
       std::lock_guard lock(task->mu);
@@ -220,7 +231,7 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
     bool pausedNow = false;
     {
       std::lock_guard lock(task->mu);
-      if (task->cancel.load() || task->state == TaskState::Cancelled) {
+      if (agent::stopping.load() || task->cancel.load() || task->state == TaskState::Cancelled) {
         cancelledEarly = true;
         break;
       }
@@ -269,9 +280,16 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
     task->append("未知异常");
     rc = 1;
   }
+  // An interrupted runner is recovered according to its persisted kind. A
+  // service stop must not turn resumable work into a user cancellation.
+  if (shutdown.stop_requested() && rc != 0) {
+    syncTask(task);
+    releaseTaskLock(task);
+    return;
+  }
   int64_t now = util::nowSec();
   TaskState finalState;
-  if (task->cancel.load()) {
+  if (task->cancel.load() && !shutdown.stop_requested()) {
     finalState = TaskState::Cancelled;
   } else if (rc == 0) {
     finalState = TaskState::Success;
@@ -318,6 +336,10 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
     g_limitCv.wait_for(lk, std::chrono::seconds(backoffSeconds(task->attempts)),
                        [&] { return task->cancel.load() || agent::stopping.load(); });
     lk.unlock();
+    if (agent::stopping.load()) {
+      releaseTaskLock(task);
+      return;
+    }
     if (task->cancel.load()) {
       {
         std::lock_guard lock(task->mu);
@@ -334,10 +356,6 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
       pruneFinishedTasks();
       return;
     }
-    if (agent::stopping.load()) {
-      releaseTaskLock(task);
-      return;
-    }
     task->append("[" + util::formatLocal(util::nowSec()) + "] 自动重试（第 " + std::to_string(task->attempts + 1) +
                  " 次）");
     spawn(task, fn);
@@ -347,21 +365,35 @@ void runTaskBody(const std::shared_ptr<Task> &task, TaskFn fn) {
   pruneFinishedTasks();
 }
 
-// Runs fn in a detached thread, driving the persisted state machine.
+// Register before launching so even a fast retry cannot escape the stop barrier.
 void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
   try {
-    std::thread([task, fn]() {
-      // The database connection is closed on purpose while a backup is being
-      // restored: an escaping exception must end this task, not the process.
-      try {
-        runTaskBody(task, fn);
-      } catch (...) {
+    std::unique_lock lock(g_limitMu);
+    if (agent::stopping.load()) {
+      lock.unlock();
+      releaseTaskLock(task);
+      return;
+    }
+    g_taskThreads.remove_if([](const TaskThread &worker) { return worker.done.load(); });
+    auto &worker = g_taskThreads.emplace_back();
+    worker.task = task;
+    try {
+      worker.thread = std::jthread([task, fn = std::move(fn), &worker](std::stop_token shutdown) mutable {
+        // A restore may temporarily close the database. Contain task failures.
         try {
-          releaseTaskLock(task);
+          runTaskBody(task, std::move(fn), shutdown);
         } catch (...) {
+          try {
+            releaseTaskLock(task);
+          } catch (...) {
+          }
         }
-      }
-    }).detach();
+        worker.done.store(true);
+      });
+    } catch (...) {
+      g_taskThreads.pop_back();
+      throw;
+    }
   } catch (const std::exception &e) {
     {
       std::lock_guard lock(task->mu);
@@ -376,6 +408,22 @@ void spawn(const std::shared_ptr<Task> &task, TaskFn fn) {
 }
 
 } // namespace
+
+void stopTaskThreads() {
+  std::list<TaskThread> workers;
+  {
+    std::lock_guard lock(g_limitMu);
+    workers.swap(g_taskThreads);
+    for (auto &worker : workers) {
+      if (worker.done.load() || worker.task->cancel.load()) continue;
+      worker.thread.request_stop();
+      worker.task->cancel.store(true); // interrupt running subprocesses
+    }
+  }
+  g_limitCv.notify_all();
+  // Joining under g_limitMu would deadlock slot release and retry waiters.
+  for (auto &worker : workers) worker.thread.join();
+}
 
 const char *taskStateName(TaskState s) { return kStateNames[int(s)]; }
 const char *taskStateLabel(TaskState s) { return kStateLabels[int(s)]; }
@@ -431,6 +479,7 @@ void Task::setResult(const std::string &text) {
 
 std::shared_ptr<Task> startTask(const std::string &name, const std::string &kind, TaskFn fn,
                                 const TaskOptions &opt) {
+  if (agent::stopping.load()) return nullptr;
   auto task = std::make_shared<Task>();
   task->id = util::randomHex(8);
   task->name = name;

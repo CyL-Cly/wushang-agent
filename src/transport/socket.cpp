@@ -12,10 +12,11 @@
 #include "openwrt.hpp"
 #include "wol.hpp"
 #include "netlink_watch.hpp"
-#include <libwebsockets.h>
+#include "lws_log.hpp"
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #if defined(__linux__)
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -512,7 +513,6 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
   s.logs = &logs;
   s.signals = &sessionSignals;
   uint64_t lastEpoch = watcher.epoch();
-  std::stop_callback wakeOnStop(stop, [&hub] { hub.wakeAll(); });
   lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
   ThrottleGate contextCreateLog(3, 10, std::chrono::minutes(10));
   std::unique_ptr<lws_context, decltype(&closeContext)> context(nullptr, closeContext);
@@ -697,6 +697,8 @@ void serve(std::stop_token stop, const std::shared_ptr<ProbeBudget> &probeBudget
 void worker(std::stop_token stop, Config server, std::shared_ptr<ProbeBudget> budget, NetWakeHub &hub,
             NetworkEventWatcher &watcher) {
   config = std::move(server);
+  // Keep the callback registered during the exception backoff too.
+  std::stop_callback wakeOnStop(stop, [&hub] { hub.wakeAll(); });
   while (!stop.stop_requested() && !stopping) {
     try {
       serve(stop, budget, hub, watcher);
@@ -708,17 +710,22 @@ void worker(std::stop_token stop, Config server, std::shared_ptr<ProbeBudget> bu
 }
 } // namespace
 void run(const std::vector<Config> &servers) {
-  lws_set_log_level(LLL_ERR | LLL_WARN, nullptr);
-  // Retain a TLS context until process exit. Destroying the last one on a
+  // Retain one TLS context per process. Destroying the last one on a
   // reload can shut OpenSSL down underneath a detached curl probe.
-  static lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
-  lws_context_creation_info info{};
-  info.port = CONTEXT_PORT_NO_LISTEN;
-  info.protocols = protocols;
-  info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-  info.fd_limit_per_thread = 32;
-  if (!lws_create_context(&info))
-    throw std::runtime_error("TLS initialization failed");
+  static std::once_flag init;
+  std::call_once(init, [] {
+    lws_set_log_level(LLL_ERR | LLL_WARN, [](int level, const char *line) {
+      if (line && !ignoreLwsWarning(level, line)) lwsl_emit_stderr(level, line);
+    });
+    static lws_protocols protocols[] = {{security::subprotocol, callback, 0, 65536}, {}};
+    lws_context_creation_info info{};
+    info.port = CONTEXT_PORT_NO_LISTEN;
+    info.protocols = protocols;
+    info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+    info.fd_limit_per_thread = 32;
+    if (!lws_create_context(&info))
+      throw std::runtime_error("TLS initialization failed");
+  });
   auto budget = std::make_shared<ProbeBudget>();
   // Declared before workers so exception unwinding joins workers before destroying hub/watcher.
   NetWakeHub hub;
@@ -768,9 +775,23 @@ void run(const std::vector<Config> &servers) {
       warned = true;
     }
   }
-  // Join every worker before stopping the watcher so worker threads never touch
-  // a destroyed NetworkEventWatcher, and watcher is joined before run() returns.
+  // Wake all service loops and the idle access worker before waiting on any
+  // one of them. Each socket thread unregisters and destroys its own context.
+  for (auto &entry : workers)
+    entry.second.second.request_stop();
+#ifdef WUSHANG_ACCESS_IP
+  accessWorker.request_stop();
+#endif
+#ifdef OPENWRT
+  openwrtWorker.request_stop();
+#endif
   workers.clear();
+#ifdef WUSHANG_ACCESS_IP
+  accessWorker.join();
+#endif
+#ifdef OPENWRT
+  openwrtWorker.join();
+#endif
   watcher.stop();
 }
 } // namespace agent

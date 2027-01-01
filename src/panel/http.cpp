@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -58,12 +59,21 @@ Response Response::file(const std::string &path, const std::string &downloadName
   return r;
 }
 
+bool Conn::serverStopping() const noexcept {
+  return owner_ && !owner_->running_.load();
+}
+
 Conn::~Conn() {
   if (ssl) {
     SSL_free(ssl);
     ssl = nullptr;
   }
   if (fd >= 0) {
+    // Unregister before close so shutdown cannot target a recycled fd.
+    if (owner_) {
+      std::lock_guard lock(owner_->workerMu_);
+      owner_->clientFds_.erase(fd);
+    }
     ::close(fd);
     fd = -1;
   }
@@ -192,17 +202,6 @@ constexpr int64_t kStreamBodyDeadlineMs = 1800000; // complete body of a streame
 constexpr int64_t kRateWindowMs = 10000;           // transfer-rate window
 constexpr size_t kMinBytesPerWindow = 10u * 1024u; // ~1 KiB/s average minimum
 constexpr int64_t kQueueDeadlineMs = 10000;        // max time a conn may wait in readyQueue_
-
-bool spawnDetachedSmallStack(void *(*fn)(void *), void *arg) {
-  pthread_attr_t attr;
-  if (pthread_attr_init(&attr) != 0) return false;
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&attr, kWorkerStackBytes);
-  pthread_t tid{};
-  int rc = pthread_create(&tid, &attr, fn, arg);
-  pthread_attr_destroy(&attr);
-  return rc == 0;
-}
 
 bool acceptTls(Conn *conn, const std::atomic_bool &running) {
   if (!conn->ssl) return false;
@@ -391,24 +390,37 @@ bool writeFdAll(int fd, const char *data, size_t len) {
   return true;
 }
 
-struct WsTask {
-  HttpServer::WsHandler handler;
-  Conn *conn;
-  Request req;
-  std::atomic_size_t *wsCount;
-};
-
-void *runWsEntry(void *arg) {
-  std::unique_ptr<WsTask> t(static_cast<WsTask *>(arg));
-  try {
-    if (t->handler) t->handler(*t->conn, t->req);
-  } catch (...) {
-  }
-  delete t->conn;
-  t->wsCount->fetch_sub(1, std::memory_order_relaxed);
-  return nullptr;
-}
 } // namespace
+
+bool HttpServer::spawnWorker(std::function<void()> fn) {
+  std::lock_guard lock(workerMu_);
+  if (!running_.load()) return false;
+  // Reap completed small-stack workers during normal operation as well.
+  workers_.remove_if([](const Worker &worker) {
+    if (!worker.done.load()) return false;
+    pthread_join(worker.id, nullptr);
+    return true;
+  });
+  auto &worker = workers_.emplace_back();
+  worker.fn = std::move(fn);
+  auto entry = [](void *arg) -> void * {
+    auto &worker = *static_cast<Worker *>(arg);
+    worker.fn();
+    worker.fn = {};
+    worker.done.store(true);
+    return nullptr;
+  };
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) {
+    workers_.pop_back();
+    return false;
+  }
+  pthread_attr_setstacksize(&attr, kWorkerStackBytes);
+  int rc = pthread_create(&worker.id, &attr, entry, &worker);
+  pthread_attr_destroy(&attr);
+  if (rc != 0) workers_.pop_back();
+  return rc == 0;
+}
 
 bool HttpServer::start(const std::string &bindAddr, int port, const std::string &certFile,
                        const std::string &keyFile, std::string &err) {
@@ -505,31 +517,45 @@ void HttpServer::wakeLoop() {
   }
 }
 
-void HttpServer::stop() {
-  pq::setPanelListenerMode("inactive");
-  bool wasRunning = running_.exchange(false);
-  if (!wasRunning && listenFd_ < 0 && wakeFd_ < 0) return;
-  wakeLoop();
-  if (listenFd_ >= 0) {
-    ::shutdown(listenFd_, SHUT_RDWR);
-    ::close(listenFd_);
-    listenFd_ = -1;
-  }
-  if (acceptThread_.joinable()) acceptThread_.join();
+void HttpServer::requestStop() {
   {
-    std::unique_lock lk(poolMu_);
-    poolCv_.notify_all();
+    // Pair the predicate change with the idle workers' wait, so a notification
+    // cannot land between checking running_ and entering the 30s wait.
+    std::lock_guard lock(poolMu_);
+    if (!running_.exchange(false)) return;
+  }
+  wakeLoop();
+  // Interrupt accept/read/poll, but leave close and SSL_free to the owners.
+  if (listenFd_ >= 0) ::shutdown(listenFd_, SHUT_RDWR);
+  poolCv_.notify_all();
+  std::lock_guard lock(workerMu_);
+  for (int fd : clientFds_) ::shutdown(fd, SHUT_RDWR);
+}
+
+void HttpServer::stop() {
+  requestStop();
+  if (listenFd_ < 0 && wakeFd_ < 0) return;
+  pq::setPanelListenerMode("inactive");
+  if (acceptThread_.joinable()) acceptThread_.join();
+  std::list<Worker> workers;
+  {
+    std::lock_guard lock(workerMu_);
+    workers.swap(workers_);
+  }
+  for (auto &worker : workers) pthread_join(worker.id, nullptr);
+  {
+    std::lock_guard lk(poolMu_);
     while (!readyQueue_.empty()) {
       Conn *c = readyQueue_.front();
       readyQueue_.pop_front();
       if (openConns_ > 0) --openConns_;
       delete c;
     }
-    poolCv_.wait(lk, [&] { return activeWorkers_ == 0; });
   }
-  // Wait briefly for any active WS threads holding SSL* before freeing SSL_CTX.
-  for (int i = 0; i < 50 && wsCount_.load() > 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  if (listenFd_ >= 0) {
+    ::close(listenFd_);
+    listenFd_ = -1;
+  }
   if (wakeFd_ >= 0) {
     ::close(wakeFd_);
     wakeFd_ = -1;
@@ -555,21 +581,9 @@ void HttpServer::enqueueConn(Conn *conn) {
       needSpawn = true;
     }
   }
-  if (needSpawn) {
-    struct Arg {
-      HttpServer *self;
-    };
-    auto *arg = new Arg{this};
-    auto entry = [](void *p) -> void * {
-      std::unique_ptr<Arg> a(static_cast<Arg *>(p));
-      a->self->workerLoop();
-      return nullptr;
-    };
-    if (!spawnDetachedSmallStack(entry, arg)) {
-      delete arg;
-      std::lock_guard lk(poolMu_);
-      if (activeWorkers_ > 0) --activeWorkers_;
-    }
+  if (needSpawn && !spawnWorker([this] { workerLoop(); })) {
+    std::lock_guard lk(poolMu_);
+    if (activeWorkers_ > 0) --activeWorkers_;
   }
   poolCv_.notify_one();
 }
@@ -688,6 +702,12 @@ void HttpServer::acceptLoop() {
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
         auto *conn = new Conn();
         conn->fd = cfd;
+        conn->owner_ = this;
+        {
+          std::lock_guard lock(workerMu_);
+          clientFds_.insert(cfd);
+          if (!running_.load()) ::shutdown(cfd, SHUT_RDWR);
+        }
         char ip[INET6_ADDRSTRLEN] = {0};
         if (ss.ss_family == AF_INET) {
           inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(&ss)->sin_addr, ip, sizeof ip);
@@ -1138,16 +1158,16 @@ void HttpServer::handleConn(Conn *c) {
     // terminal sessions never block the bounded HTTP worker pool.
     if (util::lower(req.header("upgrade")) == "websocket") {
       if (wsHandler_) {
-        wsCount_.fetch_add(1, std::memory_order_relaxed);
-        auto *task = new WsTask{wsHandler_, c, std::move(req), &wsCount_};
-        if (!spawnDetachedSmallStack(runWsEntry, task)) {
-          wsCount_.fetch_sub(1, std::memory_order_relaxed);
-          delete task;
-          releaseConn();
+        if (!spawnWorker([this, c, req = std::move(req)] {
+              std::unique_ptr<Conn> owner(c);
+              try {
+                wsHandler_(*owner, req);
+              } catch (...) {
+              }
+            })) {
           delete c;
-        } else {
-          releaseConn();
         }
+        releaseConn();
         return;
       }
       break;
