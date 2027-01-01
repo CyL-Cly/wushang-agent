@@ -27,6 +27,8 @@ import { apiUrl, errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useTaskStore } from '../../stores/tasks'
 import ExpiryBadge from '../../components/ExpiryBadge.vue'
+import CertificateOrders from './CertificateOrders.vue'
+import { autoRenewTargets, groupCertOrders, runAutoRenewBatch } from '../../utils/certRenewal'
 import {
   certExpiryInfo,
   certPatterns,
@@ -48,7 +50,8 @@ const zones = ref<DnsZone[]>([])
 const statusFilter = ref<string | null>(null)
 const keyword = ref(typeof route.query.domain === 'string' ? route.query.domain : '')
 const checked = ref<number[]>([])
-const renewal = ref<Record<string, any> | null>(null)
+const renewal = ref<Awaited<ReturnType<typeof certApi.renewal>> | null>(null)
+const ordersByCert = computed(() => groupCertOrders(renewal.value?.acme_orders))
 const expiryFilter = ref<'all' | 'ok' | 'warning' | 'critical' | 'expired'>('all')
 
 const siteList = ref<Site[]>([])
@@ -96,6 +99,22 @@ const displayCerts = computed<Certificate[]>(() => {
     .slice()
     .sort(compareCertExpiry)
 })
+
+const selectedCerts = computed(() => {
+  const ids = new Set(checked.value)
+  return displayCerts.value.filter((cert) => ids.has(cert.id))
+})
+// A filter change must not leave hidden domains in the next batch.
+watch(displayCerts, () => {
+  if (checked.value.length !== selectedCerts.value.length) checked.value = selectedCerts.value.map((cert) => cert.id)
+})
+
+const updatingRenewal = reactive(new Set<number>())
+const batchProgress = ref<{ enabled: boolean; done: number; total: number } | null>(null)
+const batchFailure = ref<{ summary: string; details: string[] } | null>(null)
+const canEnable = computed(() => autoRenewTargets(selectedCerts.value, true).length)
+const canDisable = computed(() => autoRenewTargets(selectedCerts.value, false).length)
+const manualCount = computed(() => selectedCerts.value.length - canEnable.value - canDisable.value)
 
 const expiryFilterNames: Record<string, string> = {
   all: '全部到期状态',
@@ -547,13 +566,49 @@ async function batchRenew() {
   }
 }
 
-async function toggleAutoRenew(row: Certificate, value: boolean) {
+async function setAutoRenew(id: number, enabled: boolean) {
+  updatingRenewal.add(id)
   try {
-    await certApi.update(row.id, { auto_renew: value })
-    row.auto_renew = value
+    await certApi.update(id, { auto_renew: enabled })
+    const current = allCerts.value.find((cert) => cert.id === id)
+    if (current) current.auto_renew = enabled
+  } finally {
+    updatingRenewal.delete(id)
+  }
+}
+
+async function toggleAutoRenew(row: Certificate, value: boolean) {
+  if (batchProgress.value || updatingRenewal.has(row.id) || row.provider === 'manual') return
+  try {
+    await setAutoRenew(row.id, value)
   } catch (e) {
     message.error('操作失败：' + errorMessage(e))
     await certs.run()
+  }
+}
+
+async function batchAutoRenew(enabled: boolean) {
+  if (batchProgress.value || updatingRenewal.size || !selectedCerts.value.length) return
+  batchFailure.value = null
+  try {
+    const result = await runAutoRenewBatch(selectedCerts.value, enabled, setAutoRenew, (done, total) => {
+      batchProgress.value = { enabled, done, total }
+    })
+    const failedIds = new Set(result.failures.map((failure) => failure.id))
+    checked.value = selectedCerts.value.filter((cert) => failedIds.has(cert.id)).map((cert) => cert.id)
+    const action = enabled ? '开启' : '关闭'
+    const summary = `批量${action}自动续期完成，成功 ${result.succeeded} 张，跳过 ${result.skipped} 张，失败 ${result.failures.length} 张`
+    if (result.failures.length) {
+      batchFailure.value = {
+        summary,
+        details: result.failures.map(({ domain, error }) => `${domain} · ${errorMessage(error)}`),
+      }
+    } else {
+      message.success(summary)
+    }
+    await certs.run()
+  } finally {
+    batchProgress.value = null
   }
 }
 
@@ -588,30 +643,32 @@ function download(row: Certificate, type: 'cert' | 'key') {
   window.open(apiUrl(`/api/certificates/${row.id}/download`, { type: type === 'key' ? 'key' : undefined }), '_blank')
 }
 
-const statusTag = (row: Certificate) => {
-  const map: Record<string, { type: 'success' | 'error' | 'warning' | 'info' | 'default'; label: string }> = {
-    issued: { type: 'success', label: '已签发' },
-    issuing: { type: 'info', label: '签发中' },
-    failed: { type: 'error', label: '失败' },
-    expired: { type: 'warning', label: '已过期' },
-  }
-  const s = map[row.status] || { type: 'default', label: row.status || '未知' }
-  const extra = row.staging ? '（测试环境）' : ''
-  return h(NTag, { size: 'small', bordered: false, type: s.type }, { default: () => s.label + extra })
+const narrowTable = ref(false)
+let narrowViewport: MediaQueryList
+function updateTableLayout() {
+  narrowTable.value = narrowViewport.matches
+}
+
+function renderOrders(row: Certificate) {
+  return h(CertificateOrders, { key: row.id, cert: row, fallbackOrders: ordersByCert.value.get(row.id) })
 }
 
 const columns = computed<DataTableColumns<Certificate>>(() => [
-  { type: 'selection' },
+  { type: 'selection', disabled: () => !!batchProgress.value },
   {
     title: '域名',
     key: 'domain',
-    minWidth: 220,
+    minWidth: narrowTable.value ? 236 : 220,
     render: (row) =>
-      h('div', null, [
+      h('div', { style: 'overflow-wrap: anywhere' }, [
         h('div', { class: 'cert-domain' }, row.domain),
         h('div', { class: 'ws-muted cert-sub' }, row.covers),
+        narrowTable.value ? h('div', { style: 'margin-top: 6px' }, [renderOrders(row)]) : null,
       ]),
   },
+  ...(narrowTable.value ? [] : [
+    { title: '状态 / ACME 订单', key: 'status', minWidth: 240, render: renderOrders },
+  ]),
   {
     title: '服务商 / CA',
     key: 'provider',
@@ -642,7 +699,6 @@ const columns = computed<DataTableColumns<Certificate>>(() => [
         ]),
       ]),
   },
-  { title: '状态', key: 'status', minWidth: 130, render: (row) => statusTag(row) },
   {
     title: '绑定 / 部署',
     key: 'deployed_sites',
@@ -669,7 +725,9 @@ const columns = computed<DataTableColumns<Certificate>>(() => [
       h(NSwitch, {
         value: row.auto_renew,
         size: 'small',
-        disabled: row.provider === 'manual',
+        loading: updatingRenewal.has(row.id),
+        disabled: row.provider === 'manual' || !!batchProgress.value,
+        'aria-label': `${row.domain} 自动续期`,
         'onUpdate:value': (v: boolean) => toggleAutoRenew(row, v),
       }),
   },
@@ -698,12 +756,19 @@ const columns = computed<DataTableColumns<Certificate>>(() => [
   },
 ])
 
+async function loadRenewal() {
+  try {
+    renewal.value = await certApi.renewal()
+  } catch (e) {
+    message.error('加载续期信息失败：' + errorMessage(e))
+  }
+}
+
 async function loadMeta() {
   try {
-    const [acc, zn, ren] = await Promise.all([dnsApi.accounts(), dnsApi.zones(), certApi.renewal()])
+    const [acc, zn] = await Promise.all([dnsApi.accounts(), dnsApi.zones(), loadRenewal()])
     accounts.value = acc
     zones.value = zn
-    renewal.value = ren
   } catch (e) {
     message.error('加载基础数据失败：' + errorMessage(e))
   }
@@ -720,7 +785,10 @@ function stopIssuingPoll() {
 }
 watch(hasIssuing, (on) => {
   stopIssuingPoll()
-  if (!on) return
+  if (!on) {
+    if (renewal.value?.acme_orders) void loadRenewal()
+    return
+  }
   issuingTimer = window.setInterval(() => {
     if (!document.hidden) void certs.poll()
   }, 3000)
@@ -810,16 +878,25 @@ const bindingColumns = computed<DataTableColumns<SiteBindingRow>>(() => [
   },
 ])
 
-function onGlobalRefresh() {
+function refreshCerts() {
   void certs.run()
+  void loadRenewal()
+}
+
+function onGlobalRefresh() {
+  refreshCerts()
   void loadSiteBindings()
 }
 
 onBeforeUnmount(() => {
   window.removeEventListener('ws:refresh', onGlobalRefresh)
+  narrowViewport?.removeEventListener('change', updateTableLayout)
 })
 
 onMounted(async () => {
+  narrowViewport = window.matchMedia('(max-width: 720px)')
+  narrowViewport.addEventListener('change', updateTableLayout)
+  updateTableLayout()
   window.addEventListener('ws:refresh', onGlobalRefresh)
   void loadSiteBindings()
   await loadMeta()
@@ -839,21 +916,13 @@ onMounted(async () => {
       <div>
         <h1 class="ws-page-title">证书列表</h1>
         <div class="ws-muted head-sub">
-          每张证书覆盖主域名和泛域名。添加 DNS 账号并同步域名后，由你在弹窗中勾选要申请证书的<router-link class="ws-link" to="/domains/zones">托管域名</router-link>；已签发的证书会自动续期，可在<router-link class="ws-link" to="/sites">网站管理</router-link>查看部署情况。
+          添加 DNS 账号并同步域名后，勾选要申请证书的<router-link class="ws-link" to="/domains/zones">托管域名</router-link>。可在列表中批量调整自动续期，或前往<router-link class="ws-link" to="/sites">网站管理</router-link>查看部署情况。
         </div>
       </div>
       <n-space>
-        <n-button secondary @click="certs.run()">
+        <n-button secondary @click="refreshCerts">
           <template #icon><RefreshCw :size="15" /></template>
           刷新
-        </n-button>
-        <n-button secondary :disabled="!checked.length" @click="batchRenew">
-          <template #icon><RotateCw :size="15" /></template>
-          续期选中（{{ checked.length }}）
-        </n-button>
-        <n-button secondary :disabled="!checked.length" @click="batchDeploy">
-          <template #icon><ServerCog :size="15" /></template>
-          部署选中
         </n-button>
         <n-button secondary @click="uploader.show = true">
           <template #icon><Upload :size="15" /></template>
@@ -959,15 +1028,47 @@ onMounted(async () => {
           <n-button v-if="keyword || expiryFilter !== 'all'" size="tiny" quaternary class="reset-cert-filter" @click="resetCertFilters">重置筛选</n-button>
         </n-space>
       </div>
+      <div v-if="checked.length || batchProgress" class="batch-bar">
+        <span v-if="batchProgress" class="ws-num" role="status">
+          正在{{ batchProgress.enabled ? '开启' : '关闭' }}自动续期 · {{ batchProgress.done }} / {{ batchProgress.total }}
+        </span>
+        <span v-else class="ws-num">
+          已选 {{ checked.length }} 张
+          <span v-if="manualCount" class="ws-muted"> · {{ manualCount }} 张手动证书不支持自动续期</span>
+        </span>
+        <n-button size="small" secondary type="primary" :disabled="!!batchProgress || !!updatingRenewal.size || !canEnable" @click="batchAutoRenew(true)">
+          批量开启自动续期
+        </n-button>
+        <n-button size="small" secondary type="warning" :disabled="!!batchProgress || !!updatingRenewal.size || !canDisable" @click="batchAutoRenew(false)">
+          批量关闭自动续期
+        </n-button>
+        <n-button size="small" secondary :disabled="!!batchProgress" @click="batchRenew">
+          <template #icon><RotateCw :size="15" /></template>
+          续期选中（{{ checked.length }}）
+        </n-button>
+        <n-button size="small" secondary :disabled="!!batchProgress" @click="batchDeploy">
+          <template #icon><ServerCog :size="15" /></template>
+          部署选中
+        </n-button>
+      </div>
+      <n-alert v-if="batchFailure" type="warning" closable style="margin-top: 12px" @close="batchFailure = null">
+        <div role="status">{{ batchFailure.summary }}</div>
+        <ul class="batch-errors">
+          <li v-for="(detail, index) in batchFailure.details" :key="index">{{ detail }}</li>
+        </ul>
+      </n-alert>
       <n-data-table
         v-model:checked-row-keys="checked"
         :columns="columns"
         :data="displayCerts"
         :loading="certs.loading.value"
         :row-key="(r: Certificate) => r.id"
+        :scroll-x="narrowTable ? 1220 : 1440"
         size="small"
         style="margin-top: 12px; min-height: 240px"
-      />
+      >
+        <template #empty>{{ keyword || statusFilter || expiryFilter !== 'all' ? '没有符合筛选条件的证书' : '暂无证书，可申请或上传证书' }}</template>
+      </n-data-table>
     </n-card>
 
     <n-card
@@ -1144,12 +1245,11 @@ onMounted(async () => {
     </n-modal>
 
     <!-- 版本 -->
-    <n-drawer v-model:show="versions.show" placement="right" :width="520">
+    <n-drawer v-model:show="versions.show" placement="right" width="min(520px, 100vw)">
       <n-drawer-content :title="`证书版本 · ${versions.cert?.domain || ''}`" :native-scrollbar="false">
         <n-alert v-if="versions.cert" type="info" :show-icon="true" style="margin-bottom: 12px">
           <div>下次续期：{{ versions.cert.next_renew ? formatTime(versions.cert.next_renew) : '未安排' }}</div>
           <div>上次续期：{{ versions.cert.last_renew ? formatTime(versions.cert.last_renew) : '-' }} {{ versions.cert.last_renew_result || '' }}</div>
-          <div v-if="versions.cert.message">失败原因：{{ versions.cert.message }}</div>
         </n-alert>
         <div v-for="v in versions.rows" :key="v.version" class="ver-item">
           <div class="ver-head">
@@ -1192,6 +1292,24 @@ onMounted(async () => {
   gap: 10px;
   flex-wrap: wrap;
 }
+.batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--ws-bg-soft);
+  font-size: 13px;
+}
+.batch-errors {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
 .ver-item {
   padding: 10px 0;
   border-bottom: 1px solid var(--ws-border);
@@ -1199,6 +1317,7 @@ onMounted(async () => {
 .ver-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .ver-sub {

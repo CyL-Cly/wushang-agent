@@ -198,6 +198,18 @@ export const dnsApi = {
 
 // ------------------------- certificates -------------------------
 
+export interface AcmeOrder {
+  id?: number
+  cert_id?: number
+  kind: string
+  status: string
+  attempts?: number
+  last_error?: string
+  message?: string
+  next_retry?: number
+  updated?: number
+}
+
 export interface Certificate extends Row {
   id: number
   domain: string
@@ -210,6 +222,9 @@ export interface Certificate extends Row {
   message: string
   staging: boolean
   auto_renew: boolean
+  acme_orders?: AcmeOrder[]
+  last_error?: string
+  next_retry?: number
   last_renew: number
   last_renew_result: string
   next_renew: number
@@ -263,7 +278,7 @@ export const certApi = {
   rollback: (id: number | string, version: string) => post<Row>(`/api/certificates/${id}/rollback`, { version }),
   bindPanel: (id: number | string) => post<{ domain: string; rebound: boolean }>(`/api/certificates/${id}/panel`),
   remove: (id: number | string) => del<Row>(`/api/dns/certs/${id}`),
-  renewal: () => get<Row>('/api/dns/renewal'),
+  renewal: () => get<Row & { acme_orders?: AcmeOrder[] }>('/api/dns/renewal'),
   installRenewal: (body: Row = {}) => post<Row>('/api/dns/renewal', body),
   caSettings: () => get<CaSettings>('/api/certificates/ca'),
   saveCaSettings: (body: Row) => post<CaSettings>('/api/certificates/ca', body),
