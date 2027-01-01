@@ -59,6 +59,11 @@ bool useProxy() {
   if (const char *tz = std::getenv("TZ"); tz && *tz)
     return domestic(tz);
   string zone;
+#ifdef OPENWRT
+  // OpenWrt writes the POSIX timezone here even when /etc/localtime points to /tmp.
+  if (std::ifstream("/etc/TZ") >> zone && domestic(zone))
+    return true;
+#endif
   if (std::ifstream("/etc/timezone") >> zone && domestic(zone))
     return true;
   std::error_code ec;
