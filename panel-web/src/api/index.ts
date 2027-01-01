@@ -108,14 +108,22 @@ export interface TaskItem {
   created?: number
   started?: number
   finished?: number
+  exit_code?: number | null
   result?: string
   log?: string
   payload?: string
   [k: string]: unknown
 }
 
+export interface TaskRun extends Pick<TaskItem, 'state' | 'status' | 'state_label' | 'started' | 'finished' | 'exit_code'> {
+  attempt?: number
+  attempt_no?: number
+}
+
 export interface TaskDetail extends TaskItem {
   children?: TaskItem[]
+  runs?: TaskRun[]
+  task_runs?: TaskRun[]
 }
 
 export const api = {

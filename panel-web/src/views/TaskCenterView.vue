@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { NButton, NEmpty, NIcon, NInput, NSpin, NSwitch, NTabs, NTabPane } from 'naive-ui'
+import { NButton, NEmpty, NIcon, NInput, NSpin, NSwitch } from 'naive-ui'
 import { ArrowDownToLine, RefreshCw, RotateCcw, Search } from 'lucide-vue-next'
 import TaskCard from '../components/TaskCard.vue'
+import TaskStatusPills from '../components/TaskStatusPills.vue'
 import { api } from '../api'
-import { isTaskActive, isTaskSuccess, taskStateKey, useTaskStore } from '../stores/tasks'
+import { useTaskStore } from '../stores/tasks'
+import { filterTasks, type TaskFilter } from '../utils/taskCenter'
 import { useTaskLogPrefs } from '../composables/useTaskLogPrefs'
 import { filterLogItems, toLogLineItems, type TaskLogLevelFilter } from '../utils/taskLogs'
 
@@ -22,35 +24,26 @@ interface CardExpose {
 }
 
 const store = useTaskStore()
-const tab = ref<'all' | 'active' | 'success' | 'failed'>('all')
+const status = ref<TaskFilter>('all')
 const keyword = ref('')
 
 const { logKeyword: logQuery, logLevel, autoScroll: autoScrollBottom } = useTaskLogPrefs()
 
 const sorted = computed(() => [...store.items].sort((a, b) => Number(b.created || 0) - Number(a.created || 0)))
 
-function inTab(t: (typeof store.items)[number], k: typeof tab.value): boolean {
-  if (k === 'all') return true
-  if (k === 'active') return isTaskActive(t)
-  if (k === 'success') return isTaskSuccess(t)
-  return ['failed', 'cancelled', 'interrupted'].includes(taskStateKey(t))
-}
-
-const counts = computed(() => ({
-  all: store.items.length,
-  active: store.items.filter((t) => inTab(t, 'active')).length,
-  success: store.items.filter((t) => inTab(t, 'success')).length,
-  failed: store.items.filter((t) => inTab(t, 'failed')).length,
-}))
-
-const list = computed(() => {
+const searched = computed(() => {
   const q = keyword.value.trim().toLowerCase()
-  return sorted.value.filter((t) => {
-    if (!inTab(t, tab.value)) return false
-    if (!q) return true
-    return `${t.name || ''} ${t.kind || ''} ${t.id || ''} ${t.result || ''}`.toLowerCase().includes(q)
-  })
+  if (!q) return sorted.value
+  return sorted.value.filter((t) =>
+    `${t.name || ''} ${t.kind || ''} ${t.id || ''} ${t.result || ''}`.toLowerCase().includes(q),
+  )
 })
+const list = computed(() => filterTasks(searched.value, status.value))
+
+function resetTaskFilters() {
+  keyword.value = ''
+  status.value = 'all'
+}
 
 // ---------------- 跨任务日志检索与快速定位 ----------------
 
@@ -179,7 +172,7 @@ watch(streamActive, (on) => {
   }
 })
 
-watch(logQuery, () => {
+watch([logQuery, logLevel, keyword, status], () => {
   streamDisplayLimit.value = STREAM_PAGE
 })
 
@@ -231,14 +224,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <n-tabs v-model:value="tab" type="line" size="small">
-      <n-tab-pane name="all" :tab="`全部 (${counts.all})`" />
-      <n-tab-pane name="active" :tab="`进行中 (${counts.active})`" />
-      <n-tab-pane name="success" :tab="`已完成 (${counts.success})`" />
-      <n-tab-pane name="failed" :tab="`失败/取消 (${counts.failed})`" />
-    </n-tabs>
+    <task-status-pills v-model="status" :tasks="searched" />
 
-    <section class="task-log-panel" aria-label="任务日志检索">
+    <section v-if="list.length" class="task-log-panel" aria-label="任务日志检索">
       <div class="task-log-panel-head">
         <div class="task-log-panel-title">
           <span class="task-log-title">日志检索与快速定位</span>
@@ -277,6 +265,7 @@ onBeforeUnmount(() => {
             type="button"
             class="log-level-btn"
             :class="{ active: logLevel === lv.key }"
+            :aria-pressed="logLevel === lv.key"
             :data-level="lv.key"
             :title="lv.title"
             @click="logLevel = lv.key"
@@ -335,7 +324,16 @@ onBeforeUnmount(() => {
     </section>
 
     <n-spin :show="store.loading && store.items.length === 0">
-      <n-empty v-if="list.length === 0" description="暂无符合条件的任务" style="padding: 48px 0" />
+      <n-empty
+        v-if="!list.length"
+        size="small"
+        :description="store.items.length ? '没有符合筛选条件的任务' : '暂无任务记录'"
+        style="padding: 16px 0"
+      >
+        <template v-if="store.items.length" #extra>
+          <n-button size="tiny" secondary @click="resetTaskFilters">清空任务筛选</n-button>
+        </template>
+      </n-empty>
       <task-card
         v-for="t in list"
         :key="t.id"
@@ -445,6 +443,7 @@ onBeforeUnmount(() => {
 }
 .task-log-results-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -526,7 +525,7 @@ onBeforeUnmount(() => {
   color: #dc2626;
 }
 .stream-empty {
-  padding: 18px;
+  padding: 10px;
   text-align: center;
   font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }

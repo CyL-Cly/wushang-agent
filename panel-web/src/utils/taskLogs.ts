@@ -9,19 +9,22 @@ export interface LogLineItem {
 
 const ERROR_TAG_RE =
   /(?:\[\s*(?:error|err|fatal)\s*\]|\b(?:error|fatal)\s*:|level\s*=\s*(?:error|fatal)|\[\s*错误\s*\]|错误[:：]|失败[:：]|panic:|\bTraceback\b|\bE:\s)/i
-const ERROR_BODY_RE = /\b(?:failed to|failure|exception|exit code [1-9]\d*|exited with code [1-9]\d*)\b/i
+const ERROR_BODY_RE = /\b(?:errors?|fatal|failed|failures?|exception|rate[-_ ]?limit(?:ed|ing|s)?|too many requests|time[-_ ]?out|timed out)\b|失败|错误|限流|超时/i
+const EXIT_RE = /(?:退出码|\bexit(?:ed with)?[ _-]code\b)\s*(?:[:：=为]\s*)?([+-]?\d+)?/gi
 const WARN_TAG_RE =
   /(?:\[\s*(?:warn|warning)\s*\]|\b(?:warn|warning)\s*:|level\s*=\s*warn(?:ing)?|\[\s*警告\s*\]|警告[:：]|\bW:\s)/i
 
 export function logLineLevel(line: string): LogLineLevel {
   if (!line) return 'info'
   if (ERROR_TAG_RE.test(line)) return 'error'
-  // 排除 "0 failed, 0 errors" 这类通过统计，避免误判为错误日志。
-  const cleaned = line.replace(/\b0\s+(?:errors?|failed|failures?)\b/gi, '')
-  if (ERROR_BODY_RE.test(cleaned) || /(?:编译失败|连接失败|安装失败|续期失败|签发失败|任务失败|超时失败)/.test(cleaned)) return 'error'
   if (WARN_TAG_RE.test(line)) return 'warn'
+  // 同一行可能同时包含成功统计和真正的错误，不能直接跳过整行。
+  const cleaned = line.replace(/\b0\s+(?:errors?|failed|failures?)\b/gi, '')
+  if (ERROR_BODY_RE.test(cleaned) || /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status)[:= ]+429\b/i.test(cleaned)) return 'error'
+  for (const [, code] of cleaned.matchAll(EXIT_RE)) {
+    if (code === undefined || Number(code) !== 0) return 'error'
+  }
   if (/\b(?:warn|warning)\b/i.test(cleaned) || /警告/.test(cleaned)) return 'warn'
-  if (/\b(?:error|fatal)\b/i.test(cleaned) || /(?:失败|错误)/.test(cleaned)) return 'error'
   return 'info'
 }
 
@@ -53,11 +56,25 @@ export function toLogLineItems(log: string): LogLineItem[] {
   return splitLogLines(log).map((text, rawIndex) => ({ text, rawIndex, level: logLineLevel(text) }))
 }
 
+export function nextErrorLine(errors: LogLineItem[], current: number | null): LogLineItem | undefined {
+  return errors.find((line) => current === null || line.rawIndex > current) ?? errors[0]
+}
+
+// 保持渲染上限，同时允许定位到窗口之外的错误行。
+export function logWindow(items: LogLineItem[], limit: number, target: number | null): LogLineItem[] {
+  if (items.length <= limit) return items
+  const index = target === null ? -1 : items.findIndex((line) => line.rawIndex === target)
+  const lastStart = items.length - limit
+  const start = index < 0 ? lastStart : Math.max(0, Math.min(lastStart, index - Math.floor(limit / 2)))
+  return items.slice(start, start + limit)
+}
+
 export function filterLogItems(
   items: LogLineItem[],
   keyword: string,
   level: TaskLogLevelFilter,
 ): LogLineItem[] {
+  if (!keyword.trim()) return level === 'all' ? items : items.filter((it) => matchesLogLevel(it.level, level))
   return items.filter((it) => matchesLogLevel(it.level, level) && matchesLogKeyword(it.text, keyword))
 }
 

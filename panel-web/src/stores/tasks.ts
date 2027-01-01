@@ -1,6 +1,9 @@
 import { defineStore } from 'pinia'
 import { api, type TaskItem } from '../api'
 import { errorMessage } from '../api/client'
+import { isTaskActive, isTaskSuccess, taskStateKey } from '../utils/taskCenter'
+
+export { isTaskActive, isTaskSuccess, taskStateKey }
 
 interface TaskState {
   items: TaskItem[]
@@ -21,38 +24,7 @@ let fastIntervalMs = 4000
 const IDLE_INTERVAL_MS = 15000
 let visibilityListener: (() => void) | null = null
 
-// Only these states are really still in progress. Everything else
-// (success / failed / cancelled / interrupted, see src/panel/tasks/tasks.cpp
-// kStateNames) is terminal and must not keep the task-center badge lit.
-const ACTIVE = new Set(['pending', 'running', 'retry_wait', 'paused'])
-
-// Legacy numeric status kept by the server for old rows: 0 running, 1 success,
-// 2 failed, 3 cancelled.
-const LEGACY_STATUS: Record<string, string> = {
-  '0': 'running',
-  '1': 'success',
-  '2': 'failed',
-  '3': 'cancelled',
-}
-
-// Normalised state name of a task, falling back to the legacy numeric status.
-export function taskStateKey(t: TaskItem): string {
-  const state = String(t.state || '')
-  if (state) return state
-  const status = String(t.status ?? '')
-  return LEGACY_STATUS[status] || 'interrupted'
-}
-
-export function isTaskActive(t: TaskItem): boolean {
-  return ACTIVE.has(taskStateKey(t))
-}
-
-export function isTaskSuccess(t: TaskItem): boolean {
-  const s = taskStateKey(t)
-  return s === 'success' || s === 'completed'
-}
-
-export function taskStateLabel(t: TaskItem): string {
+export function taskStateLabel(t: Pick<TaskItem, 'state' | 'status' | 'state_label'>): string {
   if (t.state_label) return t.state_label
   const map: Record<string, string> = {
     pending: '等待中',
@@ -68,7 +40,7 @@ export function taskStateLabel(t: TaskItem): string {
   return map[taskStateKey(t)] || '未知'
 }
 
-export function taskStateType(t: TaskItem): 'default' | 'info' | 'warning' | 'success' | 'error' {
+export function taskStateType(t: Pick<TaskItem, 'state' | 'status'>): 'default' | 'info' | 'warning' | 'success' | 'error' {
   switch (taskStateKey(t)) {
     case 'running':
       return 'info'

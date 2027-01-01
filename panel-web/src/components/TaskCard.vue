@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NIcon, NInput, NProgress, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
-import { ArrowDownToLine, ChevronDown, ChevronRight, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronDown, ChevronRight, CircleAlert, Copy, Pause, Play, RotateCcw, X } from 'lucide-vue-next'
 import { api, type TaskDetail, type TaskItem } from '../api'
 import { errorMessage, formatTime } from '../api/client'
 import { isTaskActive, isTaskSuccess, taskStateKey, taskStateLabel, taskStateType, useTaskStore } from '../stores/tasks'
 import { useTaskLogPrefs } from '../composables/useTaskLogPrefs'
-import { filterLogItems, highlightSegments, toLogLineItems, type TaskLogLevelFilter } from '../utils/taskLogs'
+import { runDuration, taskRuns } from '../utils/taskCenter'
+import { filterLogItems, highlightSegments, logWindow, nextErrorLine, toLogLineItems, type TaskLogLevelFilter } from '../utils/taskLogs'
 
 const props = defineProps<{
   task: TaskItem
@@ -55,7 +56,6 @@ const logPre = ref<HTMLElement | null>(null)
 const localLogKeyword = ref('')
 const localLevel = ref<TaskLogLevelFilter>('all')
 const highlightRawIndex = ref<number | null>(null)
-let highlightTimer: number | null = null
 
 const levelButtons: Array<{ key: TaskLogLevelFilter; label: string; title: string }> = [
   { key: 'all', label: '全部', title: '显示全部日志行' },
@@ -79,6 +79,11 @@ const logText = computed(() => detail.value?.log || '')
 const resultText = computed(() => detail.value?.result || '')
 const children = computed(() => detail.value?.children || [])
 const liveLogging = computed(() => expanded.value && active.value)
+const duration = computed(() => runDuration(current.value, Date.now() / 1000))
+const runs = computed(() => {
+  const now = Date.now() / 1000
+  return taskRuns(detail.value).map((run) => ({ ...run, duration: runDuration(run, now) }))
+})
 
 const allLogItems = computed(() => toLogLineItems(logText.value))
 const globalFilteredLogItems = computed(() =>
@@ -87,7 +92,9 @@ const globalFilteredLogItems = computed(() =>
 const filteredLogItems = computed(() =>
   filterLogItems(globalFilteredLogItems.value, localLogKeyword.value, localLevel.value),
 )
-const visibleLogItems = computed(() => filteredLogItems.value.slice(0, MAX_RENDERED_LOG_LINES))
+const errorLines = computed(() => filteredLogItems.value.filter((line) => line.level === 'error'))
+const errorPosition = computed(() => errorLines.value.findIndex((line) => line.rawIndex === highlightRawIndex.value) + 1)
+const visibleLogItems = computed(() => logWindow(filteredLogItems.value, MAX_RENDERED_LOG_LINES, highlightRawIndex.value))
 const highlightKeyword = computed(() => localLogKeyword.value.trim() || globalLogKeyword.value.trim())
 const isFilteringLog = computed(
   () =>
@@ -177,71 +184,86 @@ async function act(action: 'cancel' | 'retry' | 'pause' | 'resume') {
   }
 }
 
-async function copyLog() {
-  if (!logText.value) return
+async function copyLog(errorsOnly = false) {
+  const items = errorsOnly ? errorLines.value : filteredLogItems.value
+  if (!items.length) return
   try {
-    await navigator.clipboard.writeText(isFilteringLog.value ? filteredLogItems.value.map((l) => l.text).join('\n') : logText.value)
-    message.success('日志已复制')
+    await navigator.clipboard.writeText(errorsOnly || isFilteringLog.value ? items.map((l) => l.text).join('\n') : logText.value)
+    message.success(errorsOnly ? `已复制 ${items.length} 行错误日志` : '日志已复制')
   } catch {
     message.warning('复制失败，请手动选择复制')
   }
 }
 
 function scrollToBottomNow() {
-  const el = logPre.value
-  if (el) el.scrollTop = el.scrollHeight
+  highlightRawIndex.value = null
+  followLog.value = true
+  void nextTick(() => {
+    const el = logPre.value
+    if (el) el.scrollTop = el.scrollHeight
+  })
 }
 
 function onAutoScrollToggle(value: boolean) {
   autoScroll.value = value
   followLog.value = value
-  if (value) void nextTick(() => scrollToBottomNow())
+  if (value) scrollToBottomNow()
 }
 
 function onLogScroll() {
   const el = logPre.value
   if (!el) return
-  followLog.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+  followLog.value = highlightRawIndex.value === null && el.scrollHeight - el.scrollTop - el.clientHeight <= 24
 }
 
-function scrollToRawLine(rawIndex: number): boolean {
+function scrollToRawLine(rawIndex: number) {
   const el = logPre.value
-  if (!el) return false
+  if (!el) return
   const target = el.querySelector<HTMLElement>(`.task-log-line[data-line-index="${rawIndex}"]`)
-  if (!target) return false
+  if (!target) return
   const top = target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - (el.clientHeight - target.offsetHeight) / 2
   el.scrollTop = Math.max(0, top)
+  el.scrollIntoView({ block: 'nearest' })
+}
+
+// 已缓存的日志可能还没有目标行，等详情刷新并渲染出该行后再滚动一次。
+const renderedTarget = computed(() => {
+  const index = highlightRawIndex.value
+  return index !== null && visibleLogItems.value.some((line) => line.rawIndex === index) ? index : null
+})
+watch(renderedTarget, (index) => {
+  if (index !== null) scrollToRawLine(index)
+}, { flush: 'post' })
+
+function locateLine(rawIndex: number) {
   followLog.value = false
-  return true
+  if (renderedTarget.value === rawIndex) scrollToRawLine(rawIndex)
+  else highlightRawIndex.value = rawIndex
+}
+
+function jumpToError() {
+  const next = nextErrorLine(errorLines.value, highlightRawIndex.value)
+  if (next) locateLine(next.rawIndex)
 }
 
 async function jumpToLine(rawIndex: number) {
+  if (expanded.value && !allLogItems.value[rawIndex]) void loadDetail()
   expanded.value = true
   localLogKeyword.value = ''
   localLevel.value = 'all'
-  highlightRawIndex.value = rawIndex
-  if (!detail.value && !detailBusy) void loadDetail(false)
+  locateLine(rawIndex)
   await nextTick()
-  if (!scrollToRawLine(rawIndex)) {
-    const stop = watch(visibleLogItems, async () => {
-      await nextTick()
-      if (scrollToRawLine(rawIndex)) stop()
-    })
-    window.setTimeout(() => stop(), 3000)
-  }
-  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
-  highlightTimer = window.setTimeout(() => {
-    highlightRawIndex.value = null
-    highlightTimer = null
-  }, 2600)
-  await nextTick()
-  card.value?.scrollIntoView({ block: 'nearest' })
 }
 
 defineExpose({
   jumpToLine,
-  scrollToBottom: () => scrollToBottomNow(),
+  scrollToBottom: scrollToBottomNow,
 })
+
+watch([localLogKeyword, localLevel, globalLogKeyword, globalLogLevel], () => {
+  highlightRawIndex.value = null
+  followLog.value = autoScroll.value
+}, { flush: 'sync' })
 
 watch(
   () => props.task.id,
@@ -249,6 +271,7 @@ watch(
     stopPolling()
     detailSeq++
     detail.value = null
+    highlightRawIndex.value = null
     followLog.value = autoScroll.value
     localLogKeyword.value = ''
     localLevel.value = 'all'
@@ -265,15 +288,13 @@ watch(expanded, (open) => {
     void loadDetail()
     schedulePoll()
   } else {
+    highlightRawIndex.value = null
     stopPolling()
   }
 })
 
 watch(autoScroll, (on) => {
-  if (on) {
-    followLog.value = true
-    void nextTick(() => scrollToBottomNow())
-  }
+  if (on) scrollToBottomNow()
 })
 
 // 仅监听状态值本身（列表每次刷新都会传入新对象，不能直接 watch 对象/数组）。
@@ -301,6 +322,7 @@ watch(
     await nextTick()
     const el = logPre.value
     if (!el) return
+    if (highlightRawIndex.value !== null) return
     if (!wasOpen) followLog.value = autoScroll.value
     if (autoScroll.value && followLog.value) el.scrollTop = el.scrollHeight
   },
@@ -322,10 +344,7 @@ onMounted(() => {
   }
 })
 
-onBeforeUnmount(() => {
-  stopPolling()
-  if (highlightTimer !== null) window.clearTimeout(highlightTimer)
-})
+onBeforeUnmount(stopPolling)
 </script>
 
 <template>
@@ -367,7 +386,26 @@ onBeforeUnmount(() => {
         <div class="task-detail-grid">
           <div><span class="ws-muted">开始：</span>{{ formatTime(current.started) }}</div>
           <div><span class="ws-muted">结束：</span>{{ formatTime(current.finished) }}</div>
+          <div v-if="duration !== '—'" class="ws-num"><span class="ws-muted">耗时：</span>{{ duration }}</div>
+          <n-tag v-if="current.exit_code != null" size="tiny" :type="current.exit_code === 0 ? 'success' : 'error'" :bordered="false">
+            退出码 {{ current.exit_code }}
+          </n-tag>
           <div v-if="current.retry_at && state === 'retry_wait'"><span class="ws-muted">下次重试：</span>{{ formatTime(current.retry_at) }}</div>
+        </div>
+        <div v-if="runs.length" class="task-block">
+          <div class="task-block-title ws-muted">执行记录（{{ runs.length }}）</div>
+          <ol class="task-runs">
+            <li v-for="run in runs" :key="run.attempt" class="task-run">
+              <span class="ws-num">第 {{ run.attempt }} 次</span>
+              <n-tag v-if="run.state || run.status != null || run.state_label" :type="taskStateType(run)" size="tiny" :bordered="false">
+                {{ taskStateLabel(run) }}
+              </n-tag>
+              <span class="ws-muted ws-num" :title="`${formatTime(run.started)} → ${formatTime(run.finished)}`">耗时 {{ run.duration }}</span>
+              <n-tag v-if="run.exit_code != null" size="tiny" :type="run.exit_code === 0 ? 'success' : 'error'" :bordered="false">
+                退出码 {{ run.exit_code }}
+              </n-tag>
+            </li>
+          </ol>
         </div>
         <div v-if="resultText" class="task-block">
           <div class="task-block-title ws-muted">结果</div>
@@ -378,9 +416,21 @@ onBeforeUnmount(() => {
             <span>日志</span>
             <span v-if="liveLogging" class="task-live"><i class="task-live-dot" />实时刷新中</span>
             <span v-if="allLogItems.length" class="card-log-count ws-num">{{ visibleLogItems.length }}<template v-if="visibleLogItems.length !== allLogItems.length"> / {{ allLogItems.length }}</template> 行</span>
-            <n-button v-if="logText" size="tiny" quaternary style="margin-left: auto" @click="copyLog">
-              <template #icon><n-icon :component="Copy" :size="12" /></template>复制
-            </n-button>
+            <div v-if="allLogItems.length" class="log-quick-actions">
+              <n-button
+                size="tiny" secondary type="error" class="jump-error-btn"
+                :disabled="!errorLines.length" aria-label="跳至错误" title="依次定位当前筛选中的错误行" @click="jumpToError"
+              >
+                <template #icon><n-icon :component="CircleAlert" :size="12" /></template>
+                跳至错误 <span class="ws-num error-count"><template v-if="errorPosition">{{ errorPosition }}/</template>{{ errorLines.length }}</span>
+              </n-button>
+              <n-button size="tiny" quaternary class="copy-errors-btn" :disabled="!errorLines.length" @click="copyLog(true)">
+                <template #icon><n-icon :component="Copy" :size="12" /></template>复制错误行
+              </n-button>
+              <n-button size="tiny" quaternary :disabled="!filteredLogItems.length" @click="copyLog()">
+                <template #icon><n-icon :component="Copy" :size="12" /></template>复制
+              </n-button>
+            </div>
           </div>
           <div class="task-log-toolbar">
             <n-input
@@ -397,6 +447,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="card-level-btn"
                 :class="{ active: localLevel === lv.key }"
+                :aria-pressed="localLevel === lv.key"
                 :data-level="lv.key"
                 :title="lv.title"
                 @click="localLevel = lv.key"
@@ -433,7 +484,14 @@ onBeforeUnmount(() => {
             :data-level="line.level"
             :data-ln="line.rawIndex + 1"
           ><template v-for="(seg, si) in lineSegments(line.text)" :key="si"><mark v-if="seg.hit" class="log-hl">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></div></div>
-          <div v-else class="ws-muted task-empty task-log-empty">{{ logText ? '没有匹配的日志行（可调整关键词或级别筛选）' : '暂无日志输出' }}</div>
+          <div v-else-if="!loadingDetail" class="ws-muted task-empty task-log-empty">
+            {{ allLogItems.length ? '没有匹配的日志行' : '暂无日志输出' }}
+            <n-button
+              v-if="allLogItems.length && (localLogKeyword || localLevel !== 'all')"
+              size="tiny" text type="primary" @click="localLogKeyword = ''; localLevel = 'all'"
+            >清空当前筛选</n-button>
+            <span v-else-if="allLogItems.length">请调整跨任务日志筛选</span>
+          </div>
         </div>
         <div v-if="children.length" class="task-block">
           <div class="task-block-title ws-muted">子任务（{{ children.length }}）</div>
@@ -509,10 +567,32 @@ onBeforeUnmount(() => {
 }
 .task-detail-grid {
   display: flex;
-  gap: 18px;
+  align-items: center;
+  gap: 6px 16px;
   flex-wrap: wrap;
   font-size: 12px;
   margin-bottom: 8px;
+}
+.task-runs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 144px;
+  overflow: auto;
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  background: var(--ws-bg-card);
+}
+.task-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.task-run + .task-run {
+  border-top: 1px solid var(--ws-border);
 }
 .task-block {
   margin-top: 8px;
@@ -529,6 +609,15 @@ onBeforeUnmount(() => {
 }
 .card-log-count {
   font-size: 11.5px;
+}
+.log-quick-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.error-count {
+  margin-left: 4px;
 }
 .task-log-toolbar {
   display: flex;
@@ -661,6 +750,12 @@ onBeforeUnmount(() => {
   padding: 0;
 }
 .task-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px;
   font-size: 12px;
 }
 .task-child {
