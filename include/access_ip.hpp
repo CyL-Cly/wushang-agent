@@ -59,7 +59,8 @@ struct Store {
   Number number(const string &key);
   void set(const string &key, const string &v);
   void set(const string &key, Number n) { set(key, std::to_string(n)); }
-  bool scan(const std::set<string> &paths, const Cancel &cancel, bool defaults = true);
+  bool scan(const std::set<string> &paths, const Cancel &cancel, bool defaults = true,
+            string *warning = nullptr);
   bool force(Number pending);
   Policy policy(const std::map<string, std::optional<Policy>> &);
   AccessReport batch(Number cursor);

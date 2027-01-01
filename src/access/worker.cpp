@@ -47,6 +47,7 @@ Store::Store(const fs::path &dir) {
          "CREATE INDEX IF NOT EXISTS pending ON access_ips(ip) WHERE region='';"
          "CREATE TABLE IF NOT EXISTS log_cursors(id TEXT PRIMARY KEY,pos INTEGER,stamp TEXT,col INTEGER,d "
          "INTEGER,t INTEGER);"
+         "CREATE TABLE IF NOT EXISTS log_formats(id TEXT PRIMARY KEY,status INTEGER) WITHOUT ROWID;"
          "CREATE TABLE IF NOT EXISTS log_history(path TEXT PRIMARY KEY,pos INTEGER,stamp TEXT,col INTEGER,d "
          "INTEGER,t INTEGER);"
          "CREATE TABLE IF NOT EXISTS access_state(k TEXT PRIMARY KEY,v TEXT);"
@@ -286,13 +287,11 @@ void run(std::stop_token stop) {
         warning.clear();
         status("扫描日志");
         db->exec("BEGIN IMMEDIATE");
-        bool unreadable = db->scan(cfg.accessPaths, cancel);
+        db->scan(cfg.accessPaths, cancel, true, &warning);
         if (cancel()) {
           due = 0;
           throw std::runtime_error("cancel");
         }
-        if (unreadable)
-          warning = "部分日志无法读取或格式不支持";
         // Keep the quota anchored to the start of the hourly scan, including
         // additional scans caused by settings changes during the same hour.
         auto window = db->number("window");

@@ -8,6 +8,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 using namespace agent::accessip;
 using namespace agent;
 
@@ -67,7 +70,151 @@ TEST_F(Access, DiscoveryIncrementalRotationAndRestart) {
   auto result = db.batch(0);
   ASSERT_EQ(result.rows_size(), 4);
   EXPECT_EQ(result.rows(3).region(), "内网 / 本机");
+  // Keep only the W3C field declaration from the original fixture.
+  {
+    std::ifstream input(iis, std::ios::binary);
+    string firstLine;
+    ASSERT_TRUE(std::getline(input, firstLine));
+    input.close();
+    fs::resize_file(iis, firstLine.size() + 1);
+  }
+  string warning;
+  EXPECT_FALSE(db.scan({utf8(iis)}, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
 }
+TEST_F(Access, FormatWarningSurvivesRestartAndClearsOnRecovery) {
+  auto bad = dir / "access.log";
+  std::ofstream(bad) << "unrecognized-record 192.0.2.10\n";
+  std::ofstream(dir / "empty.log");
+  std::ofstream(dir / "good.log") << "192.0.2.1 - - [17/Dec/2026:08:32:15 +0800] \"GET / HTTP/1.1\" 200 12\n";
+  std::set<string> paths{utf8(dir)};
+  const string expected = "部分日志无法读取或格式不支持（格式不匹配 1：access.log）";
+  string warning;
+  {
+    Store db(dir);
+    EXPECT_TRUE(db.scan(paths, never, false, &warning));
+    EXPECT_EQ(warning, expected);
+    EXPECT_EQ(db.number("sequence"), 1);
+    // Simulate pre-diagnostics cursors. Rechecking must not count old visits twice.
+    db.exec("DELETE FROM log_formats");
+    EXPECT_TRUE(db.scan(paths, never, false, &warning));
+    EXPECT_EQ(warning, expected);
+    EXPECT_EQ(db.number("sequence"), 1);
+  }
+  Store db(dir);
+  EXPECT_TRUE(db.scan(paths, never, false, &warning));
+  EXPECT_EQ(warning, expected);
+  std::ofstream(bad, std::ios::app) << "192.0.2.2 - GET\nunrecognized-record\n";
+  EXPECT_FALSE(db.scan(paths, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+  EXPECT_EQ(db.number("sequence"), 2);
+  std::ofstream(bad, std::ios::app) << "isolated-malformed-row\n";
+  EXPECT_FALSE(db.scan(paths, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+  std::ofstream(bad) << "new-unrecognized-file\n";
+  EXPECT_TRUE(db.scan(paths, never, false, &warning));
+  EXPECT_EQ(warning, expected);
+  fs::resize_file(bad, 0);
+  EXPECT_FALSE(db.scan(paths, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+}
+
+TEST_F(Access, EmptyAndIncompleteLogsAreQuiet) {
+  Store db(dir);
+  std::ofstream(dir / "empty.log");
+  std::ofstream(dir / "blank.log") << "  \n\t\n";
+  std::ofstream(dir / "access.log") << "192.0.";
+  string warning;
+  EXPECT_FALSE(db.scan({utf8(dir)}, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+  std::ofstream(dir / "access.log", std::ios::app) << "2.3 GET\n";
+  EXPECT_FALSE(db.scan({utf8(dir)}, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+  EXPECT_EQ(db.number("sequence"), 1);
+}
+
+TEST_F(Access, FormatWarningCountsFilesOnceAndCapsDistinctBasenames) {
+  Store db(dir);
+  std::set<string> paths{utf8(dir), utf8(dir / "*.log")};
+  for (auto name : {"a", "b"}) {
+    fs::create_directory(dir / name);
+    std::ofstream(dir / name / "access.log") << "bad\nbad\n";
+    paths.insert(utf8(dir / name));
+  }
+  for (int i = 100; i < 198; ++i)
+    std::ofstream(dir / ("broken" + std::to_string(i) + ".log")) << "bad\n";
+  string warning;
+  EXPECT_TRUE(db.scan(paths, never, false, &warning));
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（格式不匹配 100：access.log、broken100.log、broken101.log）");
+  EXPECT_LE(warning.size(), 240u);
+  EXPECT_FALSE(db.scan({}, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+  Query cached(db.db, "SELECT count(*) FROM log_formats");
+  ASSERT_TRUE(cached.start());
+  EXPECT_EQ(cached.num(), 0);
+}
+
+TEST_F(Access, UnsafeBasenamesAreCountedButNeverShown) {
+  Store db(dir);
+  for (string name : {"site-192.0.2.45.log", "not simple.log", "very-long-filename-that-exceeds-the-limit.log"})
+    std::ofstream(dir / name) << "bad\n";
+  string warning;
+  EXPECT_TRUE(db.scan({utf8(dir)}, never, false, &warning));
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（格式不匹配 3）");
+}
+
+TEST_F(Access, ConfigAndDirectoryWarningsAreDistinct) {
+  Store db(dir);
+  auto iis = dir / "applicationHost.config";
+  auto large = dir / "big.conf";
+  std::ofstream(iis) << "<configuration>";
+  std::ofstream(large) << "x";
+  fs::resize_file(large, 8 * 1024 * 1024 + 1);
+  auto missing = dir / "missing";
+  std::set<string> paths{utf8(iis), utf8(large), utf8(dir / "missing.conf"),
+                         utf8(missing / "*.log"), utf8(missing / "*access*")};
+  string warning;
+  EXPECT_TRUE(db.scan(paths, never, false, &warning));
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（配置错误 2：applicationHost.config、missing.conf；"
+                     "目录错误 1；配置过大 1：big.conf）");
+}
+
+TEST_F(Access, UnsupportedConfiguredLayoutIsCountedOnce) {
+  Store db(dir);
+  std::ofstream(dir / "nginx.conf")
+      << "log_format short '$request'; access_log trap80.log short; access_log trap80.log short;";
+  std::ofstream(dir / "trap80.log") << "192.0.2.3 GET\n";
+  string warning;
+  EXPECT_TRUE(db.scan({utf8(dir), utf8(dir / "nginx.conf")}, never, false, &warning));
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（格式不匹配 1：trap80.log）");
+  EXPECT_EQ(db.number("sequence"), 0);
+}
+
+TEST_F(Access, MalformedConfigDoesNotExposeItsContents) {
+  Store db(dir);
+  auto config = dir / "nginx.conf";
+  std::ofstream(config) << "access_log; access_log 'unfinished-location";
+  string warning;
+  EXPECT_TRUE(db.scan({utf8(config)}, never, false, &warning));
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（配置错误 1：nginx.conf）");
+}
+
+#ifdef _WIN32
+TEST_F(Access, LockedLogReportsOpenFailure) {
+  Store db(dir);
+  auto log = dir / "locked.log";
+  std::ofstream(log) << "192.0.2.3 GET\n";
+  auto handle = CreateFileW(log.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+  string warning;
+  EXPECT_TRUE(db.scan({utf8(dir)}, never, false, &warning));
+  CloseHandle(handle);
+  EXPECT_EQ(warning, "部分日志无法读取或格式不支持（打开失败 1：locked.log）");
+  EXPECT_FALSE(db.scan({utf8(dir)}, never, false, &warning));
+  EXPECT_TRUE(warning.empty());
+}
+#endif
+
 TEST_F(Access, LimitsPersistentAndChunked) {
   {
     Store db(dir);
