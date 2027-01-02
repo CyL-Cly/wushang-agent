@@ -1350,6 +1350,50 @@ TEST(PanelSsl, DeploymentMatchesOnlyFullyCoveredSites) {
   EXPECT_EQ(res.deployed, 0);
 }
 
+TEST(PanelSsl, DeploymentUsesRouteIdAndPreservesLegacyAndBatchRequests) {
+  ensureDb();
+  setPanelRoot(sslTestRoot());
+  registerDnsRoutes();
+  const std::string domain = "deploy-route.example.com";
+  std::string cert, key, version, err;
+  ASSERT_TRUE(makeCert(sslTestRoot() + "/deploy-route", {domain}, 90, cert, key));
+  ASSERT_TRUE(ssl::installVersion(domain, cert, key, version, err)) << err;
+  auto id = std::to_string(db().insert("INSERT INTO dns_certs(domain,status) VALUES(?,'issued')", {domain}));
+  auto path = "/api/certificates/" + id + "/deploy";
+  auto post = [](const std::string &url, const std::string &body) {
+    Request req;
+    req.method = "POST";
+    req.path = url;
+    req.body = body;
+    req.user = "test-admin";
+    Response resp;
+    bool matched = false;
+    EXPECT_TRUE(router().dispatch(req, resp, matched));
+    EXPECT_TRUE(matched);
+    EXPECT_EQ(resp.status, 200) << resp.body;
+    return Json::parse(resp.body).at("data");
+  };
+
+  // No matching sites, so these requests never need a running web server.
+  EXPECT_EQ(post(path, "{}").at("matched").asInt(-1), 0);
+  EXPECT_EQ(post("/api/dns/certs/apply", "{\"id\":" + id + "}").at("matched").asInt(-1), 0);
+  auto batch = post(path, "{\"ids\":[" + id + "]}");
+  ASSERT_EQ(batch.size(), 1u);
+  EXPECT_EQ(batch.arr()[0].at("domain").str(), domain);
+
+  // The site drawer sends only site_id. Look up the certificate first, then enforce coverage.
+  auto site = db().insert("INSERT INTO sites(name,domains) VALUES('route-other','[\"other.example.com\"]')");
+  try {
+    post(path, "{\"site_id\":" + std::to_string(site) + "}");
+    FAIL() << "an unrelated site must not receive this certificate";
+  } catch (const ApiError &e) {
+    EXPECT_EQ(e.status, 400);
+    EXPECT_STREQ(e.what(), "证书未覆盖该站点的全部绑定域名");
+  }
+  db().insert("DELETE FROM sites WHERE id=?", {std::to_string(site)});
+  db().insert("DELETE FROM dns_certs WHERE id=?", {id});
+}
+
 TEST(PanelSsl, ExpiryAlertsFireOncePerThreshold) {
   EXPECT_EQ(ssl::dueAlertThreshold(30, 0), 0);
   EXPECT_EQ(ssl::dueAlertThreshold(14, 0), 14);

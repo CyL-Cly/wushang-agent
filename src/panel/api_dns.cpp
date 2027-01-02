@@ -1182,7 +1182,9 @@ Response dnsCertsApply(Request &req) {
     auditLog("ssl.deploy", "cert:batch", "ok", std::to_string(results.arr().size()) + " 张证书", &req);
     return Response::ok(results);
   }
-  std::string id = idOf(body, "id");
+  // The certificate centre passes :id in the URL. Only /api/dns/certs/apply needs the body fallback.
+  std::string id = req.param("id", idOf(body, "id"));
+  check(!id.empty(), "请选择要部署的证书");
   std::string siteId = idOf(body, "site_id");
   auto rows = db().query("SELECT * FROM dns_certs WHERE id=?", {id});
   check(!rows.empty(), "证书不存在", 404);
