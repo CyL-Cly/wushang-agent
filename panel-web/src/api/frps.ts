@@ -1,6 +1,6 @@
 import * as api from './client'
 import type { TaskItem } from './index'
-import type { FrpsPortConfig, FrpsProxyLike } from '../utils/frps'
+import type { FrpsPortConfig, FrpsProxyLike, FrpsSaveResult } from '../utils/frps'
 
 export type FrpsAction = 'start' | 'stop' | 'restart' | 'enable' | 'disable' | 'verify'
 
@@ -58,12 +58,30 @@ export interface FrpsAdmin {
   server_info?: FrpsServerInfo | null
   admin_reachable: boolean
   admin_error?: string
+  pending_restart?: boolean
+}
+
+export interface FrpsWebServer {
+  installed: boolean
+  id: string
+  display: string
+  version: string
+  running: boolean
+  owns_http_80: boolean
+  owns_https_443: boolean
+  suggested_http_port: number
+  suggested_https_port: number
 }
 
 export interface FrpsStatus extends FrpsAdmin {
   installed: boolean
   running: boolean
   enabled: boolean
+  managed?: boolean
+  discovery_source?: string
+  web_server_enabled?: boolean
+  listening_ports?: number[]
+  web_server?: FrpsWebServer
   version: string
   arch: string
   bin_path: string
@@ -140,8 +158,9 @@ export interface FrpsLinkedSite {
   target_url?: string
 }
 
-export interface FrpsLink extends FrpsLinkedSite {
+export interface FrpsLinkItem extends FrpsLinkedSite {
   id: number
+  site_exists?: boolean
   proxy_name: string
   proxy_type: string
   domain_hint?: string
@@ -150,6 +169,8 @@ export interface FrpsLink extends FrpsLinkedSite {
   remark?: string
   updated_at?: number | string
 }
+
+export type FrpsLink = FrpsLinkItem
 
 export interface FrpsProxy extends FrpsProxyLike {
   status: string
@@ -162,6 +183,10 @@ export interface FrpsProxy extends FrpsProxyLike {
   todayTrafficOut?: number
   clientVersion?: string
   linked_sites?: (FrpsLinkedSite | Pick<FrpsSite, 'id' | 'name'>)[]
+}
+
+export interface FrpsProxiesResponse extends FrpsAdmin {
+  proxies: FrpsProxy[]
 }
 
 export interface FrpsLinkInput {
@@ -190,8 +215,48 @@ export type FrpsSaveConfig = { restart?: boolean } & (
   | { mode: 'raw'; raw_toml: string }
 )
 
+export interface FrpsSaveConfigResponse extends FrpsSaveResult {
+  config?: FrpsConfig | PublicConfig
+  raw_toml?: string
+}
+
+export interface FrpsEnableAdminResponse extends FrpsSaveResult {
+  web_port?: number
+  web_user?: string
+  config?: FrpsConfig | PublicConfig
+}
+
+export interface FrpsGatewaySetup {
+  site_name?: string
+  domains: string[]
+  mode: 'http' | 'https' | 'both'
+  vhost_http_port?: number
+  vhost_https_port?: number
+  configure_frps_ports?: boolean
+  restart_frps?: boolean
+  websocket?: boolean
+  remark?: string
+}
+
+export interface FrpsGatewayResponse {
+  site: Record<string, unknown>
+  link: FrpsLinkItem
+  target_url: string
+  frps_updated?: boolean
+  frps_restarted?: boolean
+  restart_error?: string
+}
+
+export interface FrpsRotateSecretResponse {
+  secret_masked: string
+  restarted?: boolean
+  restart_error?: string
+}
+
 type TaskResponse = { task: TaskItem }
 type TrafficResponse = { name: string; traffic_in: number[]; traffic_out: number[] }
+type LinkResponse = { link: FrpsLinkItem; site?: Record<string, unknown> }
+const unlink = (id: number) => api.post<{ ok: boolean; deleted?: boolean | number }>('/api/frps/links/delete', { id })
 
 export const frpsApi = {
   status: getStatus,
@@ -205,14 +270,18 @@ export const frpsApi = {
     return { config: readForm(result.config), raw_toml: result.raw_toml }
   },
   saveConfig: (body: FrpsSaveConfig) =>
-    api.post<void>('/api/frps/config', body.mode === 'raw' ? body : { ...body, config: writeForm(body.config) }),
-  rotateSecret: (restart = false) => api.post<{ secret_masked: string }>('/api/frps/config/rotate-secret', { restart }),
+    api.post<FrpsSaveConfigResponse>('/api/frps/config', body.mode === 'raw' ? body : { ...body, config: writeForm(body.config) }),
+  enableAdminApi: (body: { port?: number; user?: string; restart?: boolean }) =>
+    api.post<FrpsEnableAdminResponse>('/api/frps/admin/enable', body),
+  setupGateway: (body: FrpsGatewaySetup) => api.post<FrpsGatewayResponse>('/api/frps/gateway/setup', body),
+  rotateSecret: (restart = false) => api.post<FrpsRotateSecretResponse>('/api/frps/config/rotate-secret', { restart }),
   revealSecret: () => api.post<{ client_secret: string }>('/api/frps/config/reveal-secret', {}),
-  proxies: (type = 'all') => api.get<FrpsAdmin & { proxies: FrpsProxy[] }>('/api/frps/proxies', { type }),
-  traffic: (name: string) => api.get<TrafficResponse>(`/api/frps/traffic/${encodeURIComponent(name)}`),
+  proxies: (type = 'all') => api.get<FrpsProxiesResponse>('/api/frps/proxies', { type }),
+  traffic: (name: string) => api.get<TrafficResponse>(`/api/frps/traffic?name=${encodeURIComponent(name)}`),
   links: () => api.get<{ links: FrpsLink[] }>('/api/frps/links'),
-  link: (body: FrpsLinkInput) => api.post<void>('/api/frps/links', body),
-  deleteLink: (id: number) => api.post<void>('/api/frps/links/delete', { id }),
-  createReverseProxy: (body: FrpsCreateSite) => api.post<void>('/api/frps/reverse-proxy/create', body),
+  link: (body: FrpsLinkInput) => api.post<LinkResponse>('/api/frps/links', body),
+  unlink,
+  deleteLink: unlink,
+  createReverseProxy: (body: FrpsCreateSite) => api.post<Required<LinkResponse>>('/api/frps/reverse-proxy/create', body),
   sites: () => api.get<{ sites: FrpsSite[] }>('/api/frps/sites'),
 }

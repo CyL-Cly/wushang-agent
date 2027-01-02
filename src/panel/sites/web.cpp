@@ -20,6 +20,39 @@ std::string firstLine(const std::string &s) {
   return eol == std::string::npos ? s : s.substr(0, eol);
 }
 
+// The last brace may belong to a stream/mail block or to a commented example.
+size_t httpBlockEnd(const std::string &text) {
+  size_t depth = 0;
+  char quote = 0;
+  std::string header;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '\\') {
+      ++i;
+    } else if (quote) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '#') {
+      i = text.find('\n', i);
+      if (i == std::string::npos) break;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}') {
+      if (!depth) break;
+      if (--depth == 0) {
+        if (header == "http") return i;
+        header.clear();
+      }
+    } else if (!depth && c == ';') {
+      header.clear();
+    } else if (!depth && !std::isspace(static_cast<unsigned char>(c))) {
+      header += c;
+    }
+  }
+  return std::string::npos;
+}
+
 bool includesSniFallback(const std::string &main, const std::string &http) {
   std::istringstream input(main);
   std::string line;
@@ -244,7 +277,7 @@ void ensureWebConfigs(const WebServer &ws) {
         snippet += "    include " + http + "/*.conf;\n";
     }
     snippet += "    include " + ws.sitesDir + "/*.conf;\n    # wushang-panel end\n";
-    auto pos = content.rfind('}');
+    auto pos = httpBlockEnd(content);
     if (pos == std::string::npos) return;
     content.insert(pos, snippet);
     changed = true;

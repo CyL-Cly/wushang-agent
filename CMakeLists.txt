@@ -162,7 +162,8 @@ if(NOT WIN32 AND NOT OPENWRT)
     src/panel/monitor.cpp src/panel/api_core.cpp src/panel/api_sites.cpp src/panel/api_files.cpp
     src/panel/sites/web.cpp src/panel/sites/model.cpp src/panel/sites/proxy.cpp src/panel/sites/baota.cpp
     src/panel/sites/settings.cpp src/panel/sites/render.cpp src/panel/sites/waf.cpp
-    src/panel/api_software.cpp src/panel/api_webserver.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
+    src/panel/api_software.cpp src/panel/api_webserver.cpp src/panel/api_frps.cpp src/panel/api_docker.cpp src/panel/api_security.cpp src/panel/api_terminal.cpp
+    src/panel/frps/manager.cpp src/panel/frps/client.cpp src/panel/frps/links.cpp
     src/panel/api_dns.cpp
     src/panel/webserver/manager.cpp
     src/panel/dns/provider.cpp src/panel/dns/credentials.cpp src/panel/dns/sync.cpp src/panel/dns/catalog.cpp
@@ -219,7 +220,7 @@ if(BUILD_TESTING)
  if(WIN32)
  endif()
  if(NOT WIN32 AND NOT OPENWRT)
-   target_sources(unit PRIVATE tests/panel.cpp)
+   target_sources(unit PRIVATE tests/panel.cpp tests/frps.cpp)
    add_test(NAME panel_archive COMMAND python3 -B -I -S ${CMAKE_CURRENT_SOURCE_DIR}/tests/panel_archive_test.py)
    target_include_directories(unit PRIVATE src/panel src/panel/core src/panel/auth src/panel/app src/panel/tasks)
  endif()

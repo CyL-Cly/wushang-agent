@@ -26,7 +26,10 @@ import {
 } from 'naive-ui'
 import { RefreshCw, Plus, Settings2, Trash2, Power, RotateCw, FlaskConical, CircleCheck, CircleX, ShieldCheck, ExternalLink, FolderOpen, Search, Pencil } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
-import { certApi, dnsApi, siteApi, webserverApi, type Certificate, type ConfigRevision, type DnsZone, type Site, type SiteSelftestResult } from '../../api/modules'
+import {
+  certApi, dnsApi, frpsApi, siteApi, webserverApi,
+  type Certificate, type ConfigRevision, type DnsZone, type FrpsProxy, type Site, type SiteSelftestResult,
+} from '../../api/modules'
 import { errorMessage, formatTime } from '../../api/client'
 import { useAsync } from '../../composables/useAsync'
 import { useThemeStore } from '../../stores/theme'
@@ -34,6 +37,7 @@ import { useAuthStore } from '../../stores/auth'
 import CodeEditor from '../../components/CodeEditor.vue'
 import ExpiryBadge from '../../components/ExpiryBadge.vue'
 import { certExpiryInfo, certPatterns, domainMatchesPattern, sslModeLabel, stripHostPort, type ExpiryInfo } from '../../utils/certExpiry'
+import { proxyDomains, proxyStatusMeta, sanitizeSiteName, suggestProxyDomain, suggestProxyTarget } from '../../utils/frps'
 
 const message = useMessage()
 const theme = useThemeStore()
@@ -206,6 +210,56 @@ const creator = reactive({
   dnsLoading: false,
   dnsError: '',
 })
+
+function emptyFrpsPicker() {
+  return {
+    loading: false, hint: '', selectedKey: null as string | null,
+    options: [] as { value: string; label: string; proxy: FrpsProxy; domains: string; target: string }[],
+  }
+}
+const frpsPicker = ref(emptyFrpsPicker())
+const selectedFrps = computed(() => frpsPicker.value.options.find((o) => o.value === frpsPicker.value.selectedKey))
+watch(() => creator.show && creator.type === 'proxy', (active) => {
+  if (!active) frpsPicker.value = emptyFrpsPicker()
+})
+
+async function loadFrpsProxies(open: boolean) {
+  const picker = frpsPicker.value
+  if (!open || picker.loading || picker.options.length) return
+  picker.loading = true
+  picker.hint = ''
+  try {
+    const { proxies, server_info: info, admin_reachable } = await frpsApi.proxies()
+    if (admin_reachable === false) {
+      picker.hint = 'FRPS 管理接口不可达，请检查服务是否已启动'
+      return
+    }
+    const ports = { vhost_http_port: info?.vhostHTTPPort, vhost_https_port: info?.vhostHTTPSPort }
+    picker.options = proxies
+      .filter((p) => ['tcp', 'http', 'https'].includes(p.type.toLowerCase()))
+      .map((proxy) => ({
+        value: proxy.type + ':' + proxy.name,
+        label: [proxy.name, proxy.type.toUpperCase(), proxyStatusMeta(proxy.status || '').label].join(' · '),
+        proxy,
+        domains: proxyDomains(proxy).join('\n') || suggestProxyDomain(proxy, info?.subDomainHost),
+        target: suggestProxyTarget(proxy, ports),
+      }))
+    if (!picker.options.length) picker.hint = '暂无可用的 TCP、HTTP 或 HTTPS 代理'
+  } catch {
+    picker.hint = '无法获取代理，请检查 FRPS 是否已安装并启动'
+  } finally {
+    picker.loading = false
+  }
+}
+
+function selectFrpsProxy(value: string | null) {
+  frpsPicker.value.selectedKey = value
+  const option = selectedFrps.value
+  if (!option) return
+  creator.name = sanitizeSiteName(option.proxy.name)
+  creator.domains = option.domains
+  creator.proxyTarget = option.target
+}
 
 const dnsWarnings = ref<string[]>([])
 let dnsRequest = 0
@@ -397,6 +451,8 @@ async function submitCreate() {
     message.warning('请填写至少一个域名')
     return
   }
+  const proxy = creator.type === 'proxy' ? selectedFrps.value?.proxy : undefined
+  const target = creator.proxyTarget.trim()
   creator.saving = true
   try {
     const r = await siteApi.create({
@@ -404,15 +460,29 @@ async function submitCreate() {
       name: creator.name,
       domains,
       root: creator.root,
-      proxy_target: creator.proxyTarget,
+      proxy_target: target,
       remark: creator.remark,
       create_dns: creator.createDns,
       dns_ip: creator.createDns ? creator.dnsIp.trim() : '',
     })
     const dns = r.dns
     dnsWarnings.value = dns?.errors || []
-    const summary = dns ? `站点已创建，新增 ${dns.count} 条解析，${dns.existing?.length || 0} 条已指向目标地址` : '站点已创建'
-    if (dnsWarnings.value.length) message.warning(summary + '，部分解析需要处理')
+    let summary = dns ? `站点已创建，新增 ${dns.count} 条解析，${dns.existing?.length || 0} 条已指向目标地址` : '站点已创建'
+    let warning = dnsWarnings.value.length > 0
+    if (warning) summary += '，部分解析需要处理'
+    if (proxy) {
+      try {
+        await frpsApi.link({
+          proxy_name: proxy.name, proxy_type: proxy.type, site_id: r.id,
+          target_url: r.proxy_target || target, sync_target: false,
+        })
+        summary += '，已关联 FRPS 代理'
+      } catch {
+        warning = true
+        summary += '，FRPS 关联失败，请到「FRPS 管理」手动关联此站点'
+      }
+    }
+    if (warning) message.warning(summary)
     else message.success(summary)
     creator.show = false
     await sites.run()
@@ -1015,6 +1085,17 @@ onBeforeUnmount(() => {
               { label: '反向代理', value: 'proxy' },
             ]"
           />
+        </n-form-item>
+        <n-form-item v-if="creator.type === 'proxy'" label="从 FRPS 代理填充（可选）"
+          :feedback="selectedFrps ? '创建后自动关联此代理。清除选择可取消关联并保留已填内容。' : undefined">
+          <n-select :value="frpsPicker.selectedKey" :options="frpsPicker.options" :loading="frpsPicker.loading"
+            filterable clearable :disabled="creator.saving" placeholder="选择代理以填充站点名称、域名和目标"
+            @update:show="loadFrpsProxies" @update:value="selectFrpsProxy">
+            <template #empty>
+              {{ frpsPicker.hint || '没有匹配的代理' }}
+              <router-link v-if="frpsPicker.hint" class="ws-link" to="/frps" target="_blank" rel="noopener">管理 FRPS</router-link>
+            </template>
+          </n-select>
         </n-form-item>
         <n-form-item label="域名（每行一个，可带端口，如 example.com:8080）">
           <n-input v-model:value="creator.domains" type="textarea" :rows="4" placeholder="example.com&#10;www.example.com" />

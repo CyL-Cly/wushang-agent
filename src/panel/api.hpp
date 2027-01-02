@@ -113,6 +113,7 @@ bool validStoreServiceName(const std::string &unit);
 std::string currentHostArch();
 bool parseAppStoreCatalog(const std::string &body, Json &appsOut, std::string &storeNameOut, std::string &err);
 void registerWebServerRoutes();
+void registerFrpsRoutes();
 void registerDockerRoutes();
 void registerSecurityRoutes();
 void registerTerminalRoutes();

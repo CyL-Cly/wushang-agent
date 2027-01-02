@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { onBeforeRouteUpdate, useRoute } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -34,16 +34,17 @@ import { errorMessage, formatTime } from '../../api/client'
 import { useThemeStore } from '../../stores/theme'
 import { useTaskStore } from '../../stores/tasks'
 import CodeEditor from '../../components/CodeEditor.vue'
+import { useUnsavedGuard } from '../../composables/useUnsavedGuard'
 
 const message = useMessage()
 const theme = useThemeStore()
 const tasks = useTaskStore()
 const route = useRoute()
 
-const requestedServer = computed(() => {
-  const id = route.query.server
+function serverId(id: unknown) {
   return id === 'nginx' || id === 'openresty' ? id : ''
-})
+}
+const requestedServer = computed(() => serverId(route.query.server))
 const currentId = ref<string>(requestedServer.value || 'openresty')
 const activeId = ref('')
 const status = ref<WebServerStatus | null>(null)
@@ -64,6 +65,9 @@ const install = reactive({
 })
 
 const config = reactive({ show: false, path: '', content: '', saving: false, testing: false, output: '' })
+const baseline = ref<string | null>(null)
+const dirty = computed(() => baseline.value !== null && config.content !== baseline.value)
+const confirmLeave = useUnsavedGuard({ dirty, onSave: saveConfig })
 const revision = reactive({ show: false, ts: 0, content: '', loading: false })
 
 const installed = computed(() => !!status.value?.installed)
@@ -210,10 +214,17 @@ async function removeVersion(version: string) {
 }
 
 async function openConfig() {
+  if (dirty.value) {
+    config.show = true
+    return
+  }
+  const id = currentId.value
   try {
-    const r = await webserverApi.config(currentId.value)
+    const r = await webserverApi.config(id)
+    if (id !== currentId.value || dirty.value) return
     config.path = r.path
     config.content = r.content
+    baseline.value = r.content
     config.output = ''
     config.show = true
   } catch (e) {
@@ -235,15 +246,22 @@ async function testDraft() {
   }
 }
 
-async function saveConfig() {
+async function saveConfig(): Promise<boolean> {
+  if (config.saving || baseline.value === null) return false
+  const id = currentId.value
+  const content = config.content
   config.saving = true
   try {
-    const r = await webserverApi.saveConfig(currentId.value, config.content)
+    const r = await webserverApi.saveConfig(id, content)
+    if (id !== currentId.value) return false
+    baseline.value = content
     config.output = r.output || ''
     message.success('配置已保存并通过语法检查')
     await load()
+    return !dirty.value
   } catch (e) {
     message.error('保存失败：' + errorMessage(e))
+    return false
   } finally {
     config.saving = false
   }
@@ -279,6 +297,15 @@ async function restoreRevision(ts: number) {
   }
 }
 
+// Changing servers replaces the editor without unmounting this route.
+async function selectServer(value: unknown) {
+  const id = serverId(value)
+  if (id && id !== currentId.value && await confirmLeave()) currentId.value = id
+}
+onBeforeRouteUpdate((to) => {
+  const id = serverId(to.query.server)
+  if (id && id !== requestedServer.value && id !== currentId.value) return confirmLeave(to)
+})
 watch(requestedServer, (id) => {
   if (id) currentId.value = id
 })
@@ -293,6 +320,7 @@ watch(currentId, async () => {
   install.taskId = ''
   install.version = ''
   config.show = false
+  baseline.value = null
   revision.show = false
   output.value = ''
   applyCatalogDefaults()
@@ -316,7 +344,7 @@ onMounted(async () => {
         </div>
       </div>
       <n-space align="center">
-        <n-radio-group v-model:value="currentId" size="medium">
+        <n-radio-group :value="currentId" size="medium" @update:value="selectServer">
           <n-radio-button value="openresty">OpenResty</n-radio-button>
           <n-radio-button value="nginx">Nginx</n-radio-button>
         </n-radio-group>

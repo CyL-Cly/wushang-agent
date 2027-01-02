@@ -1,9 +1,98 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  buildTrafficOption, filterProxies, formatBytes, formatTrafficSummary, hasNewerVersion, portConflictCheck,
-  proxyStatusMeta, proxyTypeMeta, sanitizeSiteName, suggestProxyDomain, suggestProxyTarget,
+  buildTrafficOption, filterProxies, formatBytes, formatDiscoveryLabel, formatGatewaySummary, formatSaveConfigMessage,
+  formatTrafficSummary, gatewayPort, hasNewerVersion, webGatewayPortWarnings,
+  portConflictCheck, proxyStatusMeta, proxyTypeMeta, sanitizeSiteName, suggestProxyDomain, suggestProxyTarget, validateMirrorUrl,
 } from '../src/utils/frps.ts'
+
+const openResty = {
+  installed: true, id: 'openresty', display: 'OpenResty', version: '1.31.1.1', running: true,
+  owns_http_80: true, owns_https_443: true, suggested_http_port: 36007, suggested_https_port: 36443,
+}
+
+test('区分面板托管、外部服务和不同发现来源，兼容旧状态', () => {
+  assert.equal(formatDiscoveryLabel('managed'), '面板托管')
+  assert.equal(formatDiscoveryLabel('systemd', true), '面板托管')
+  assert.equal(formatDiscoveryLabel('systemd', false), '外部服务 (systemd)')
+  assert.equal(formatDiscoveryLabel('path', false), '外部安装 (路径发现)')
+  assert.equal(formatDiscoveryLabel('proc', false), '运行进程发现')
+  assert.equal(formatDiscoveryLabel('override'), '手动指定路径')
+  assert.equal(formatDiscoveryLabel('default'), '默认路径')
+  assert.equal(formatDiscoveryLabel('unknown', false), '外部托管')
+  assert.equal(formatDiscoveryLabel(), '来源未知')
+})
+
+test('反代摘要仅列出检测到的入口和实际配置的 FRPS 端口', () => {
+  assert.equal(formatGatewaySummary({ vhost_http_port: 36007, vhost_https_port: 0 }, openResty),
+    'OpenResty 1.31.1.1（80 / 443）→ FRPS HTTP :36007 / HTTPS :未配置')
+  const nginx = { ...openResty, display: 'Nginx', version: '', owns_http_80: false }
+  assert.equal(formatGatewaySummary({ vhost_https_port: 9443 }, nginx),
+    'Nginx（443）→ FRPS HTTP :未配置 / HTTPS :9443')
+  assert.match(formatGatewaySummary({}, { ...nginx, running: false }), /已停止/)
+  assert.match(formatGatewaySummary({}), /未检测到/)
+  assert.match(formatGatewaySummary(undefined, openResty), /HTTP :未配置 \/ HTTPS :未配置/)
+})
+
+test('网关优先保留已有端口，过滤无效值和前端入口端口', () => {
+  assert.equal(gatewayPort('http', { vhost_http_port: 8091 }, openResty), 8091)
+  assert.equal(gatewayPort('https', { vhost_https_port: 443 }, { ...openResty, suggested_https_port: 8443 }), 8443)
+  assert.equal(gatewayPort('http', { vhost_http_port: 0 }, { ...openResty, suggested_http_port: 443 }), 36007)
+  assert.equal(gatewayPort('https', {}, { ...openResty, suggested_https_port: 65536 }), 36443)
+})
+
+test('网关提示区分已占用和可能冲突，也检查 HTTP 与 HTTPS 端口交叉填写', () => {
+  const cfg = { vhost_http_port: 80, vhost_https_port: 443 }
+  const warnings = webGatewayPortWarnings(cfg, openResty)
+  assert.equal(warnings.length, 2)
+  assert.match(warnings[0], /OpenResty.*已占用 80.*HTTP.*36007/)
+  assert.match(warnings[1], /OpenResty.*已占用 443.*HTTPS.*36443/)
+  const unconfirmed = { ...openResty, owns_http_80: false, owns_https_443: false }
+  const cross = webGatewayPortWarnings({ vhost_http_port: 443, vhost_https_port: 80 }, unconfirmed)
+  assert.match(cross[0], /443.*可能.*HTTP.*36007/)
+  assert.match(cross[1], /80.*可能.*HTTPS.*36443/)
+  assert.equal(webGatewayPortWarnings(cfg, { ...unconfirmed, running: false, owns_http_80: true }).length, 1)
+  assert.deepEqual(webGatewayPortWarnings(cfg, { ...unconfirmed, running: false }), [])
+  assert.deepEqual(webGatewayPortWarnings(cfg, { ...unconfirmed, installed: false }), [])
+  assert.deepEqual(webGatewayPortWarnings(cfg), [])
+  assert.deepEqual(webGatewayPortWarnings(undefined, openResty), [])
+  assert.deepEqual(webGatewayPortWarnings({ vhost_http_port: 36007, vhost_https_port: 0 }, openResty), [])
+})
+
+test('镜像可留空或填写仅含主机和可选端口的 HTTPS 地址', () => {
+  for (const value of ['', 'https://mirror.example.com', 'https://mirror.example.com:8443',
+    'https://127.0.0.1:443', 'https://[2001:db8::1]:65535']) {
+    assert.equal(validateMirrorUrl(value), '', value)
+  }
+})
+
+test('拒绝 HTTP、路径、查询、片段、用户信息、空白和非法主机或端口', () => {
+  for (const value of [
+    'http://mirror.example.com', 'https://mirror.example.com/', 'https://mirror.example.com/releases',
+    'https://mirror.example.com/a/..', 'https://mirror.example.com?name=frp', 'https://mirror.example.com#tag',
+    'https://user@mirror.example.com', 'https://@mirror.example.com', 'https://mirror.example.com\\path',
+    ' ', ' https://mirror.example.com', 'https://mirror.example.com ', 'https://mir\tror.example.com',
+    'https://', 'https://a..b', 'https://-bad.example', 'https://256.1.1.1', 'https://[invalid]',
+    'https://host:', 'https://host:0', 'https://host:65536', 'https://host:abc',
+  ]) {
+    assert.match(validateMirrorUrl(value), /镜像/, value)
+  }
+})
+
+test('保存提示按实际重启结果区分已生效和未重启', () => {
+  assert.equal(formatSaveConfigMessage({ saved: true, restarted: true }), '配置已保存并重启生效')
+  assert.equal(formatSaveConfigMessage({ saved: true, restarted: false }), '配置已保存（当前未重启，服务运行中时请重启生效）')
+  assert.match(formatSaveConfigMessage({ saved: false, restarted: false }), /配置未保存/)
+  assert.doesNotMatch(formatSaveConfigMessage({ saved: true }), /并重启生效/)
+})
+
+test('重启失败提示保留原因，区分已回滚、未回滚及回滚状态未知', () => {
+  const failure = { restarted: false, restart_error: '端口占用' }
+  assert.match(formatSaveConfigMessage({ ...failure, saved: false, rolled_back: true }), /重启失败.*端口占用.*配置已回滚/)
+  assert.match(formatSaveConfigMessage({ ...failure, saved: true, rolled_back: false }), /配置已保存.*重启失败.*端口占用.*配置未回滚/)
+  assert.match(formatSaveConfigMessage({ ...failure, saved: true }), /重启失败.*端口占用.*是否已回滚/)
+  assert.match(formatSaveConfigMessage({ rolled_back: true }), /配置已回滚/)
+})
 
 test('流量按 1024 换算，异常值不会显示成负数或 NaN', () => {
   for (const value of [0, -1, NaN, Infinity]) assert.equal(formatBytes(value), '0 B')

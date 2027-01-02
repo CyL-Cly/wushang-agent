@@ -678,6 +678,17 @@ onMounted(refreshAll)
       </n-space>
     </div>
 
+    <div class="ws-card sw-filter-card">
+      <n-space align="center" :size="8">
+        <strong>FRPS</strong>
+        <span class="ws-muted">内网穿透服务端，支持一键安装、更新和卸载</span>
+      </n-space>
+      <n-button size="small" secondary type="primary" @click="router.push('/frps')">
+        <template #icon><ArrowUpRight :size="14" /></template>
+        管理 FRPS
+      </n-button>
+    </div>
+
     <!-- 宝塔风分类筛选条 -->
     <div class="ws-card sw-filter-card">
       <div class="sw-pills">

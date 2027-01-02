@@ -57,6 +57,7 @@ export const menuItems: MenuItem[] = [
       { key: 'failover', label: '故障切换', path: '/domains/failover', idle: true, keywords: 'failover 主备 切换' },
     ],
   },
+  { key: 'frps', label: 'FRPS 管理', path: '/frps', icon: 'globe', group: '网站与域名', keywords: 'frp frps 内网穿透 反向代理 隧道' },
   { key: 'waf', label: 'WAF', path: '/waf', icon: 'waf', group: '网站与域名', keywords: 'waf 防护 拦截 cc 规则' },
 
   { key: 'software', label: '软件商店', path: '/software', icon: 'software', group: '系统与自动化', keywords: 'software 安装 升级 nginx openresty redis node docker codexrm 应用商店 商店源' },

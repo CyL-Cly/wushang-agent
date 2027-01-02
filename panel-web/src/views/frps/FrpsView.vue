@@ -11,14 +11,16 @@ import {
   frpsApi, type FrpsAction, type FrpsConfig, type FrpsLink, type FrpsProxy, type FrpsReleases,
   type FrpsSite, type FrpsStatus,
 } from '../../api/frps'
-import { formatTime } from '../../api/client'
+import { api, type TaskItem } from '../../api'
+import { ApiError, formatTime } from '../../api/client'
 import CodeEditor from '../../components/CodeEditor.vue'
 import { isTaskActive, useTaskStore } from '../../stores/tasks'
 import { useThemeStore } from '../../stores/theme'
 import {
-  buildTrafficOption, filterProxies, formatBytes, formatTrafficSummary, hasNewerVersion, portConflictCheck,
+  buildTrafficOption, filterProxies, formatBytes, formatDiscoveryLabel, formatGatewaySummary, formatSaveConfigMessage,
+  formatTrafficSummary, gatewayPort, hasNewerVersion, portConflictCheck, webGatewayPortWarnings,
   portFields, proxyDomains, proxyRemotePort, proxyStatusMeta, proxyTypeMeta, proxyTypes, sanitizeSiteName,
-  suggestProxyDomain, suggestProxyTarget, type FrpsPortConfig,
+  suggestProxyDomain, suggestProxyTarget, validateMirrorUrl, type FrpsPortConfig,
 } from '../../utils/frps'
 
 const message = useMessage()
@@ -42,7 +44,12 @@ let disposed = false
 let refreshSeq = 0
 let interval: number | undefined
 
-const info = computed(() => status.value?.running ? status.value.server_info : undefined)
+// 旧版状态没有 web_server_enabled，仍按管理接口的实际可达性处理。
+const adminDisabled = computed(() => status.value?.web_server_enabled === false)
+const canEnableAdmin = computed(() => status.value?.installed && status.value.running && adminDisabled.value)
+const webServer = computed(() => status.value?.web_server)
+const discoveryLabel = computed(() => formatDiscoveryLabel(status.value?.discovery_source, status.value?.managed))
+const info = computed(() => status.value?.running && !adminDisabled.value && !status.value.pending_restart ? status.value.server_info : undefined)
 const summary = computed(() => status.value?.config_summary)
 const ports = computed<FrpsPortConfig>(() => {
   const configured = status.value?.ports
@@ -60,7 +67,7 @@ const ports = computed<FrpsPortConfig>(() => {
 const subDomainHost = computed(() => info.value?.subDomainHost || summary.value?.sub_domain_host || '')
 const adminAddr = computed(() => info.value?.webServerAddr || summary.value?.web_server_addr || '127.0.0.1')
 const version = computed(() => status.value?.version || info.value?.version || '')
-const reachable = computed(() => status.value?.running && status.value.admin_reachable)
+const reachable = computed(() => status.value?.running && !adminDisabled.value && !status.value.pending_restart && status.value.admin_reachable)
 const portLabel = (port?: number) => port == null ? '—' : port || '未启用'
 const versionLabel = (v: string) => v ? 'v' + v.replace(/^v/, '') : '—'
 const bytesLabel = (n?: number) => n == null ? '—' : formatBytes(n)
@@ -69,7 +76,7 @@ const metrics = computed(() => [
   { label: '当前连接', value: info.value?.curConns ?? '—', icon: Cable },
   { label: '总入站流量', value: bytesLabel(info.value?.totalTrafficIn), icon: ArrowDownLeft },
   { label: '总出站流量', value: bytesLabel(info.value?.totalTrafficOut), icon: ArrowUpRight },
-  { label: '管理端口', value: portLabel(ports.value.web_server_port), icon: ShieldCheck },
+  { label: '管理端口', value: adminDisabled.value ? '未开启' : portLabel(ports.value.web_server_port), icon: ShieldCheck },
   { label: '监听端口', value: portLabel(ports.value.bind_port), icon: Server },
 ])
 
@@ -93,7 +100,7 @@ async function loadProxies(seq: number) {
     const { proxies: rows, ...admin } = await frpsApi.proxies()
     if (seq !== refreshSeq || !status.value) return
     status.value = { ...status.value, ...admin, server_info: admin.server_info ?? status.value.server_info }
-    proxies.value = rows ?? []
+    proxies.value = admin.pending_restart ? [] : rows ?? []
     proxyError.value = false
   } catch {
     if (seq === refreshSeq) proxyError.value = true
@@ -106,7 +113,7 @@ async function loadLinks(seq: number) {
     if (seq !== refreshSeq) return
     links.value = result.links ?? []
     linksError.value = false
-    if (links.value.some((link) => !link.site_name) && !sites.value.length && !sitesBusy.value) void loadSites()
+    if (links.value.some((link) => link.site_exists !== false && !link.site_name) && !sites.value.length && !sitesBusy.value) void loadSites()
   } catch {
     if (seq === refreshSeq) linksError.value = true
   }
@@ -120,7 +127,8 @@ async function refresh(withLinks = true) {
     if (seq !== refreshSeq) return
     status.value = current
     statusError.value = false
-    if (!current.running) {
+    const queryAdmin = current.running && !current.pending_restart && current.web_server_enabled !== false
+    if (!queryAdmin) {
       proxies.value = []
       proxyError.value = false
     }
@@ -130,7 +138,7 @@ async function refresh(withLinks = true) {
       tab.value = 'proxies'
       return
     }
-    await Promise.all([current.running && loadProxies(seq), withLinks && loadLinks(seq)])
+    await Promise.all([queryAdmin && loadProxies(seq), withLinks && loadLinks(seq)])
   } catch {
     if (seq === refreshSeq) statusError.value = true
   } finally {
@@ -188,10 +196,19 @@ const releaseOptions = computed(() => (releases.value?.releases ?? []).map((rele
 }))
 const installer = reactive({
   show: false, mode: 'install' as 'install' | 'update', version: null as string | null, mirror: '',
+  manual: false, customVersion: '',
   bind_port: 7000, vhost_http_port: 8080, vhost_https_port: 8443, web_server_port: 7500, sub_domain_host: '',
 })
+const versionError = computed(() => {
+  if (!installer.manual) return ''
+  if (!/^v?[0-9]+\.[0-9]+\.[0-9]+$/.test(installer.customVersion)) return '版本号须为 vX.Y.Z 或 X.Y.Z 格式'
+  const version = installer.customVersion.replace(/^v/, '')
+  return releaseOptions.value.some((r) => r.value === version && r.disabled) ? '该版本不支持当前架构' : ''
+})
+const mirrorError = computed(() => validateMirrorUrl(installer.mirror))
 const installFields = portFields.filter((f) => f.protocol === 'TCP')
 const installWarnings = computed(() => portConflictCheck(installer))
+const installWebWarnings = computed(() => webGatewayPortWarnings(installer, webServer.value))
 const uninstall = ref({ show: false, purge: false })
 
 function selectLatest() {
@@ -215,26 +232,27 @@ async function loadReleases() {
 
 function openInstaller(mode: 'install' | 'update') {
   installer.mode = mode
+  installer.manual = false
+  installer.customVersion = ''
   installer.mirror = ''
   installer.show = true
   selectLatest()
   if (!releases.value || releasesError.value) void loadReleases()
 }
 
-function validUrl(value: string, httpsOnly = false) {
+function validUrl(value: string) {
   if (!/^https?:\/\/[^\s/@?#]+(?:[/?#]|$)/i.test(value)) return false
   try {
     const url = new URL(value)
-    return (!httpsOnly || url.protocol === 'https:') && !url.username && !url.password
+    return !url.username && !url.password
   } catch {
     return false
   }
 }
 
 function submitPackage(mode: 'install' | 'update' | 'uninstall') {
-  const mirror = installer.mirror.trim()
-  if (mode !== 'uninstall' && mirror && !validUrl(mirror, true)) {
-    message.warning('镜像前缀须为有效的 HTTPS 地址')
+  if (mode !== 'uninstall' && (versionError.value || mirrorError.value)) {
+    message.warning(versionError.value || mirrorError.value)
     return
   }
   if (mode === 'install' && (!installer.bind_port || !installer.web_server_port
@@ -242,7 +260,10 @@ function submitPackage(mode: 'install' | 'update' | 'uninstall') {
     message.warning('请补全端口设置并解决冲突')
     return
   }
-  const options = { version: installer.version || undefined, mirror: mirror || undefined }
+  const options = {
+    version: installer.manual ? installer.customVersion : installer.version || undefined,
+    mirror: installer.mirror || undefined,
+  }
   void mutate(mode, '提交任务失败，请检查版本和服务状态后重试', async () => {
     const { task } = mode === 'uninstall' ? await frpsApi.uninstall({ purge_config: uninstall.value.purge })
       : mode === 'update' ? await frpsApi.update(options)
@@ -260,14 +281,48 @@ function submitPackage(mode: 'install' | 'update' | 'uninstall') {
   })
 }
 
-watch(() => tasksStore.items.find((t) => String(t.id) === taskId.value), async (task) => {
-  if (!task || isTaskActive(task) || (task.state == null && task.status == null)) return
+function taskPhase(task?: TaskItem) {
+  if (!task || (!task.state && task.status == null)) return 'unknown'
+  return isTaskActive(task) ? 'active' : 'finished'
+}
+
+async function finishTask(id: string) {
+  if (disposed || taskId.value !== id) return
   taskId.value = ''
   await refresh()
   if (!disposed && status.value?.installed && !dirty.value) {
     resetConfig()
     if (tab.value === 'config') void loadConfig()
   }
+}
+
+const listedTaskPhase = computed(() => taskPhase(tasksStore.items.find((t) => String(t.id) === taskId.value)))
+watch([taskId, listedTaskPhase], ([id, phase], _, onCleanup) => {
+  if (!id || phase === 'active') return
+  if (phase === 'finished') {
+    void finishTask(id)
+    return
+  }
+
+  // 任务可能已移出任务中心列表。仅在列表缺失时轮询详情，避免与任务中心重复请求。
+  let stopped = false
+  let timer: number | undefined
+  onCleanup(() => {
+    stopped = true
+    window.clearTimeout(timer)
+  })
+  async function pollDetail() {
+    let finished = false
+    try {
+      finished = taskPhase(await api.task(id)) === 'finished'
+    } catch (error) {
+      finished = error instanceof ApiError && error.status === 404
+    }
+    if (stopped) return
+    if (finished) void finishTask(id)
+    else timer = window.setTimeout(pollDetail, 3000)
+  }
+  void pollDetail()
 })
 
 const config = ref<FrpsConfig>()
@@ -278,6 +333,7 @@ const configError = ref(false)
 const restart = ref(false)
 const logOptions = ['trace', 'debug', 'info', 'warn', 'error'].map((value) => ({ label: value, value }))
 const configWarnings = computed(() => config.value ? portConflictCheck(config.value) : [])
+const configWebWarnings = computed(() => config.value ? webGatewayPortWarnings(config.value, webServer.value) : [])
 const originalForm = ref('')
 const originalToml = ref('')
 const dirty = computed(() => configMode.value === 'form'
@@ -331,6 +387,112 @@ watch(tab, (value) => {
   if (value === 'links' && !loading.value) void refresh()
 })
 
+// 两个向导都会修改磁盘上的配置。保留用户的草稿，成功后再失效旧表单。
+function readyForSetup() {
+  if (dirty.value) {
+    message.warning('请先在「配置与安全」保存或重新加载未提交的修改')
+    return false
+  }
+  return !pending.value && !configBusy.value && !statusError.value
+}
+
+async function refreshAfterSetup() {
+  resetConfig()
+  await Promise.all([refresh(), tab.value === 'config' && loadConfig()])
+}
+
+const adminSetup = reactive({ show: false, port: 7500 as number | null, user: '', restart: false })
+const adminPortError = computed(() => {
+  const port = adminSetup.port
+  if (!port || !Number.isInteger(port) || port < 1 || port > 65535) return '请输入 1 至 65535 的整数'
+  if (status.value?.listening_ports?.includes(port)) return `FRPS 已在监听 ${port}，请换一个端口`
+  if ((port === 80 && webServer.value?.owns_http_80) || (port === 443 && webServer.value?.owns_https_443)) {
+    return '端口已由 Web 服务占用，请换一个端口'
+  }
+  return portConflictCheck({ ...ports.value, web_server_port: port })[0] || ''
+})
+
+function openAdminSetup() {
+  if (!readyForSetup() || !canEnableAdmin.value) return
+  Object.assign(adminSetup, {
+    show: true, port: ports.value.web_server_port || 7500, user: summary.value?.web_server_user || 'admin', restart: false,
+  })
+}
+
+function enableAdminApi() {
+  const port = adminSetup.port
+  const user = adminSetup.user.trim()
+  if (!readyForSetup() || !canEnableAdmin.value || !port || adminPortError.value || !user) return
+  void mutate('admin', '开启管理 API 失败，请检查配置文件和管理端口', async () => {
+    const result = await frpsApi.enableAdminApi({ port, user, restart: adminSetup.restart })
+    if (disposed) return
+    if (result.saved === false || result.rolled_back) {
+      message.error(formatSaveConfigMessage(result))
+      await refresh()
+      return
+    }
+    adminSetup.show = false
+    if (result.restart_error) message.warning(formatSaveConfigMessage(result))
+    else message.success(`本地管理 API 已保存至 127.0.0.1:${result.web_port || port}，${result.restarted ? 'FRPS 已重启' : '重启 FRPS 后生效'}`)
+    await refreshAfterSetup()
+  })
+}
+
+function splitDomains(input: string) {
+  return [...new Set(input.split(/[\s,，、]+/).filter(Boolean))]
+}
+
+const gateway = reactive({
+  show: false, mode: 'both' as 'both' | 'https', siteName: '', domains: '',
+  http: null as number | null, https: null as number | null, configure: true, restart: false,
+})
+const gatewayProtocol = computed(() => gateway.mode === 'https' ? 'https' : 'http')
+const gatewayDefault = computed(() => gatewayPort(gatewayProtocol.value, ports.value, webServer.value))
+const gatewayTargetPort = computed(() => gateway[gatewayProtocol.value] ?? gatewayDefault.value)
+// 80 / 443 共用 HTTP 上游时，不写入或关闭另一个 HTTPS 端口。
+const gatewayTarget = computed<FrpsPortConfig>(() => gateway.mode === 'https'
+  ? { vhost_https_port: gatewayTargetPort.value }
+  : { vhost_http_port: gatewayTargetPort.value })
+const gatewayPortError = computed(() => {
+  const target = gatewayTarget.value
+  const warning = webGatewayPortWarnings(target, webServer.value)[0]
+  if (warning) return warning
+  if (!gatewayTargetPort.value) return '请选择有效的 FRPS 端口'
+  if (gatewayTargetPort.value !== ports.value[`vhost_${gatewayProtocol.value}_port`]
+    && status.value?.listening_ports?.includes(gatewayTargetPort.value)) return 'FRPS 已在监听该端口，请检查端口用途'
+  return portConflictCheck({ ...ports.value, ...target })[0] || ''
+})
+const gatewayDomains = computed(() => splitDomains(gateway.domains.toLowerCase()))
+const domainError = computed(() => gatewayDomains.value.some((name) =>
+  !/^(\*\.)?[^\s*:/?#@]+$/.test(name) || name.split('.').some((part) => !part))
+  ? '请填写域名或泛域名，去掉协议、端口和路径' : '')
+const gatewayAvailable = computed(() => status.value?.installed && webServer.value?.installed && webServer.value.running)
+
+function openGateway() {
+  if (!readyForSetup() || !gatewayAvailable.value) return
+  Object.assign(gateway, {
+    show: true, mode: 'both', siteName: '', domains: '', configure: true, restart: false,
+    http: gatewayPort('http', ports.value, webServer.value), https: gatewayPort('https', ports.value, webServer.value),
+  })
+}
+
+function setupGateway() {
+  if (!readyForSetup() || !gatewayAvailable.value || gatewayPortError.value || domainError.value || !gatewayDomains.value.length) return
+  void mutate('gateway', '反代入口配置失败，请检查站点名称、域名和 FRPS 端口', async () => {
+    const result = await frpsApi.setupGateway({
+      site_name: gateway.siteName.trim() || undefined, domains: gatewayDomains.value,
+      mode: gateway.mode, ...gatewayTarget.value, configure_frps_ports: gateway.configure,
+      restart_frps: gateway.configure && gateway.restart, websocket: true,
+    })
+    if (disposed) return
+    gateway.show = false
+    if (result.restart_error) message.warning('反代入口已创建，FRPS 重启失败，请检查配置并手动重启')
+    else if (result.frps_updated && !result.frps_restarted) message.warning('反代入口已创建，FRPS 端口修改将在重启后生效')
+    else message.success(`反代入口已创建，目标为 ${result.target_url}`)
+    await refreshAfterSetup()
+  })
+}
+
 function saveConfig() {
   const form = config.value
   if (!form || configBusy.value || configError.value) return
@@ -346,11 +508,19 @@ function saveConfig() {
     return
   }
   void mutate('save', '保存失败，请检查配置格式、端口和保留标记', async () => {
-    await frpsApi.saveConfig(configMode.value === 'raw'
+    const result = await frpsApi.saveConfig(configMode.value === 'raw'
       ? { mode: 'raw', raw_toml: rawToml.value, restart: restart.value }
       : { mode: 'form', config: { ...form }, restart: restart.value })
     if (disposed) return
-    message.success(restart.value ? '配置已保存并重启服务' : '配置已保存，重启服务后生效')
+    const feedback = formatSaveConfigMessage(result)
+    if (result.saved === false || result.rolled_back) {
+      message.error(feedback)
+      // 保留未生效的编辑内容，便于修正后重新提交。
+      await refresh()
+      return
+    }
+    if (result.restart_error) message.warning(feedback)
+    else message.success(feedback)
     await Promise.all([refresh(), loadConfig()])
   })
 }
@@ -360,7 +530,15 @@ function rotateSecret() {
   void mutate('rotate', '轮换密钥失败，请检查配置文件后重试', async () => {
     const result = await frpsApi.rotateSecret(restart.value)
     if (disposed) return
-    message.success('密钥已轮换，请同步更新所有客户端')
+    if (result.restart_error) {
+      message.warning(`密钥已轮换，但重启失败（${result.restart_error}），请检查服务状态并同步更新所有客户端`)
+    } else if (result.restarted === true) {
+      message.success('密钥已轮换并重启生效，请同步更新所有客户端')
+    } else if (result.restarted === false) {
+      message.success('密钥已轮换（当前未重启，服务运行中时请重启生效），请同步更新所有客户端')
+    } else {
+      message.success('密钥已轮换，请检查服务重启状态并同步更新所有客户端')
+    }
     await Promise.all([refresh(), loadConfig()])
     masked.value = result.secret_masked
   })
@@ -464,7 +642,7 @@ function openSync(link: FrpsLink) {
 function saveBinding() {
   const create = binding.mode === 'create'
   const target = binding.target.trim()
-  const domains = [...new Set(binding.domains.split(/[\s,，、]+/).filter(Boolean))]
+  const domains = splitDomains(binding.domains)
   if (create && (!binding.siteName.trim() || !domains.length)) {
     message.warning('请填写站点名称和至少一个域名')
     return
@@ -499,9 +677,10 @@ function saveBinding() {
 
 function unlink(link: FrpsLink) {
   return mutate('unlink', '解除关联失败，请刷新后重试', async () => {
-    await frpsApi.deleteLink(link.id)
+    const result = await frpsApi.unlink(link.id)
     if (disposed) return
-    message.success('已解除关联，站点配置保持不变')
+    if (!result.ok) message.error('解除关联失败，请刷新后重试')
+    else message.success(link.site_exists === false ? '已清理失效关联' : '已解除关联，站点配置保持不变')
     await refresh()
   })
 }
@@ -592,8 +771,8 @@ function tag(meta: ReturnType<typeof proxyTypeMeta>) {
   return h(NTag, { size: 'small', type: meta.tagType, bordered: false }, () => meta.label)
 }
 
-function actionButton(label: string, click: () => void, type: 'primary' | 'error' | 'default' = 'primary') {
-  return h(NButton, { text: true, size: 'small', type, disabled: pending.value, onClick: click }, () => label)
+function actionButton(label: string, click?: () => void, type: 'primary' | 'error' | 'default' = 'primary') {
+  return h(NButton, { text: true, size: 'small', type, disabled: pending.value || !click, onClick: click }, () => label)
 }
 
 function siteLink(name: string, badge = false) {
@@ -628,15 +807,17 @@ const linkColumns = computed<DataTableColumns<FrpsLink>>(() => [
     render: (row) => row.target_url || row.suggested_target || '—' },
   { title: '域名提示', key: 'domain_hint', width: 166, ellipsis: { tooltip: true },
     render: (row) => row.domain_hint || row.suggested_domain || row.site_domains?.join('、') || '—' },
-  { title: '关联站点', key: 'site_name', width: 150, render: (row) => siteLink(linkedName(row)) },
+  { title: '关联站点', key: 'site_name', width: 150, render: (row) => row.site_exists === false
+    ? h(NSpace, { size: 4 }, () => [tag({ label: '站点已删除', tagType: 'error' }), '#' + row.site_id])
+    : siteLink(linkedName(row)) },
   { title: '备注', key: 'remark', width: 145, ellipsis: { tooltip: true }, render: (row) => row.remark || '—' },
   { title: '更新时间', key: 'updated_at', width: 166, render: (row) => formatTime(row.updated_at) },
   { title: '操作', key: 'actions', width: 222, fixed: compact.value ? undefined : 'right', render: (row) => h(NSpace, { size: 12 }, () => [
-    siteLink('前往站点'),
-    actionButton('同步目标', () => openSync(row)),
+    row.site_exists === false ? actionButton('前往站点') : siteLink('前往站点'),
+    actionButton('同步目标', row.site_exists === false ? undefined : () => openSync(row)),
     h(NPopconfirm, { onPositiveClick: () => unlink(row) }, {
       trigger: () => h(NButton, { text: true, type: 'error', size: 'small', disabled: pending.value }, () => '解除关联'),
-      default: () => '确认解除关联？站点和代理都会保留。',
+      default: () => row.site_exists === false ? '确认清理已删除站点的关联记录？' : '确认解除关联？站点和代理都会保留。',
     }),
   ]) },
 ])
@@ -699,13 +880,17 @@ onBeforeUnmount(() => {
                 <n-tag size="small" :bordered="false" :type="!status.installed ? 'default' : status.running ? 'success' : 'warning'">
                   {{ !status.installed ? '未安装' : status.running ? '运行中' : '已停止' }}
                 </n-tag>
+                <n-tag v-if="status.installed && status.managed != null" size="small" :type="status.managed ? 'success' : 'info'">
+                  {{ status.managed ? '面板托管' : '外部托管' }}
+                </n-tag>
                 <span v-if="status.installed" class="ws-mono">{{ versionLabel(version) }}</span>
                 <n-tag size="small">{{ arch }}</n-tag>
                 <n-tag v-if="status.installed && newer" size="small" type="info">可更新至 {{ versionLabel(latest) }}</n-tag>
                 <span v-else-if="latest" class="ws-muted">最新 {{ versionLabel(latest) }}</span>
               </n-space>
               <n-space v-if="status.installed" align="center" :size="8" class="subtitle ws-muted">
-                <span>{{ status.unit_name || 'frps' }}</span>
+                <span class="ws-mono path">{{ status.unit_name || '服务单元未知' }}</span>
+                <span v-if="status.discovery_source && !status.managed">{{ discoveryLabel }}</span>
                 <span>开机自启</span>
                 <n-switch size="small" :value="status.enabled" :disabled="pending"
                   :loading="busy === 'enable' || busy === 'disable'" @update:value="act($event ? 'enable' : 'disable')" />
@@ -749,13 +934,40 @@ onBeforeUnmount(() => {
         正在处理 frps 任务，完成后将自动刷新服务状态。
         <n-button text type="primary" @click="tasksStore.openTaskCenter(taskId)">查看进度与日志</n-button>
       </n-alert>
-      <n-alert v-if="status.installed && status.running && !status.admin_reachable" type="warning" title="本机管理接口暂时不可达">
+      <n-alert v-if="status.installed && status.pending_restart" type="warning">
+        配置已修改，重启 FRPS 后生效。
+        <n-button text type="primary" :disabled="pending" :loading="busy === 'restart'" @click="act('restart')">立即重启</n-button>
+      </n-alert>
+      <n-alert v-if="canEnableAdmin" type="info" title="已检测到正在运行的 frps，本地管理 API 尚未开启">
+        <div class="split">
+          <div>
+            <div>开启后即可查看代理、连接和流量。管理 API 仅监听 127.0.0.1，保留已有业务端口和其他配置。</div>
+            <div class="subtitle">检测到的监听端口 <span class="ws-mono">{{ status.listening_ports?.join('、') || '暂未获取' }}</span></div>
+          </div>
+          <n-button type="primary" :disabled="pending || statusError || configBusy" @click="openAdminSetup">开启本地管理 API</n-button>
+        </div>
+      </n-alert>
+      <n-alert v-else-if="status.installed && status.running && !status.pending_restart && !status.admin_reachable"
+        type="warning" title="本机管理接口暂时不可达">
         客户端和流量数据可能无法读取。请检查管理接口是否监听 127.0.0.1、端口是否正确，以及管理账号与本机配置是否一致。
         <n-button text type="primary" @click="tab = 'config'">检查配置</n-button>
       </n-alert>
-      <n-alert v-else-if="status.installed && !status.running" type="info">
+      <n-alert v-else-if="status.installed && !status.running && !status.pending_restart" type="info">
         服务已停止，启动后可查看实时代理和流量。已保存的站点关联仍可管理。
       </n-alert>
+
+      <n-card v-if="status.installed && webServer?.installed" size="small">
+        <div class="split">
+          <div>
+            <strong>OpenResty / Nginx 反向代理接入</strong>
+            <div class="subtitle ws-mono">{{ formatGatewaySummary(ports, webServer) }}</div>
+            <div v-if="!webServer.running" class="subtitle ws-muted">请先启动 Web 服务，再配置反代入口。</div>
+          </div>
+          <n-button secondary type="primary" :disabled="!gatewayAvailable || pending || statusError || configBusy" @click="openGateway">
+            配置 HTTP/HTTPS 反代入口
+          </n-button>
+        </div>
+      </n-card>
 
       <n-card v-if="status.installed" content-style="padding: 4px 14px 14px">
         <n-tabs v-model:value="tab" type="line" animated>
@@ -779,7 +991,8 @@ onBeforeUnmount(() => {
             <n-data-table :columns="proxyColumns" :data="filtered" :loading="loading && !proxies.length" :row-key="proxyKey"
               :scroll-x="1320" :pagination="filtered.length > 15 ? { pageSize: 15 } : false" size="small" :bordered="false">
               <template #empty>
-                <n-empty :description="!status.running ? '服务未启动' : !reachable || proxyError ? '暂时无法读取代理'
+                <n-empty :description="status.pending_restart ? '重启 FRPS 后可查看代理' : !status.running ? '服务未启动'
+                  : adminDisabled ? '开启本地管理 API 后可查看代理' : !reachable || proxyError ? '暂时无法读取代理'
                   : proxies.length ? '没有符合筛选条件的代理' : '暂无代理，等待 frpc 客户端接入'" />
               </template>
             </n-data-table>
@@ -802,7 +1015,7 @@ onBeforeUnmount(() => {
           <n-tab-pane name="overview" tab="概览与端口">
             <n-descriptions label-placement="top" :column="2" bordered size="small">
               <n-descriptions-item label="客户端监听端口">{{ portLabel(ports.bind_port) }}</n-descriptions-item>
-              <n-descriptions-item label="本机管理接口">{{ adminAddr }}:{{ portLabel(ports.web_server_port) }}</n-descriptions-item>
+              <n-descriptions-item label="本机管理接口">{{ adminDisabled ? '未开启' : adminAddr + ':' + portLabel(ports.web_server_port) }}</n-descriptions-item>
               <n-descriptions-item label="HTTP 端口">{{ portLabel(ports.vhost_http_port) }}</n-descriptions-item>
               <n-descriptions-item label="HTTPS 端口">{{ portLabel(ports.vhost_https_port) }}</n-descriptions-item>
               <n-descriptions-item label="KCP 端口">{{ portLabel(ports.kcp_bind_port) }}</n-descriptions-item>
@@ -812,7 +1025,13 @@ onBeforeUnmount(() => {
               <n-descriptions-item label="服务版本">{{ versionLabel(info?.version || version) }}</n-descriptions-item>
               <n-descriptions-item label="服务单元">{{ status.unit_name || '—' }}</n-descriptions-item>
               <n-descriptions-item label="程序路径"><span class="path">{{ status.bin_path || '—' }}</span></n-descriptions-item>
-              <n-descriptions-item label="配置路径"><span class="path">{{ status.conf_path }}</span></n-descriptions-item>
+              <n-descriptions-item label="配置路径"><span class="path">{{ status.conf_path || '—' }}</span></n-descriptions-item>
+              <n-descriptions-item label="发现来源">
+                {{ discoveryLabel }}
+                <span v-if="status.discovery_source && !discoveryLabel.includes(status.discovery_source)"
+                  class="ws-muted ws-mono">{{ status.discovery_source }}</span>
+              </n-descriptions-item>
+              <n-descriptions-item label="检测到的监听端口">{{ status.listening_ports?.join('、') || '—' }}</n-descriptions-item>
             </n-descriptions>
             <h3>在线代理分布</h3>
             <div v-if="breakdown.length" class="protocols">
@@ -868,8 +1087,8 @@ onBeforeUnmount(() => {
                     </n-form-item>
                   </n-form>
                   <div class="ws-muted">HTTP、HTTPS、KCP 和 QUIC 端口设为 0 可停用对应协议。管理接口仅供本机访问。</div>
-                  <n-alert v-if="configWarnings.length" type="warning" class="firewall">
-                    <div v-for="warning in configWarnings" :key="warning">{{ warning }}</div>
+                  <n-alert v-if="configWarnings.length || configWebWarnings.length" type="warning" class="firewall">
+                    <div v-for="warning in [...configWarnings, ...configWebWarnings]" :key="warning">{{ warning }}</div>
                   </n-alert>
                 </template>
                 <template v-else>
@@ -910,22 +1129,105 @@ onBeforeUnmount(() => {
       </n-card>
     </template>
 
+    <n-modal v-model:show="adminSetup.show" preset="card" class="frps-modal" title="开启本地管理 API"
+      :mask-closable="!pending" :close-on-esc="!pending" :closable="!pending">
+      <n-alert v-if="statusError || !canEnableAdmin" type="warning" class="notice">服务状态已变化，请关闭后刷新页面。</n-alert>
+      <n-alert v-else type="info" class="notice">
+        仅在本机监听 <code>127.0.0.1:{{ adminSetup.port || '端口' }}</code>，无需开放防火墙。保留现有业务端口和其他配置。
+        <div v-if="status?.conf_path" class="path subtitle">配置文件 {{ status.conf_path }}</div>
+      </n-alert>
+      <n-form label-placement="top" :disabled="pending">
+        <div class="form-grid">
+          <n-form-item label="本地管理端口" :validation-status="adminPortError ? 'error' : undefined" :feedback="adminPortError || undefined">
+            <n-input-number v-model:value="adminSetup.port" :min="1" :max="65535" :precision="0" />
+          </n-form-item>
+          <n-form-item label="管理用户名">
+            <n-input v-model:value="adminSetup.user" placeholder="请输入管理用户名" />
+          </n-form-item>
+        </div>
+        <n-checkbox v-model:checked="adminSetup.restart">保存后重启 FRPS</n-checkbox>
+        <div class="subtitle ws-muted">{{ adminSetup.restart ? '重启将短暂中断现有连接。' : '本次仅保存配置，待下次重启后开始监控。' }}</div>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button :disabled="pending" @click="adminSetup.show = false">取消</n-button>
+          <n-button type="primary" :loading="busy === 'admin'"
+            :disabled="pending || statusError || !canEnableAdmin || !!adminPortError || !adminSetup.user.trim()" @click="enableAdminApi">
+            {{ adminSetup.restart ? '开启并重启' : '保存配置' }}
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-modal v-model:show="gateway.show" preset="card" class="frps-modal" title="配置 HTTP/HTTPS 反代入口"
+      :mask-closable="!pending" :close-on-esc="!pending" :closable="!pending">
+      <n-alert v-if="statusError || !gatewayAvailable" type="warning" class="notice">服务状态已变化，请关闭后刷新页面。</n-alert>
+      <n-form label-placement="top" :disabled="pending">
+        <n-radio-group v-model:value="gateway.mode" aria-label="入口模式">
+          <n-radio-button value="both">HTTP 入口（推荐）</n-radio-button>
+          <n-radio-button value="https">HTTPS 入口</n-radio-button>
+        </n-radio-group>
+        <div class="subtitle ws-muted notice">
+          {{ gateway.mode === 'both' ? '由 OpenResty / Nginx 的 80 / 443 入口反代至 FRPS HTTP 端口。'
+            : '由 OpenResty / Nginx 反代至 FRPS HTTPS 端口。' }}
+        </div>
+        <n-form-item label="域名（支持泛域名，多个域名用空格、逗号或换行分隔）"
+          :validation-status="domainError ? 'error' : undefined" :feedback="domainError || undefined">
+          <n-input v-model:value="gateway.domains" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="app.example.com, *.example.com" />
+        </n-form-item>
+        <div class="form-grid">
+          <n-form-item label="站点名称（可选）">
+            <n-input v-model:value="gateway.siteName" placeholder="例如 frps-gateway" />
+          </n-form-item>
+          <n-form-item :label="'FRPS ' + gatewayProtocol.toUpperCase() + ' 端口（可选）'"
+            :validation-status="gatewayPortError ? 'error' : undefined" :feedback="gatewayPortError || undefined">
+            <n-input-number :key="gatewayProtocol" v-model:value="gateway[gatewayProtocol]" :min="1" :max="65535"
+              :precision="0" :placeholder="'默认 ' + gatewayDefault" />
+          </n-form-item>
+        </div>
+        <n-space vertical :size="8">
+          <n-checkbox v-model:checked="gateway.configure" @update:checked="gateway.restart = false">自动写入并校验 FRPS 端口配置</n-checkbox>
+          <n-checkbox v-model:checked="gateway.restart" :disabled="!gateway.configure || pending">保存后重启 FRPS</n-checkbox>
+          <n-alert v-if="!gatewayPortError" type="info">
+            反代目标 <code>{{ gatewayProtocol }}://127.0.0.1:{{ gatewayTargetPort }}</code>
+            <div>{{ !gateway.configure ? '仅配置站点，请确认 FRPS 已监听目标端口。'
+              : gateway.restart ? '重启将短暂中断现有连接。' : '如修改了 FRPS 端口，需手动重启后生效。' }}</div>
+          </n-alert>
+        </n-space>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button :disabled="pending" @click="gateway.show = false">取消</n-button>
+          <n-button type="primary" :loading="busy === 'gateway'"
+            :disabled="pending || statusError || !gatewayAvailable || !!gatewayPortError || !!domainError || !gatewayDomains.length"
+            @click="setupGateway">配置反代入口</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
     <n-modal v-model:show="installer.show" preset="card" class="frps-modal"
       :title="installer.mode === 'install' ? '安装 frps' : '更新 frps'" :mask-closable="!pending" :closable="!pending">
       <n-form label-placement="top" :disabled="pending">
-        <n-form-item :label="'发行版本 · ' + arch">
-          <n-select v-model:value="installer.version" :options="releaseOptions" :loading="releasesBusy" filterable
-            :placeholder="releasesBusy ? '正在获取版本…' : '使用最新版本'" />
+        <n-form-item :label="'发行版本 · ' + arch" :validation-status="versionError ? 'error' : undefined"
+          :feedback="versionError || undefined">
+          <n-space vertical style="width: 100%">
+            <n-checkbox v-model:checked="installer.manual">手动输入版本号</n-checkbox>
+            <n-input v-if="installer.manual" v-model:value="installer.customVersion" placeholder="例如 v0.61.0 或 0.61.0" clearable />
+            <n-select v-else v-model:value="installer.version" :options="releaseOptions" :loading="releasesBusy" filterable
+              :placeholder="releasesBusy ? '正在获取版本…' : '使用最新版本'" />
+          </n-space>
         </n-form-item>
         <n-alert v-if="releasesError" type="warning" class="notice">
-          获取版本列表失败，可由服务端选择最新版本。
+          获取版本列表失败，可手动输入版本号，或由服务端选择最新版本。
           <n-button text type="primary" @click="loadReleases">重试</n-button>
         </n-alert>
-        <n-alert v-else-if="releaseOptions.length && !installer.version" type="warning" class="notice">
+        <n-alert v-else-if="!installer.manual && releaseOptions.length && !installer.version" type="warning" class="notice">
           暂无适合当前架构的发行版本。
         </n-alert>
-        <n-form-item label="HTTPS 镜像前缀（可选）">
-          <n-input v-model:value="installer.mirror" clearable placeholder="留空使用默认下载地址" />
+        <n-form-item label="HTTPS 镜像地址（可选）" :validation-status="mirrorError ? 'error' : undefined"
+          :feedback="mirrorError || undefined">
+          <n-input v-model:value="installer.mirror" clearable placeholder="例如 https://mirror.example.com，留空使用默认地址" />
         </n-form-item>
         <template v-if="installer.mode === 'install'">
           <div class="form-grid">
@@ -937,8 +1239,8 @@ onBeforeUnmount(() => {
           <n-form-item label="子域名根域（可选）">
             <n-input v-model:value="installer.sub_domain_host" placeholder="例如 example.com" clearable />
           </n-form-item>
-          <n-alert v-if="installWarnings.length" type="warning">
-            <div v-for="warning in installWarnings" :key="warning">{{ warning }}</div>
+          <n-alert v-if="installWarnings.length || installWebWarnings.length" type="warning">
+            <div v-for="warning in [...installWarnings, ...installWebWarnings]" :key="warning">{{ warning }}</div>
           </n-alert>
           <n-alert v-else type="info">HTTP 和 HTTPS 可设为 0 以停用。管理端口仅供本机访问，无需放行。</n-alert>
         </template>
@@ -948,7 +1250,8 @@ onBeforeUnmount(() => {
         <n-space justify="end">
           <n-button :disabled="pending" @click="installer.show = false">取消</n-button>
           <n-button type="primary" :loading="busy === installer.mode"
-            :disabled="pending || releasesBusy || (!!releaseOptions.length && !installer.version)
+          :disabled="pending || !!versionError || !!mirrorError
+            || (!installer.manual && (releasesBusy || (!!releaseOptions.length && !installer.version)))
               || (installer.mode === 'install' && !!installWarnings.length)"
             @click="submitPackage(installer.mode)">{{ installer.mode === 'install' ? '开始安装' : '开始更新' }}</n-button>
         </n-space>
@@ -1003,11 +1306,12 @@ onBeforeUnmount(() => {
           <n-input v-model:value="binding.target" placeholder="例如 http://127.0.0.1:8080" />
         </n-form-item>
         <template v-if="binding.mode === 'create'">
-          <n-space class="notice">
+          <n-space>
             <n-checkbox v-model:checked="binding.forceHttps">强制 HTTPS</n-checkbox>
             <n-checkbox v-model:checked="binding.websocket">WebSocket</n-checkbox>
             <n-checkbox v-model:checked="binding.sendHost">传递原始 Host</n-checkbox>
           </n-space>
+          <div class="ws-muted notice">为站点配置 SSL 证书后，强制 HTTPS 才会生效。</div>
           <n-alert v-if="!['http', 'https'].includes(binding.type)" type="info" class="notice">
             反向代理需要可访问的 HTTP 或 HTTPS 服务。请确认目标协议和端口。
           </n-alert>

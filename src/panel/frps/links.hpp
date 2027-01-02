@@ -22,6 +22,7 @@ std::string suggestProxyTarget(const std::string &proxyType, int remotePort, con
                                const std::string &scheme = "");
 std::string suggestProxyDomain(const Json &proxyRow, const FrpsConfig &cfg);
 bool validTargetUrl(const std::string &url);
+std::string sanitizeDisplayTarget(const std::string &url);
 Json linkToJson(const FrpsLink &l);
 std::vector<FrpsLink> listLinks();
 std::vector<FrpsLink> listLinksForProxy(const std::string &proxyName);

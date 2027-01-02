@@ -85,13 +85,24 @@ std::string suggestProxyDomain(const Json &proxyRow, const FrpsConfig &cfg) {
 
 bool validTargetUrl(const std::string &url) { return detail::validHttpUrl(url); }
 
+std::string sanitizeDisplayTarget(const std::string &url) {
+  auto display = url.substr(0, url.find_first_of("?#"));
+  const auto scheme = display.find("://");
+  const auto start = scheme == std::string::npos ? 0 : scheme + 3;
+  const auto end = display.find('/', start);
+  const auto at = display.rfind('@', end);
+  if (at != std::string::npos && at >= start)
+    display.erase(start, at + 1 - start);
+  return display;
+}
+
 Json linkToJson(const FrpsLink &l) {
   Json out = Json::object();
   out["id"] = l.id;
   out["proxy_name"] = l.proxyName;
   out["proxy_type"] = l.proxyType;
   out["site_id"] = l.siteId;
-  out["target_url"] = l.targetUrl;
+  out["target_url"] = sanitizeDisplayTarget(l.targetUrl);
   out["remote_port"] = l.remotePort;
   out["domain_hint"] = l.domainHint;
   out["remark"] = l.remark;

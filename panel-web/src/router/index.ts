@@ -139,6 +139,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '软件商店' },
       },
       {
+        path: 'frps',
+        name: 'frps',
+        component: () => import('../views/frps/FrpsView.vue'),
+        meta: { title: 'FRPS 内网穿透' },
+      },
+      {
         path: 'services',
         name: 'services',
         component: () => import('../views/services/ServicesView.vue'),

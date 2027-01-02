@@ -152,6 +152,7 @@ Response siteTakeover(Request &req) {
             !body.at("name").str().empty(), "请确认要接管的宝塔站点");
   auto id = body.at("id").asInt();
   auto target = "baota:" + std::to_string(id);
+  std::lock_guard lock(siteEditLock());
   try {
     auto result = takeOverBaota(id, body.at("name").str(), detectWebServer(), req.user);
     invalidateSiteCountsCache();
@@ -458,6 +459,7 @@ Response sitesSelftest(Request &req) {
   int64_t siteId = 0;
   std::string siteName;
   try {
+    std::lock_guard lock(siteEditLock());
     Site s;
     s.type = "static";
     s.enabled = 1;
@@ -576,6 +578,7 @@ Response sitesSelftest(Request &req) {
   t0 = util::nowMs();
   std::vector<std::string> cleanErrors;
   try {
+    std::lock_guard lock(siteEditLock());
     auto s = loadSite(std::to_string(siteId));
     ::unlink(siteFile(ws, s.name).c_str());
     ::unlink(htpasswdFile(ws, s.name).c_str());
@@ -644,7 +647,7 @@ void checkDomainConflicts(const Site &s, const Json &previous = Json::array()) {
 }
 
 Response sitesCreate(Request &req) {
-  std::unique_lock lock(siteEditMutex);
+  std::unique_lock lock(siteEditLock());
   auto body = req.json();
   auto ws = detectWebServer();
   check(ws.installed, "请先在软件管理中编译安装 OpenResty 或 Nginx");
@@ -679,7 +682,12 @@ Response sitesCreate(Request &req) {
                           0644);
   }
   insertSite(s);
-  applySite(s, ws);
+  try {
+    applySite(s, ws);
+  } catch (...) {
+    deleteSite(s.id);
+    throw;
+  }
   invalidateSiteCountsCache();
   recordSiteHistory(ws, s, "create", req.user);
   lock.unlock();
@@ -693,7 +701,8 @@ Response sitesCreate(Request &req) {
     for (auto &d : s.domains.arr()) {
       std::string host, port;
       splitDomain(d.str(), host, port);
-      if (host.ends_with('.')) host.pop_back();
+      if (!host.empty() && host.back() == '.')
+        host.pop_back();
       hosts.insert(host);
     }
     auto dnsInfo = dns::createSiteRecords(hosts, ip, req.user);
@@ -720,8 +729,9 @@ void prepareDomainChange(Site &s, const Json &previous, const WebServer &ws) {
   checkDomainConflicts(s, previous);
   if (!s.ssl) {
     for (const auto &d : s.domains.arr())
-      if (d.str().ends_with(":443") && std::none_of(previous.arr().begin(), previous.arr().end(),
-                                                   [&](const Json &old) { return old.str() == d.str(); }))
+      if (util::endsWith(d.str(), ":443") &&
+          std::none_of(previous.arr().begin(), previous.arr().end(),
+                       [&](const Json &old) { return old.str() == d.str(); }))
         fail("请先为站点启用 HTTPS，再使用 443 端口");
   }
   if (!s.customConfig) return;
@@ -749,7 +759,7 @@ std::string domainField(const Json &body, const std::string &key) {
 enum class DomainAction { Add, Update, Delete };
 
 Response changeSiteDomains(Request &req, DomainAction action) {
-  std::lock_guard lock(siteEditMutex);
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto body = req.json();
   const auto previous = s.domains;
@@ -818,7 +828,7 @@ Response changeSiteDomains(Request &req, DomainAction action) {
 }
 
 Response sitesUpdate(Request &req) {
-  std::lock_guard lock(siteEditMutex);
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   Site before = s;
   auto body = req.json();
@@ -853,7 +863,7 @@ Response sitesUpdate(Request &req) {
 }
 
 Response sitesAction(Request &req) {
-  std::lock_guard lock(siteEditMutex);
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto body = req.json();
   auto ws = detectWebServer();
@@ -877,7 +887,12 @@ Response sitesAction(Request &req) {
   } else if (action == "delete") {
     ::unlink(siteFile(ws, s.name).c_str());
     ::unlink(htpasswdFile(ws, s.name).c_str());
-    deleteSite(s.id);
+    db().transaction([&] {
+      // The optional FRPS schema is created lazily on first use.
+      if (!db().query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='frps_links'").empty())
+        db().insert("DELETE FROM frps_links WHERE site_id=?", {std::to_string(s.id)});
+      deleteSite(s.id);
+    });
     invalidateSiteCountsCache();
     util::execArgs({"rm", "-rf", certsDir() + "/" + s.name}, 10);
     reloadWeb(ws);
@@ -902,7 +917,7 @@ Response sitesConfigGet(Request &req) {
 }
 
 Response sitesConfigSet(Request &req) {
-  std::lock_guard lock(siteEditMutex);
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   auto body = req.json();
@@ -960,6 +975,7 @@ Response sitesSettingsGet(Request &req) {
 }
 
 Response sitesSettingsSet(Request &req) {
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   auto body = req.json();
@@ -986,6 +1002,7 @@ Response sitesProxyRulesGet(Request &req) {
 }
 
 Response sitesProxyRulesSet(Request &req) {
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   auto body = req.json();
@@ -1037,6 +1054,7 @@ Response sitesVersionGet(Request &req) {
 }
 
 Response sitesVersionRestore(Request &req) {
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto ws = detectWebServer();
   check(ws.installed, "请先在软件管理中编译安装 OpenResty 或 Nginx");
@@ -1292,6 +1310,7 @@ bool installSiteCertPair(const std::string &siteName, const std::string &cert, c
 }
 
 Response sitesSslSet(Request &req) {
+  std::lock_guard lock(siteEditLock());
   auto s = loadSite(req.param("id"));
   auto body = req.json();
   auto ws = detectWebServer();
@@ -1378,12 +1397,15 @@ Response sitesSslSet(Request &req) {
 
 } // namespace
 
+std::mutex &sites::siteEditLock() { return siteEditMutex; }
+
 // ------------------------- certificate deployment helpers -------------------------
 
 bool stageSiteCertFiles(const std::string &siteId, const std::string &certFile, const std::string &keyFile,
                         std::string &err, bool *touched) {
   if (touched) *touched = false;
   try {
+    std::lock_guard lock(siteEditLock());
     auto s = loadSite(siteId);
     auto ws = detectWebServer();
     if (!ws.installed) {
@@ -1449,6 +1471,7 @@ bool backupSiteCert(const std::string &siteId, std::string &certPem, std::string
 bool restoreSiteCert(const std::string &siteId, const std::string &certPem, const std::string &keyPem, bool hadCert,
                      std::string &err, const std::string *sslMode) {
   try {
+    std::lock_guard lock(siteEditLock());
     auto s = loadSite(siteId);
     auto ws = detectWebServer();
     if (hadCert) {
@@ -1512,6 +1535,7 @@ void afterWebServerInstalled(const std::string &which) {
 
 void applyWebServerSwitch(const std::string &target) {
   if (target != "openresty" && target != "nginx") return;
+  std::lock_guard lock(siteEditLock());
   auto targetWs = makeWebServer(target);
   // stop the other web server so the target can bind port 80/443
   auto otherWs = makeWebServer(target == "openresty" ? "nginx" : "openresty");

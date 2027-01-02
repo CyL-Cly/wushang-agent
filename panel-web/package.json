@@ -6,6 +6,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "test": "playwright test",
     "test:cert-renewal": "node --test --test-isolation=none tests/cert-renewal.unit.mjs",
+    "test:frps": "node --test --test-isolation=none tests/frps.unit.mjs",
     "test:health": "node --test --test-isolation=none tests/panel-health.unit.mjs"
   },
   "dependencies": {

@@ -128,10 +128,15 @@ bool validProxyName(const std::string &name) {
 Json normalizeServerInfo(const Json &raw) {
   Json out = Json::object();
   out["version"] = raw.at("version").str();
-  out["subDomainHost"] = raw.at("subDomainHost").str();
-  for (const auto *field : {"bindPort", "vhostHTTPPort", "vhostHTTPSPort", "totalTrafficIn",
-                            "totalTrafficOut", "curConns", "clientCounts"})
+  const auto host = raw.at("subdomainHost").str(raw.at("subDomainHost").str());
+  out["subDomainHost"] = host;
+  out["sub_domain_host"] = host;
+  for (const auto *field : {"bindPort", "vhostHTTPPort", "vhostHTTPSPort", "kcpBindPort", "quicBindPort",
+                            "totalTrafficIn", "totalTrafficOut", "curConns", "clientCounts"})
     out[field] = raw.at(field).asInt();
+  for (const auto *field : {"maxPoolCount", "heartbeatTimeout"})
+    if (raw.at(field).isNumber())
+      out[field] = raw.at(field).asInt();
   Json counts = Json::object();
   for (const auto &entry : raw.at("proxyTypeCount").obj())
     counts[entry.first] = entry.second.asInt();
@@ -150,7 +155,7 @@ Json normalizeProxyList(const std::string &type, const Json &raw) {
     row["name"] = p.at("name").str(conf.at("name").str());
     row["type"] = type.empty() ? p.at("type").str(conf.at("type").str()) : type;
     row["status"] = p.at("status").str();
-    row["client_version"] = first(p, "clientVersion", "client_version").str();
+    row["client_version"] = p.at("clientVersion").str(p.at("client_version").str());
     row["cur_conns"] = first(p, "curConns", "cur_conns").asInt();
     row["today_traffic_in"] = first(p, "todayTrafficIn", "today_traffic_in").asInt();
     row["today_traffic_out"] = first(p, "todayTrafficOut", "today_traffic_out").asInt();

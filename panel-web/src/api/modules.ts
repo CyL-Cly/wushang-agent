@@ -726,3 +726,5 @@ export const settingsApi = {
   get: () => get<Row>('/api/settings'),
   save: (body: Row) => post<Row>('/api/settings', body),
 }
+
+export * from './frps'

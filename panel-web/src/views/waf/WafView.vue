@@ -20,6 +20,7 @@ import {
 import { RefreshCw, Trash2 } from 'lucide-vue-next'
 import { wafApi } from '../../api/modules'
 import { errorMessage } from '../../api/client'
+import { useUnsavedGuard } from '../../composables/useUnsavedGuard'
 
 const message = useMessage()
 type Row = Record<string, any>
@@ -32,41 +33,71 @@ const disabledRules = ref('')
 const ip = reactive({ ip: '', mode: 'block', remark: '' })
 const logs = ref<Row[]>([])
 
+// Only fields submitted by “保存并重载” belong to this draft.
+const settings = computed(() => ({
+  enabled: !!data.value?.enabled,
+  cc_enabled: !!data.value?.cc_enabled,
+  cc_rate: data.value?.cc_rate,
+  rules: { ...rules },
+  custom: custom.value,
+  disabled_rules: disabledRules.value,
+}))
+const snapshot = computed(() => JSON.stringify(settings.value))
+const baseline = ref<string | null>(null)
+const dirty = computed(() => baseline.value !== null && snapshot.value !== baseline.value)
+useUnsavedGuard({ dirty, onSave: save })
+
 async function load() {
   try {
     const d = await wafApi.get()
-    data.value = d
+    logs.value = (d.attacks || []).map((a: Row, i: number) => ({ ...a, _k: i }))
+    // IP and log actions also refresh this page. Keep any edits made meanwhile.
+    if (dirty.value && data.value) {
+      data.value.ips = d.ips
+      return
+    }
     d.cc_rate = Number(d.cc_rate || 120)
+    data.value = d
+    for (const id of Object.keys(rules)) delete rules[id]
     for (const r of d.rules || []) rules[r.id] = !!r.enabled
     custom.value = (d.custom || []).join('\n')
     disabledRules.value = (d.disabled_rules || []).join('\n')
-    logs.value = (d.attacks || []).map((a: Row, i: number) => ({ ...a, _k: i }))
+    baseline.value = snapshot.value
   } catch (e) {
     message.error('读取 WAF 配置失败：' + errorMessage(e))
   }
 }
 
-async function save() {
+async function save(): Promise<boolean> {
+  if (saving.value) return false
+  if (!data.value?.openresty) {
+    message.warning('请先安装或启用 OpenResty，再保存 WAF 配置')
+    return false
+  }
+  const submitted = snapshot.value
+  const draft = settings.value
   saving.value = true
   try {
-    await wafApi.save({
-      enabled: !!data.value?.enabled,
-      cc_enabled: !!data.value?.cc_enabled,
-      cc_rate: Number(data.value?.cc_rate || 120),
-      rules: { ...rules },
-      custom: custom.value
+    const result = await wafApi.save({
+      ...draft,
+      cc_rate: Number(draft.cc_rate || 120),
+      custom: draft.custom
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean),
-      disabled_rules: disabledRules.value
+      disabled_rules: draft.disabled_rules
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean),
     })
+    if (result.saved === false) throw new Error('WAF 配置未保存')
+    baseline.value = submitted
     message.success('WAF 配置已保存并重载')
     await load()
+    return !dirty.value
   } catch (e) {
     message.error('保存失败：' + errorMessage(e))
+    return false
   } finally {
     saving.value = false
   }

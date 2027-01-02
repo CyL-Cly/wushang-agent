@@ -1,4 +1,5 @@
 #include "sites/proxy.hpp"
+#include "sites/model.hpp"
 
 namespace panel::sites {
 
@@ -63,6 +64,9 @@ Json normalizeProxyOpts(const Json &in) {
       for (unsigned char c : s)
         if (!(isalnum(c) || c == '_' || c == '$' || c == '.' || c == ':' || c == '-')) fail("发送主机包含非法字符");
       out["send_host"] = s;
+    } else if (k == "ssl_name") {
+      check(validProxySslName(v.str()), "上游 TLS 主机名无效");
+      out[k] = v;
     } else if (k == "timeout") {
       check(v.isNumber(), "超时时间必须是数字");
       int t = int(v.asInt(60));

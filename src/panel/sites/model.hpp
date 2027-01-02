@@ -4,9 +4,25 @@
 #include "api.hpp"
 #include "sites/proxy.hpp"
 #include "sites/web.hpp"
+#include <mutex>
 #include <vector>
 
 namespace panel::sites {
+
+// Hold across loading the model, publishing changes and reloading the web server.
+std::mutex &siteEditLock();
+
+inline bool validProxySslName(const std::string &host) {
+  if (host.empty() || host.size() > 253 ||
+      host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
+          std::string::npos ||
+      host.find_first_not_of("0123456789.") == std::string::npos)
+    return false;
+  for (const auto &label : util::split(host, '.', true))
+    if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-')
+      return false;
+  return true;
+}
 
 struct SiteDomain {
   std::string host;

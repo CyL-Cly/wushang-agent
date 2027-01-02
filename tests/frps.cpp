@@ -44,13 +44,14 @@ TEST(FrpsReleases, DownloadUrls) {
   EXPECT_TRUE(frpAssetName("0.73.0", "other").empty());
   EXPECT_EQ(frpDownloadUrl("0.73.0", "arm64"),
             "https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_linux_arm64.tar.gz");
-  EXPECT_EQ(frpChecksumsUrl("v0.73.0", "https://mirror.example/frp/"),
-            "https://mirror.example/frp/v0.73.0/frp_sha256_checksums.txt");
-  EXPECT_EQ(frpDownloadUrl("1.2.3", "amd64", "https://mirror.example:8443/dir"),
-            "https://mirror.example:8443/dir/v1.2.3/frp_1.2.3_linux_amd64.tar.gz");
+  EXPECT_EQ(frpChecksumsUrl("v0.73.0", "https://mirror.example/"),
+            "https://github.com/fatedier/frp/releases/download/v0.73.0/frp_sha256_checksums.txt");
+  EXPECT_EQ(frpDownloadUrl("1.2.3", "amd64", "https://mirror.example:8443/"),
+            "https://mirror.example:8443/v1.2.3/frp_1.2.3_linux_amd64.tar.gz");
   for (auto bad : {"http://mirror", "file:///tmp", "https://", "https:///empty", "https://a b/",
                    "https://a/\n", "https://a/$()", "https://a/'", "https://a:65536", "https://a/b#c",
-                   "https://a@b", "https://a/\x7f"}) {
+                   "https://a@b", "https://a/\x7f", "https://a/dir", "https://a//", "https://a?b=1",
+                   "https://a/#fragment", "https://user@mirror.example"}) {
     EXPECT_TRUE(frpDownloadUrl("1.2.3", "amd64", bad).empty());
     EXPECT_TRUE(frpChecksumsUrl("1.2.3", bad).empty());
   }
@@ -107,6 +108,104 @@ TEST(FrpsReleases, FallbackSingleAndErrors) {
   EXPECT_FALSE(fetchLatestReleases(out, err, "file:///invalid"));
 }
 
+TEST(FrpsDiscovery, ExecStartArguments) {
+  std::string bin, conf;
+  ASSERT_TRUE(parseExecStartFrps("/usr/local/frp/frps -c /usr/local/frp/frps.toml", "", bin, conf));
+  EXPECT_EQ(bin, "/usr/local/frp/frps");
+  EXPECT_EQ(conf, "/usr/local/frp/frps.toml");
+  ASSERT_TRUE(parseExecStartFrps(R"(-"/opt/frp server/frps" --config "server local.toml")", "", bin, conf));
+  EXPECT_EQ(bin, "/opt/frp server/frps");
+  EXPECT_EQ(conf, "/opt/frp server/server local.toml");
+  ASSERT_TRUE(parseExecStartFrps("+!!/opt/frp/frps --config='./conf/site one.toml'", "/srv/frp", bin, conf));
+  EXPECT_EQ(conf, "/srv/frp/conf/site one.toml");
+  ASSERT_TRUE(parseExecStartFrps("@/opt/frps/frps alias -c ../frps.toml", "/etc/frp/local", bin, conf));
+  EXPECT_EQ(conf, "/etc/frp/frps.toml");
+  for (auto bad : {"/usr/local/frp/frpc -c x", "/bin/sh -c '/opt/frps -c x'", "/opt/frps -c",
+                   "/opt/frps --config=", "/opt/frps -c 'unterminated", "/opt/frps -c x\nOther=bad",
+                   "/opt/frps -c x\ry", "/opt/frps -c x -c y", "/opt/frps verify -c frps.toml"})
+    EXPECT_FALSE(parseExecStartFrps(bad, "", bin, conf));
+  EXPECT_FALSE(parseExecStartFrps("/opt/frps -c local.toml", "/unsafe\npath", bin, conf));
+}
+
+TEST(FrpsDiscovery, ExternalSystemdServiceAndShowProperties) {
+  const std::string unit = "[Unit]\nDescription=frps service\nAfter=network.target\n\n[Service]\n"
+                           "Type=simple\nWorkingDirectory=/usr/local/frp\n"
+                           "ExecStart=/usr/local/frp/frps -c /usr/local/frp/frps.toml\n"
+                           "Restart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n";
+  std::string bin, conf;
+  ASSERT_TRUE(parseSystemdUnitFrps(unit, bin, conf));
+  EXPECT_EQ(bin, "/usr/local/frp/frps");
+  EXPECT_EQ(conf, "/usr/local/frp/frps.toml");
+  ASSERT_TRUE(parseSystemdUnitFrps("[Service]\nExecStart=-/usr/local/bin/frps --config=frps.toml\n"
+                                   "WorkingDirectory=\"/etc/custom frp\"\n",
+                                   bin, conf));
+  EXPECT_EQ(conf, "/etc/custom frp/frps.toml");
+  ASSERT_TRUE(
+      parseSystemdUnitFrps("ExecStart={ path=/usr/local/frp/frps ; argv[]=/usr/local/frp/frps "
+                           "-c ./frps.toml ; ignore_errors=no ; pid=32 ; }\nWorkingDirectory=/usr/local/frp\n"
+                           "FragmentPath=/etc/systemd/system/frps.service\n",
+                           bin, conf));
+  EXPECT_EQ(bin, "/usr/local/frp/frps");
+  EXPECT_EQ(conf, "/usr/local/frp/frps.toml");
+  EXPECT_FALSE(parseSystemdUnitFrps("[Service]\nExecStart=/usr/local/bin/frpc -c client.toml\n", bin, conf));
+  EXPECT_FALSE(parseSystemdUnitFrps("[Service]\nExecStartPre=/opt/frps verify -c x\n", bin, conf));
+}
+
+TEST(FrpsDiscovery, SocketOwnersAndLocalPortsOnly) {
+  const std::string ss = "tcp LISTEN 0 511 [::]:50944 [::]:* users:((\"frps\",pid=32,fd=3))\n"
+                         "udp UNCONN 0 0 *:50944 *:* users:((\"frps\",pid=32,fd=4))\n"
+                         "tcp LISTEN 0 4096 127.0.0.1:36007 0.0.0.0:* users:((\"frps\",pid=32,fd=5))\n"
+                         "tcp LISTEN 0 4096 127.0.0.1:7500 *:* users:((\"frps-old\",pid=321,fd=6))\n"
+                         "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=50,fd=3))\n"
+                         "LISTEN 0 511 [::]:443 [::]:* users:((\"openresty\",pid=51,fd=4))\n"
+                         "tcp LISTEN 0 512 *:65536 *:* users:((\"frps\",pid=32,fd=7))\n";
+  EXPECT_EQ(parseListeningPorts(ss, {"frps"}, 32), (std::vector<int>{36007, 50944}));
+  EXPECT_EQ(parseListeningPorts(ss, {"frps"}), (std::vector<int>{36007, 50944}));
+  EXPECT_EQ(parseListeningPorts(ss, {"nginx", "openresty"}), (std::vector<int>{80, 443}));
+  EXPECT_TRUE(parseListeningPorts(ss, {"frps"}, 3).empty());
+}
+
+TEST(FrpsConfig, ExternalWithoutAdminAndSelectivePatches) {
+  const std::string original = "# external frps\nbindPort = 50944 # TCP\nquicBindPort = 50944\n"
+                               "vhostHTTPPort = 36007 # gateway\ntransport.heartbeatTimeout = 90\n"
+                               "transport.maxPoolCount = 10\n";
+  auto cfg = parseConfigToml(original);
+  std::string err;
+  ASSERT_TRUE(validateConfig(cfg, err));
+  EXPECT_EQ(cfg.bindPort, 50944);
+  EXPECT_EQ(cfg.quicBindPort, 50944);
+  EXPECT_EQ(cfg.vhostHTTPPort, 36007);
+  EXPECT_EQ(cfg.webServerPort, 7500);
+  EXPECT_FALSE(cfg.webServerConfigured);
+  EXPECT_FALSE(configToPublicJson(cfg).at("web_server_enabled").asBool(true));
+  EXPECT_FALSE(configToPublicJson(cfg).at("web_server_configured").asBool(true));
+  EXPECT_EQ(patchConfigToml(original, cfg).find("webServer."), std::string::npos);
+  EXPECT_TRUE(validateConfig(parseConfigToml("bindPort = 7500\n"), err));
+  EXPECT_FALSE(parseConfigToml("webServer.port = 0\n").webServerConfigured);
+  EXPECT_FALSE(parseConfigToml("[webServer]\nuser='panel'\n").webServerConfigured);
+  EXPECT_TRUE(parseConfigToml("[webServer]\nport=7500\n").webServerConfigured);
+  cfg.webServerConfigured = true;
+  const auto patched = patchConfigToml(original, cfg, ConfigPatch::Admin);
+  EXPECT_TRUE(util::startsWith(patched, original));
+  const auto enabled = parseConfigToml(patched);
+  ASSERT_TRUE(validateConfig(enabled, err));
+  EXPECT_TRUE(enabled.webServerConfigured);
+  EXPECT_TRUE(configToPublicJson(enabled).at("web_server_enabled").asBool());
+  EXPECT_EQ(enabled.webServerAddr, "127.0.0.1");
+  EXPECT_EQ(enabled.webServerPort, 7500);
+  EXPECT_EQ(enabled.webServerUser, "admin");
+  EXPECT_FALSE(enabled.webServerPass.empty());
+  EXPECT_TRUE(patchConfigToml(patched, cfg, ConfigPatch::Admin) == patched);
+  EXPECT_EQ(patched.find("log."), std::string::npos);
+  cfg.vhostHTTPSPort = 36443;
+  const auto gateway = patchConfigToml(original, cfg, ConfigPatch::Gateway);
+  EXPECT_TRUE(gateway == original + "vhostHTTPSPort = 36443\n");
+  cfg.vhostHTTPPort = 36008;
+  const auto changed = patchConfigToml(patched, cfg, ConfigPatch::Gateway);
+  EXPECT_TRUE(changed.find("vhostHTTPPort = 36008 # gateway") != std::string::npos);
+  EXPECT_TRUE(parseConfigToml(changed).webServerPass == enabled.webServerPass);
+}
+
 TEST(FrpsConfig, DefaultsAndGeneratedValues) {
   auto plain = defaultConfig();
   std::string err;
@@ -116,8 +215,11 @@ TEST(FrpsConfig, DefaultsAndGeneratedValues) {
   EXPECT_EQ(plain.bindPort, 7000);
   EXPECT_EQ(plain.webServerPort, 7500);
   EXPECT_EQ(plain.webServerAddr, "127.0.0.1");
-  EXPECT_EQ(configuredPorts(plain), (std::vector<std::string>{"7000", "7500"}));
+  EXPECT_FALSE(plain.webServerConfigured);
+  EXPECT_EQ(configuredPorts(plain), (std::vector<std::string>{"7000"}));
   auto a = defaultConfig(true);
+  EXPECT_TRUE(a.webServerConfigured);
+  EXPECT_EQ(configuredPorts(a), (std::vector<std::string>{"7000", "7500"}));
   auto b = defaultConfig(true);
   EXPECT_FALSE(a.clientSecret.empty());
   EXPECT_FALSE(a.webServerPass.empty());
@@ -127,6 +229,7 @@ TEST(FrpsConfig, DefaultsAndGeneratedValues) {
 
 TEST(FrpsConfig, PortBoundariesAndConflicts) {
   auto cfg = defaultConfig();
+  cfg.webServerConfigured = true;
   std::string err;
   cfg.bindPort = 1;
   cfg.webServerPort = 65535;
@@ -150,6 +253,8 @@ TEST(FrpsConfig, PortBoundariesAndConflicts) {
   EXPECT_FALSE(validateConfig(cfg, err));
   cfg.bindPort = 7000;
   cfg.webServerPort = 0;
+  EXPECT_TRUE(validateConfig(cfg, err));
+  cfg.webServerConfigured = true;
   EXPECT_FALSE(validateConfig(cfg, err));
 }
 
@@ -186,6 +291,20 @@ TEST(FrpsConfig, ValidationProtectsAdminAndStrings) {
     s->pop_back();
   }
   EXPECT_TRUE(validateConfig(cfg, err));
+}
+
+TEST(FrpsConfig, TcpAndUdpHaveIndependentPortSpaces) {
+  auto cfg = defaultConfig();
+  cfg.bindPort = cfg.kcpBindPort = 7000;
+  cfg.quicBindPort = 7001;
+  std::string err;
+  EXPECT_TRUE(validateConfig(cfg, err));
+  cfg.quicBindPort = 7000;
+  EXPECT_FALSE(validateConfig(cfg, err));
+  cfg.quicBindPort = cfg.webServerPort;
+  EXPECT_TRUE(validateConfig(cfg, err));
+  cfg.vhostHTTPPort = 7000;
+  EXPECT_FALSE(validateConfig(cfg, err));
 }
 
 TEST(FrpsConfig, RenderParseRoundTrip) {
@@ -245,6 +364,72 @@ TEST(FrpsConfig, InvalidManagedValuesFailClosed) {
                     "webServer.addr = \"0.0.0.0\"", "webServer = {addr = '0.0.0.0'}", "log.level = \"info",
                     "enablePrometheus = 1", "log.maxDays = 2.0", "webServer.user = \"bad\\nname\""})
     EXPECT_FALSE(validateConfig(parseConfigToml(text), err));
+}
+
+TEST(FrpsConfig, ManagedKeysAreCaseInsensitiveAndUnambiguous) {
+  const auto cfg = parseConfigToml(R"(BINDPORT = 7123
+vhostHttpPort = 8080
+VHOSThttpsPORT = 8443
+KcpBindPort = 7123
+quicbindport = 7124
+subdomainHost = 'example.org'
+ENABLEprometheus = true
+["WEBserver"]
+Addr = '::1'
+PORT = 7567
+[LOG]
+MaxDAYS = 30
+)");
+  std::string err;
+  ASSERT_TRUE(validateConfig(cfg, err));
+  EXPECT_EQ(cfg.bindPort, 7123);
+  EXPECT_EQ(cfg.vhostHTTPPort, 8080);
+  EXPECT_EQ(cfg.vhostHTTPSPort, 8443);
+  EXPECT_EQ(cfg.kcpBindPort, 7123);
+  EXPECT_EQ(cfg.quicBindPort, 7124);
+  EXPECT_EQ(cfg.subDomainHost, "example.org");
+  EXPECT_TRUE(cfg.enablePrometheus);
+  EXPECT_EQ(cfg.webServerAddr, "::1");
+  EXPECT_EQ(cfg.webServerPort, 7567);
+  EXPECT_EQ(cfg.logMaxDays, 30);
+  for (const auto *text :
+       {"bindPort=7000\nBINDPORT=7001", "WEBserver.ADDR='0.0.0.0'",
+        "webServer.port=7500\n[WEBSERVER]\n'Port'=9000", "subdomainHost='a.test'\nsubDomainHost='b.test'",
+        "metricsServer.Port=1\nMETRICSserver.port=2", "Prometheus.password=''\n[prometheus]\nPASSWORD=''",
+        "Log.level='warn'\n[log]\nLEVEL='info'", "METRICSSERVER={password=''}"})
+    EXPECT_FALSE(validateConfig(parseConfigToml(text), err));
+}
+
+TEST(FrpsConfig, FormPatchPreservesCustomTablesArraysAndInlineComments) {
+  const std::string ports =
+      "allowPorts = [\n  { start = 80, end = 90 }, # custom range\n  { single = 443 }\n]\n";
+  const std::string extra = "[transport]\n  tcpMux = true # custom transport\n[custom]\nkeep = 'unchanged'\n";
+  auto cfg = defaultConfig(true);
+  const auto old = "# custom heading\nBINDPORT = 7000  # listener\nbindPort = 7001 # redundant\n" + ports +
+                   "WEBSERVER.addr = 'localhost' # old alias\n[WebSERVER] # dashboard\n  port = 7555  # "
+                   "local\n  password = " +
+                   tomlQuote(cfg.webServerPass) + " # preserved\n" + extra;
+  cfg.bindPort = 7012;
+  cfg.webServerPort = 7512;
+  cfg.webServerAddr = "::1";
+  const auto patched = patchConfigToml(old, cfg);
+  const auto parsed = parseConfigToml(patched);
+  std::string err;
+  ASSERT_TRUE(validateConfig(parsed, err));
+  EXPECT_EQ(parsed.bindPort, 7012);
+  EXPECT_EQ(parsed.webServerPort, 7512);
+  EXPECT_EQ(parsed.webServerAddr, "::1");
+  EXPECT_TRUE(parsed.webServerPass == cfg.webServerPass);
+  EXPECT_TRUE(parsed.clientSecret == cfg.clientSecret);
+  EXPECT_TRUE(util::startsWith(patched, "# custom heading\nbindPort = 7012  # listener\n"));
+  EXPECT_TRUE(patched.find("port = 7512  # local") != std::string::npos);
+  EXPECT_TRUE(patched.find("[webServer] # dashboard") != std::string::npos);
+  EXPECT_TRUE(patched.find("webServer.addr") == std::string::npos);
+  EXPECT_TRUE(patched.find("# old alias") != std::string::npos);
+  EXPECT_TRUE(patched.find("# redundant") != std::string::npos);
+  EXPECT_TRUE(patched.find(ports) != std::string::npos);
+  EXPECT_TRUE(util::endsWith(patched, extra));
+  EXPECT_TRUE(patchConfigToml(patched, cfg) == patched);
 }
 
 TEST(FrpsConfig, RestoreOnlyManagedPlaceholders) {
@@ -334,7 +519,7 @@ TEST(FrpsScripts, UnitAndServiceRules) {
   paths.binLink += "\nOther=bad";
   EXPECT_TRUE(renderSystemdUnit(paths).empty());
   std::string out, err;
-  EXPECT_FALSE(controlService("start;id", out, err));
+  EXPECT_FALSE(controlService("start;id", out, err, paths));
   EXPECT_TRUE(out.empty());
 }
 
@@ -368,6 +553,80 @@ TEST(FrpsScripts, InstallChecksBeforeSwitchAndRestoresOnFailure) {
   EXPECT_NE(quoted.find("root=" + util::shellQuote(paths.rootDir) + "\n"), std::string::npos);
   paths.unitName = "frps.service;id";
   EXPECT_TRUE(buildInstallScript("1.2.3", "amd64", "", paths).empty());
+}
+
+TEST(FrpsScripts, MirrorsCannotSupplyChecksumsAndDownloadsAreBounded) {
+  const auto script = buildInstallScript("0.73.0", "arm64", "https://mirror.example/");
+  ASSERT_FALSE(script.empty());
+  EXPECT_NE(script.find("https://mirror.example/v0.73.0/frp_0.73.0_linux_arm64.tar.gz"), std::string::npos);
+  EXPECT_NE(script.find("https://github.com/fatedier/frp/releases/download/v0.73.0/frp_sha256_checksums.txt"),
+            std::string::npos);
+  EXPECT_EQ(script.find("mirror.example/v0.73.0/frp_sha256_checksums.txt"), std::string::npos);
+  EXPECT_NE(script.find("https://api.github.com/repos/fatedier/frp/releases/tags/v0.73.0"), std::string::npos);
+  EXPECT_NE(script.find("https://gh-proxy.com/https://github.com/fatedier/frp/releases/download/v0.73.0/frp_0.73.0_linux_arm64.tar.gz"),
+            std::string::npos);
+  EXPECT_EQ(script.find("gh-proxy.com/https://github.com/fatedier/frp/releases/download/v0.73.0/frp_sha256_checksums.txt"),
+            std::string::npos);
+  for (auto part : {"--max-redirs 5 --max-filesize 268435456", "--max-redirs 5 --max-filesize 1048576",
+                    "--proto '=https' --proto-redir '=https'", "Cannot fetch official frp checksums",
+                    "count > 256", "total > 512 * 1024 * 1024", "rollback failed; backups retained",
+                    "sleep 2\nsystemctl is-active --quiet"})
+    EXPECT_NE(script.find(part), std::string::npos);
+  EXPECT_LT(script.find("count > 256"), script.find("archive.extractfile(binary)"));
+  EXPECT_TRUE(buildInstallScript("0.73.0", "arm64", "https://mirror.example/path").empty());
+}
+
+TEST(FrpsScripts, ExternalInstallAndUninstallNeverOwnSharedDirectories) {
+  FrpsPaths paths;
+  paths.managed = false;
+  paths.unitName = "frps.service";
+  paths.unitFile = "/etc/systemd/system/frps.service";
+  paths.rootDir = paths.confDir = "/usr/local/frp";
+  paths.binLink = paths.rootDir + "/frps";
+  paths.confFile = paths.confDir + "/frps.toml";
+  EXPECT_TRUE(renderSystemdUnit(paths).empty());
+  for (auto root : {"/usr/local/frp", "/usr/local/bin", "/usr/bin"}) {
+    paths.rootDir = root;
+    paths.binLink = paths.rootDir + "/frps";
+    const auto update = buildInstallScript("0.71.1", "amd64", "", paths);
+    ASSERT_FALSE(update.empty());
+    for (auto marker :
+         {"sha256sum -c", "tarfile.open", "archive.extractfile", "backup=\"$bin.bak\"", "mktemp \"$bin.tmp.",
+          "install -m 0755", "mv -Tf -- \"$stage\" \"$bin\"", "\"$bin\" verify -c \"$conf\"",
+          "systemctl restart", "sleep 2", "systemctl is-active",
+          "cp -aT --remove-destination -- \"$backup\" \"$stage\"", "rollback failed; .bak retained"})
+      EXPECT_NE(update.find(marker), std::string::npos) << marker;
+    for (auto marker : {"FRPS_UNIT", "systemctl enable", "daemon-reload", "\"$unit.tmp\"",
+                        "rm -rf -- \"$root\"", "mv -Tf -- \"$backup\"", "rm -f -- \"$backup\"", "ln -s "})
+      EXPECT_EQ(update.find(marker), std::string::npos) << marker;
+    const auto keep = buildUninstallScript(false, paths);
+    const auto purge = buildUninstallScript(true, paths);
+    for (const auto &script : {keep, purge}) {
+      EXPECT_NE(script.find("systemctl stop"), std::string::npos);
+      EXPECT_NE(script.find("systemctl disable"), std::string::npos);
+      EXPECT_NE(script.find("rm -f -- " + util::shellQuote(paths.binLink)), std::string::npos);
+      EXPECT_NE(script.find("rm -f -- " + util::shellQuote(paths.unitFile)), std::string::npos);
+      EXPECT_EQ(script.find("rm -rf"), std::string::npos);
+    }
+    EXPECT_EQ(keep.find(paths.confFile), std::string::npos);
+    EXPECT_NE(purge.find("rm -f -- " + util::shellQuote(paths.confFile)), std::string::npos);
+  }
+  paths.confDir = "/etc";
+  paths.confFile = "/etc/frps.toml";
+  paths.unitFile = "/lib/systemd/system/frps.service";
+  EXPECT_EQ(buildUninstallScript(true, paths).find(paths.unitFile), std::string::npos);
+  paths.unitName = "custom.service";
+  paths.unitFile = "/etc/systemd/system/custom.service";
+  EXPECT_EQ(buildUninstallScript(true, paths).find(paths.unitFile), std::string::npos);
+  paths.unitName.clear();
+  paths.unitFile.clear();
+  const auto script = buildUninstallScript(true, paths);
+  EXPECT_EQ(script.find("systemctl"), std::string::npos);
+  EXPECT_EQ(script.find("rm -rf"), std::string::npos);
+  EXPECT_NE(script.find("rm -f -- " + util::shellQuote(paths.confFile)), std::string::npos);
+  paths.binLink = "/usr/bin";
+  EXPECT_TRUE(buildUninstallScript(true, paths).empty());
+  EXPECT_TRUE(buildInstallScript("0.71.1", "amd64", "", paths).empty());
 }
 
 TEST(FrpsScripts, PurgeIsExplicit) {
@@ -439,11 +698,32 @@ TEST(FrpsClient, ServerMetricsKeepWideCounters) {
   EXPECT_EQ(info.at("totalTrafficIn").asInt(), 4294967297LL);
   EXPECT_EQ(info.at("proxyTypeCount").at("tcp").asInt(), 12);
   EXPECT_EQ(info.at("clientCounts").asInt(), 5);
+  EXPECT_EQ(info.at("sub_domain_host").str(), "example.org");
   EXPECT_FALSE(info.contains("unrelated"));
   auto empty = normalizeServerInfo(Json());
   EXPECT_TRUE(empty.at("proxyTypeCount").isObject());
   EXPECT_TRUE(empty.at("totalTrafficOut").isInt());
   EXPECT_TRUE(empty.at("version").isString());
+}
+
+TEST(FrpsClient, Upstream073ServerAndProxyWithoutVersion) {
+  auto raw = Json::parse(R"({"version":"0.73.0","subdomainHost":"edge.example.org","kcpBindPort":7000,
+    "quicBindPort":7001,"maxPoolCount":5,"heartbeatTimeout":90})");
+  auto info = normalizeServerInfo(raw);
+  EXPECT_EQ(info.at("subDomainHost").str(), "edge.example.org");
+  EXPECT_EQ(info.at("sub_domain_host").str(), "edge.example.org");
+  EXPECT_EQ(info.at("kcpBindPort").asInt(), 7000);
+  EXPECT_EQ(info.at("quicBindPort").asInt(), 7001);
+  EXPECT_EQ(info.at("maxPoolCount").asInt(), 5);
+  EXPECT_EQ(info.at("heartbeatTimeout").asInt(), 90);
+  auto rows = normalizeProxyList("tcp", Json::parse(R"({"proxies":[
+    {"name":"demo/ssh","status":"online","conf":{"remotePort":6000}},
+    {"name":"other","clientVersion":"0.73.0"}]})"));
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows.arr()[0].at("name").str(), "demo/ssh");
+  EXPECT_TRUE(rows.arr()[0].at("client_version").isString());
+  EXPECT_TRUE(rows.arr()[0].at("client_version").str().empty());
+  EXPECT_EQ(rows.arr()[1].at("client_version").str(), "0.73.0");
 }
 
 TEST(FrpsClient, ProxyListFlattensRoutingMetadata) {
@@ -521,6 +801,16 @@ TEST(FrpsLinks, SuggestTargetsAndDomains) {
   EXPECT_EQ(suggestProxyDomain(row, cfg), "app.frp.example.org");
   row["custom_domains"] = Json::array({"first.example.org", "second.example.org"});
   EXPECT_EQ(suggestProxyDomain(row, cfg), "first.example.org");
+}
+
+TEST(FrpsLinks, DisplayTargetsHideUserInfoAndQueryData) {
+  EXPECT_EQ(sanitizeDisplayTarget("https://user:example@host.test:8443/p?a=1#section"),
+            "https://host.test:8443/p");
+  EXPECT_EQ(sanitizeDisplayTarget("http://user@[::1]:8080#fragment"), "http://[::1]:8080");
+  EXPECT_EQ(sanitizeDisplayTarget("https://example.org/path@name?next=abc"), "https://example.org/path@name");
+  EXPECT_EQ(sanitizeDisplayTarget("https://a@b@host.test"), "https://host.test");
+  EXPECT_EQ(sanitizeDisplayTarget("http://127.0.0.1:80"), "http://127.0.0.1:80");
+  EXPECT_TRUE(sanitizeDisplayTarget("").empty());
 }
 
 TEST(FrpsLinks, ValidateTargetUrls) {
@@ -611,6 +901,36 @@ TEST(FrpsFiles, PrivateInitialConfigAndIdempotence) {
   EXPECT_TRUE(again.webServerPass == initial.webServerPass);
 }
 
+TEST(FrpsFiles, ExternalPatchPreservesDirectoryModeAndBacksUpPrivately) {
+  TempRoot temp;
+  auto paths = temp.layout();
+  paths.managed = false;
+  paths.binLink = temp.path + "/frps";
+  paths.confDir = temp.path;
+  paths.confFile = temp.path + "/frps.toml";
+  const std::string original = "# existing\nbindPort = 50944\nquicBindPort = 50944\nvhostHTTPPort = 36007\n";
+  ASSERT_TRUE(util::writeFileAtomic(paths.confFile, original, 0644));
+  ASSERT_TRUE(util::writeFileAtomic(
+      paths.binLink, "#!/bin/sh\n[ \"$1\" = verify ] && [ \"$2\" = -c ] && [ -f \"$3\" ]\n", 0755));
+  ASSERT_EQ(::chmod(paths.confDir.c_str(), 0755), 0);
+  auto cfg = parseConfigToml(original);
+  cfg.webServerConfigured = true;
+  std::string err;
+  ASSERT_TRUE(writeConfigPatch(paths, original, cfg, ConfigPatch::Admin, err));
+  EXPECT_EQ(permissions(paths.confDir), 0755);
+  EXPECT_EQ(permissions(paths.confFile), 0600);
+  EXPECT_EQ(permissions(paths.confFile + ".bak"), 0600);
+  EXPECT_TRUE(util::readSmall(paths.confFile + ".bak") == original);
+  const auto applied = util::readSmall(paths.confFile);
+  EXPECT_TRUE(parseConfigToml(applied).webServerConfigured);
+  EXPECT_FALSE(writeConfigPatch(paths, original, cfg, ConfigPatch::Admin, err));
+  EXPECT_TRUE(util::readSmall(paths.confFile) == applied);
+  ASSERT_TRUE(util::writeFileAtomic(paths.binLink, "#!/bin/sh\nexit 1\n", 0755));
+  cfg.webServerPort = 7512;
+  EXPECT_FALSE(writeConfigPatch(paths, applied, cfg, ConfigPatch::Admin, err));
+  EXPECT_TRUE(util::readSmall(paths.confFile) == applied);
+}
+
 TEST(FrpsFiles, RawEditsAndRotationPreserveUnrelatedOptions) {
   TempRoot temp;
   auto paths = temp.layout();
@@ -636,6 +956,50 @@ TEST(FrpsFiles, RawEditsAndRotationPreserveUnrelatedOptions) {
   EXPECT_FALSE(writeRawConfig(paths, "bindPort = 7100\n", err));
   EXPECT_FALSE(writeRawConfig(paths, "webServer.addr = \"0.0.0.0\"\n", err));
   EXPECT_EQ(permissions(paths.confFile), 0600);
+}
+
+TEST(FrpsFiles, MixedCasePasswordsAreRedactedAndRestoredByFullPath) {
+  TempRoot temp;
+  const auto paths = temp.layout();
+  const auto a = defaultConfig(true), b = defaultConfig(true);
+  const auto original = "METRICSserver.Password = " + tomlQuote(a.clientSecret) + "  # metrics\n" +
+                        "prometheus.password = " + tomlQuote(a.webServerPass) + " # prometheus\n" +
+                        "[WebServer]\nPASSWORD = " + tomlQuote(b.webServerPass) + "  # admin\n" +
+                        "[dashboard.extra]\n'Password' = " + tomlQuote(b.clientSecret) + " # dashboard\n";
+  FrpsConfig cfg;
+  std::string err, view;
+  ASSERT_TRUE(writeRawConfig(paths, original, err));
+  ASSERT_TRUE(readConfig(paths, cfg, view, err));
+  for (const auto &value : {a.clientSecret, a.webServerPass, b.clientSecret, b.webServerPass})
+    EXPECT_TRUE(view.find(value) == std::string::npos);
+  EXPECT_TRUE(view.find("\"__KEEP__\"  # metrics") != std::string::npos);
+  EXPECT_TRUE(view.find("\"__KEEP__\"  # admin") != std::string::npos);
+  EXPECT_TRUE(mergeRedactedToml(view, original) == original);
+  EXPECT_TRUE(mergeRedactedToml("metricsServer.password='__KEEP__'", "").empty());
+  EXPECT_FALSE(writeRawConfig(paths, "metricsServer.password=''\n" + view, err));
+  EXPECT_FALSE(writeRawConfig(paths, "bindPort=7000\nBINDPORT=7001\n" + view, err));
+  ASSERT_TRUE(writeRawConfig(paths, "bindPort = 7100\n" + view, err));
+  ASSERT_TRUE(readConfig(paths, cfg, view, err));
+  EXPECT_EQ(cfg.bindPort, 7100);
+  EXPECT_TRUE(cfg.webServerPass == b.webServerPass);
+  const auto table = "[metricsServer]\n  Password = '__KEEP__' # table\n";
+  const auto restored = mergeRedactedToml(table, original);
+  EXPECT_TRUE(restored.find(a.clientSecret) != std::string::npos);
+  EXPECT_TRUE(util::endsWith(restored, " # table\n"));
+  const auto fullTable = "[METRICSSERVER]\nPASSWORD = " + tomlQuote(a.clientSecret) + " # table\n";
+  ASSERT_TRUE(writeRawConfig(paths,
+                             "webServer.password = " + tomlQuote(b.webServerPass) + "\n" + fullTable +
+                                 "[transport]\ntcpMux = false\n",
+                             err));
+  ASSERT_TRUE(readConfig(paths, cfg, view, err));
+  EXPECT_TRUE(view.find(a.clientSecret) == std::string::npos);
+  EXPECT_TRUE(view.find("PASSWORD = \"__KEEP__\" # table") != std::string::npos);
+  cfg.bindPort = 7210;
+  ASSERT_TRUE(writeConfig(paths, cfg, err));
+  std::string snapshot;
+  ASSERT_TRUE(readConfigSnapshot(paths, snapshot, err));
+  EXPECT_TRUE(snapshot.find(fullTable + "[transport]\ntcpMux = false\n") != std::string::npos);
+  EXPECT_EQ(parseConfigToml(snapshot).bindPort, 7210);
 }
 
 TEST(FrpsFiles, VerifyFailureKeepsOriginalAndPrivateBackup) {

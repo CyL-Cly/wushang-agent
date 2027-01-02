@@ -16,7 +16,9 @@ const Json &optValue(const Json &siteOpts, const Json &ruleOpts, const char *key
   return siteOpts.at(key);
 }
 
-std::string proxyHeaders(const Json &siteOpts, const Json &ruleOpts, const std::string &indent) {
+std::string proxyHeaders(const Site &site, const Json &ruleOpts, const std::string &target,
+                         const std::string &indent) {
+  const auto &siteOpts = site.proxyOpts;
   bool websocket = optValue(siteOpts, ruleOpts, "websocket").asBool(false);
   std::string sendHost = optValue(siteOpts, ruleOpts, "send_host").str("$http_host");
   if (sendHost.empty()) sendHost = "$http_host";
@@ -24,6 +26,21 @@ std::string proxyHeaders(const Json &siteOpts, const Json &ruleOpts, const std::
     if (!(isalnum((unsigned char)c) || c == '_' || c == '$' || c == '.' || c == ':' || c == '-'))
       fail("发送主机包含非法字符");
   std::string h;
+  if (util::startsWith(target, "https://")) {
+    h += indent + "proxy_ssl_server_name on;\n";
+    // A rule pointing to a different upstream must not inherit the site's SNI override.
+    const bool same =
+        target.substr(0, target.find('/', 8)) == site.proxyTarget.substr(0, site.proxyTarget.find('/', 8));
+    const auto &name = same ? optValue(siteOpts, ruleOpts, "ssl_name") : ruleOpts.at("ssl_name");
+    if (!name.isNull()) {
+      check(validProxySslName(name.str()), "上游 TLS 主机名无效");
+      h += indent + "proxy_ssl_name " + name.str() + ";\n";
+    } else if (same && util::startsWith(target, "https://127.0.0.1:") && sendHost == "$http_host" &&
+               !site.domains.arr().empty() && util::startsWith(site.domains.arr().front().str(), "*.")) {
+      // Wildcard loopback gateways route TLS by the concrete host. Never interpolate a user expression.
+      h += indent + "proxy_ssl_name $host;\n";
+    }
+  }
   h += indent + "proxy_set_header Host " + sendHost + ";\n";
   h += indent + "proxy_set_header X-Real-IP $remote_addr;\n";
   h += indent + "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n";
@@ -350,7 +367,7 @@ std::string locationSection(const Site &s, const WebServer &ws, const WebCaps &c
       out += "\n    " + loc + " {\n";
       out += "        proxy_pass " + pass + ";\n";
       out += "        proxy_http_version 1.1;\n";
-      out += proxyHeaders(s.proxyOpts, r.opts, "        ");
+      out += proxyHeaders(s, r.opts, pass, "        ");
       out += "        proxy_connect_timeout 30s;\n";
       int timeout = proxyTimeout(s.proxyOpts, r.opts);
       out += "        proxy_read_timeout " + std::to_string(timeout) + "s;\n";
@@ -363,7 +380,7 @@ std::string locationSection(const Site &s, const WebServer &ws, const WebCaps &c
     out += "\n    location / {\n";
     out += "        proxy_pass " + s.proxyTarget + ";\n";
     out += "        proxy_http_version 1.1;\n";
-    out += proxyHeaders(s.proxyOpts, noRuleOpts, "        ");
+    out += proxyHeaders(s, noRuleOpts, s.proxyTarget, "        ");
     out += "        proxy_connect_timeout 30s;\n";
     int timeout = proxyTimeout(s.proxyOpts, noRuleOpts);
     out += "        proxy_read_timeout " + std::to_string(timeout) + "s;\n";
@@ -772,7 +789,8 @@ std::string syncCustomConfDomains(const std::string &conf, const Json &oldDomain
       std::vector<std::string> aliases;
       for (size_t i = 1; i < name.args.size(); ++i) {
         auto host = util::lower(unquote(name.args[i]));
-        if (host.ends_with('.')) host.pop_back();
+        if (!host.empty() && host.back() == '.')
+          host.pop_back();
         if (before.names.count(host)) found.insert(host);
         else if (after.names.count(host)) hasNewHost = true;
         else aliases.push_back(name.args[i]);

@@ -63,6 +63,7 @@ import { backupApi, cronApi, dnsApi } from '../api/modules'
 import { apiUrl, errorMessage, reportPresence } from '../api/client'
 import { findMenuByPath, findMenuTrail, menuItems, type MenuItem } from '../router/menu'
 import CommandPalette, { type PaletteAction } from '../components/CommandPalette.vue'
+import UnsavedChangesModal from '../components/UnsavedChangesModal.vue'
 import TaskDrawer from '../components/TaskDrawer.vue'
 import UpdateModal from '../components/UpdateModal.vue'
 
@@ -157,16 +158,16 @@ function ensureTab(path: string) {
   saveTabs()
 }
 
-function closeTab(path: string) {
+async function closeTab(path: string) {
   if (path === '/') return
   const idx = openTabs.value.findIndex((t) => t.path === path)
   if (idx < 0) return
-  openTabs.value.splice(idx, 1)
-  saveTabs()
   if (route.path === path) {
-    const next = openTabs.value[Math.max(0, idx - 1)] || openTabs.value[0]
-    void router.push(next.path)
+    const next = openTabs.value[idx - 1] ?? openTabs.value[idx + 1]
+    if (await router.push(next?.path ?? '/')) return
   }
+  openTabs.value = openTabs.value.filter((tab) => tab.path !== path)
+  saveTabs()
 }
 
 function closeOtherTabs() {
@@ -790,6 +791,7 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
+    <UnsavedChangesModal />
     <CommandPalette v-if="auth.isAdmin" v-model:show="paletteOpen" :actions="paletteActions" />
     <TaskDrawer v-if="auth.isAdmin"
       :show="tasks.drawerOpen"
