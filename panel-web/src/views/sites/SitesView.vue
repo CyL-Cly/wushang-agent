@@ -591,6 +591,9 @@ async function openDetail(row: Site, initialTab = 'domains') {
   detail.show = true
   detail.tab = initialTab
   detail.site = row
+  detail.ssl = null
+  detail.certs = []
+  detail.deployCertId = null
   detail.loading = true
   domainMgr.addInput = ''
   domainMgr.editingDomain = ''
@@ -634,9 +637,7 @@ async function loadTab(tab: string) {
     } else if (tab === 'stats') {
       detail.stats = await siteApi.stats(id)
     } else if (tab === 'ssl') {
-      const [ssl, certs] = await Promise.all([siteApi.ssl(id), certApi.list({ status: 'issued' })])
-      detail.ssl = ssl
-      detail.certs = certs
+      await loadSiteSsl(id)
     }
   } catch (e) {
     message.error('加载失败：' + errorMessage(e))
@@ -720,12 +721,31 @@ async function clearLogs() {
   }
 }
 
+async function loadSiteSsl(id: number) {
+  try {
+    const [info, certs] = await Promise.all([siteApi.ssl(id), certApi.list({ status: 'issued' })])
+    const state = { ssl: info.ssl, ssl_mode: info.ssl_mode, force_https: info.force_https }
+    siteSslMap.value[id] = info
+    if (sites.data.value) {
+      sites.data.value = sites.data.value.map((site) => site.id === id ? { ...site, ...state } : site)
+    }
+    // A deployment can finish after the drawer has switched to a different site.
+    if (detail.site?.id !== id) return
+    Object.assign(detail.site, state)
+    detail.ssl = info
+    detail.certs = certs
+  } catch (e) {
+    message.error('加载站点 SSL 状态失败：' + errorMessage(e))
+  }
+}
+
 async function deployCert() {
   if (!detail.site || !detail.deployCertId) return
+  const id = detail.site.id
   try {
-    await certApi.deploy(detail.deployCertId, { site_id: detail.site.id })
+    await certApi.deploy(detail.deployCertId, { site_id: id })
     message.success('证书已部署到该站点')
-    await loadTab('ssl')
+    await loadSiteSsl(id)
   } catch (e) {
     message.error('部署失败：' + errorMessage(e))
   }
@@ -733,10 +753,11 @@ async function deployCert() {
 
 async function turnOffSsl() {
   if (!detail.site) return
+  const id = detail.site.id
   try {
-    await siteApi.setSsl(detail.site.id, { mode: 'off' })
+    await siteApi.setSsl(id, { mode: 'off' })
     message.success('已关闭 HTTPS')
-    await loadTab('ssl')
+    await loadSiteSsl(id)
   } catch (e) {
     message.error('操作失败：' + errorMessage(e))
   }
