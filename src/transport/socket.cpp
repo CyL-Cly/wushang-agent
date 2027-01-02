@@ -2,9 +2,6 @@
 #include "agent_security.hpp"
 #include "update.hpp"
 #include "codec.hpp"
-#if defined(_WIN32) && defined(_M_X64)
-#include "qwenwork.hpp"
-#endif
 #ifdef WUSHANG_ACCESS_IP
 #include "access_ip.hpp"
 #endif
@@ -58,9 +55,6 @@ struct Connection {
   size_t queued = 0;
   std::deque<ProbeHandle> probes;
   std::future<UpdateCheckResult> updateResult;
-#if defined(_WIN32) && defined(_M_X64)
-  std::future<ManagementResult> installResult;
-#endif
   string session, buffer;
   bool closed = false, sleeping = false;
   // Both peers must advertise a capability before it is used; until the panel
@@ -85,9 +79,6 @@ struct Connection {
     auto deadline = std::min({collector.idleDeadline(), ping, received + readTimeout});
     auto delay = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now());
     sleeping = delay > 100ms && !logins && !lan && probes.empty() && !updateResult.valid();
-#if defined(_WIN32) && defined(_M_X64)
-    sleeping = sleeping && !installResult.valid();
-#endif
 #ifdef WUSHANG_ACCESS_IP
     sleeping = sleeping && !access;
 #endif
@@ -103,13 +94,6 @@ struct Connection {
     }
     if (session.empty())
       return;
-#if defined(_WIN32) && defined(_M_X64)
-    if (installResult.valid() && installResult.wait_for(0s) == std::future_status::ready) {
-      Frame f;
-      *f.mutable_result() = installResult.get();
-      enqueue(f);
-    }
-#endif
 #ifdef OPENWRT
     std::erase_if(wakes, [&](const auto &job) {
       auto status = job->take();
@@ -208,22 +192,9 @@ struct Connection {
 #else
         r->set_status("unsupported");
 #endif
-      } else if (f.action().action() == INSTALL_QWENWORK) {
-        if (!f.action().key().empty() || !collector.authorize(f.action(), session))
-          r->set_status("denied");
-        else {
-#if defined(_WIN32) && defined(_M_X64)
-          if (!installResult.valid()) {
-            installResult = qwenwork::request(r->id(), online);
-            if (installResult.valid())
-              return 0;
-          }
-          r->set_status("busy");
-#else
-          r->set_status("unsupported");
-#endif
-        }
-      } else
+      } else if (!Action_IsValid(f.action().action()))
+        r->set_status("unsupported");
+      else
         r->set_status(collector.manage(f.action(), session));
       enqueue(out);
     } else if (f.has_update_check()) {
@@ -310,9 +281,6 @@ static int callback(lws *w, lws_callback_reasons reason, void *, void *in, size_
       h->set_management(config.management);
 #ifdef _WIN32
       h->set_platform("windows");
-#if defined(_M_X64)
-      h->add_capabilities("install-qwenwork-v1");
-#endif
 #elif defined(OPENWRT)
       h->set_platform("openwrt");
       h->add_capabilities("openwrt-dashboard-v1");

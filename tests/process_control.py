@@ -10,7 +10,7 @@ import uuid
 
 from websockets.legacy.server import serve
 from reconnect import make_tls
-from wushang_pb2 import Frame, TERMINATE, INSTALL_QWENWORK
+from wushang_pb2 import Frame, TERMINATE
 
 
 async def exercise(binary, work):
@@ -54,12 +54,12 @@ async def exercise(binary, work):
                 assert hello.management == enabled and "update-check-v1" in hello.capabilities
                 session = uuid.uuid4().hex
                 await send(ws, welcome=dict(version=3, session=session))
-                if os.name == "nt":
-                    assert "install-qwenwork-v1" in hello.capabilities
-                # Never request an authorized install in this test.
-                await send(ws, action=dict(id=str(uuid.uuid4()), session=session,
-                                           key="invalid" if enabled else "", action=INSTALL_QWENWORK))
-                assert (await receive(ws, "result")).status == "denied"
+                assert "install-qwenwork-v1" not in hello.capabilities
+                # Reserved wire value 7 must be rejected even with management enabled.
+                retired_id = str(uuid.uuid4())
+                await send(ws, action=dict(id=retired_id, session=session, action=7))
+                rejected = await receive(ws, "result")
+                assert rejected.id == retired_id and rejected.status == "unsupported"
                 if step < 2:
                     request = uuid.uuid4().hex
                     await send(ws, update_check=dict(id=request))
